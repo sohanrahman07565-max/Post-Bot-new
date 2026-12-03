@@ -8,6 +8,10 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import axios from 'axios';
 import { createRequire } from 'node:module';
 import {
   db,
@@ -28,6 +32,9 @@ import {
   parseTelegramLinkOrId,
   isUserBanned,
   incrementUserUses,
+  readApConfig,
+  saveApConfig,
+  normalizeAndValidateApUrl,
   type EmojiCandidate
 } from './db.ts';
 import {
@@ -1111,13 +1118,24 @@ async function sendForceSubPrompt(ctx: any, userId: number, alertFirst = false, 
   };
 
   if (ctx.callbackQuery && ctx.callbackQuery.message) {
+    const cbChatId = ctx.callbackQuery.message.chat.id;
+    const cbMsgId = ctx.callbackQuery.message.message_id;
     try {
       await sendWithStyleFallback((opts) => ctx.editMessageText(renderedMsg.text, opts), msgPayload);
+      replaceTrackedBotMessages(ctx, cbChatId, [cbMsgId]);
       return;
     } catch (_) {}
   }
 
-  await sendWithStyleFallback((opts) => ctx.reply(renderedMsg.text, opts), msgPayload);
+  const chatId = ctx.chat && ctx.chat.id;
+  const sent: any = await sendWithStyleFallback((opts) => ctx.reply(renderedMsg.text, opts), msgPayload);
+  if (chatId && sent && sent.message_id) {
+    replaceTrackedBotMessages(ctx, chatId, [sent.message_id]);
+  }
+  if (ctx.message && ctx.message.message_id) {
+    deleteMsgBackground(ctx, chatId, ctx.message.message_id);
+  }
+  return sent;
 }
 
 function getUserTargets(userId: number, type: string | null = null) {
@@ -1301,9 +1319,53 @@ function resolveChatIdFromCtx(ctx: any, draft: any, fallbackChatId: any = null) 
   );
 }
 
+const botMessageIds = new Map<string, number[]>();
+
+function addTrackedBotMessage(chatId: any, messageId: any) {
+  if (!chatId || !messageId) return;
+  const key = String(chatId);
+  const id = Number(messageId);
+  if (!id) return;
+  const list = botMessageIds.get(key) || [];
+  if (!list.includes(id)) {
+    list.push(id);
+    botMessageIds.set(key, list);
+  }
+}
+
+function replaceTrackedBotMessages(ctx: any, chatId: any, keepMessageIds: any[] = []) {
+  if (!chatId) return;
+  const key = String(chatId);
+  const keepSet = new Set<number>();
+  const nextList: number[] = [];
+  for (const rawId of keepMessageIds) {
+    const id = Number(rawId);
+    if (!id || keepSet.has(id)) continue;
+    keepSet.add(id);
+    nextList.push(id);
+  }
+  const prevList = botMessageIds.get(key) || [];
+  botMessageIds.set(key, nextList);
+  const toDelete = prevList.filter((id) => !keepSet.has(Number(id)));
+  if (toDelete.length > 0) {
+    deleteMessagesBackground(ctx, chatId, toDelete);
+  }
+}
+
 function deleteMsgBackground(ctx: any, chatId: any, messageId: any) {
   if (!chatId || !messageId) return;
-  runInBackground(() => ctx.telegram.deleteMessage(chatId, messageId));
+  runInBackground(() => ctx.telegram.deleteMessage(chatId, Number(messageId)));
+}
+
+function deleteMessagesBackground(ctx: any, chatId: any, messageIds: any[]) {
+  if (!chatId || !Array.isArray(messageIds)) return;
+  const seen = new Set<number>();
+  for (const rawId of messageIds) {
+    const id = Number(rawId);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    deleteMsgBackground(ctx, chatId, id);
+  }
 }
 
 async function deleteMsgNow(ctx: any, chatId: any, messageId: any) {
@@ -1311,8 +1373,13 @@ async function deleteMsgNow(ctx: any, chatId: any, messageId: any) {
   await ctx.telegram.deleteMessage(chatId, Number(messageId)).catch(() => {});
 }
 
-async function clearDraftAndMessagesNow(_ctx: any, userId: number, _fallbackChatId: any = null) {
-  return saveDraft(userId, {
+function snapshotAndResetDraft(ctx: any, userId: number, fallbackChatId: any = null) {
+  const draft = getOrCreateDraft(userId);
+  const chatId = resolveChatIdFromCtx(ctx, draft, fallbackChatId);
+  const previewId = draft.preview_message_id || null;
+  const panelId = draft.panel_message_id || null;
+
+  saveDraft(userId, {
     step: 'idle',
     media_type: 'none',
     media_file_id: null,
@@ -1331,13 +1398,20 @@ async function clearDraftAndMessagesNow(_ctx: any, userId: number, _fallbackChat
     posted_message_id: null,
     posted_target_title: null
   });
+
+  return { chatId, previewId, panelId };
+}
+
+async function clearDraftAndMessagesNow(ctx: any, userId: number, fallbackChatId: any = null) {
+  const snap = snapshotAndResetDraft(ctx, userId, fallbackChatId);
+  deleteMessagesBackground(ctx, snap.chatId, [snap.previewId, snap.panelId]);
+  return snap;
 }
 
 const downloaderModeUsers = new Set<number>();
 
 function buildMainKeyboard() {
   const myAccountBtn = makeTemplateButton('kb_my_account');
-
   const addChannelBtn = makeTemplateButton('kb_add_channel', {
     request_chat: {
       request_id: 101,
@@ -1346,9 +1420,7 @@ function buildMainKeyboard() {
       bot_is_member: true
     }
   });
-
   const myChannelBtn = makeTemplateButton('kb_my_channel');
-
   const addGroupBtn = makeTemplateButton('kb_add_group', {
     request_chat: {
       request_id: 102,
@@ -1357,7 +1429,6 @@ function buildMainKeyboard() {
       bot_is_member: true
     }
   });
-
   const videoDownloaderBtn = makeTemplateButton('kb_video_downloader');
   const helpGuideBtn = makeTemplateButton('kb_help_guide');
   const createPostBtn = makeTemplateButton('kb_create_post');
@@ -1371,10 +1442,80 @@ function buildMainKeyboard() {
         [createPostBtn]
       ],
       resize_keyboard: true,
+      is_persistent: false,
+      one_time_keyboard: true
+    }
+  };
+}
+
+function buildDownloaderKeyboard() {
+  const backBtn = makeTemplateButton('kb_back_to_premium_bot');
+  return {
+    reply_markup: {
+      keyboard: [[backBtn]],
+      resize_keyboard: true,
       is_persistent: true,
       one_time_keyboard: false
     }
   };
+}
+
+async function enterDownloaderMode(ctx: any, userId: number) {
+  const draft = getOrCreateDraft(userId);
+  if (draft.step !== 'idle' && draft.step !== 'preview' && draft.step !== 'posted' && draft.step !== 'deleted') {
+    saveDraft(userId, { step: 'idle', btn_draft: {}, pending_bot_emoji: null });
+  }
+  downloaderModeUsers.add(userId);
+  return sendPanelMessage(
+    ctx,
+    userId,
+    formatMessageTemplate('downloader_welcome', getCtxUserVars(ctx)),
+    buildDownloaderKeyboard()
+  );
+}
+
+async function exitDownloaderMode(ctx: any, userId: number) {
+  downloaderModeUsers.delete(userId);
+  const draft = getOrCreateDraft(userId);
+  if (draft.step !== 'idle' && draft.step !== 'preview' && draft.step !== 'posted' && draft.step !== 'deleted') {
+    saveDraft(userId, { step: 'idle', btn_draft: {}, pending_bot_emoji: null });
+  }
+  return sendPanelMessage(
+    ctx,
+    userId,
+    formatMessageTemplate('welcome_verified', getCtxUserVars(ctx)),
+    buildMainKeyboard(),
+    { forceNew: true }
+  );
+}
+
+async function openMyAccountView(ctx: any, userId: number) {
+  const draft = getOrCreateDraft(userId);
+  if (draft.step !== 'idle' && draft.step !== 'preview' && draft.step !== 'posted' && draft.step !== 'deleted') {
+    saveDraft(userId, { step: 'idle', btn_draft: {}, pending_bot_emoji: null });
+  }
+  const chCount = getUserTargets(userId, 'channel').length;
+  const grpCount = getUserTargets(userId, 'group').length;
+  const infoText = formatMessageTemplate('my_account', {
+    ...getCtxUserVars(ctx),
+    channels: chCount,
+    groups: grpCount
+  });
+  return sendPanelMessage(ctx, userId, infoText, buildMainKeyboard());
+}
+
+async function startCreatePostFlow(ctx: any, userId: number) {
+  const missing = await getMissingForceSubChannels(ctx, userId);
+  if (missing.length > 0) return sendForceSubPrompt(ctx, userId, false, missing);
+  if (getUserTargets(userId).length === 0) {
+    return sendPanelMessage(
+      ctx,
+      userId,
+      formatMessageTemplate('create_post_no_target', getCtxUserVars(ctx)),
+      buildMainKeyboard()
+    );
+  }
+  return openCreatePostInputStep(ctx, userId, false);
 }
 
 function buildPostManagerInlineKeyboard() {
@@ -1426,7 +1567,7 @@ function buildButtonColorSelectionKeyboard() {
           makeTemplateButton('inl_btn_color_default', { callback_data: 'btn:pick_color:default' })
         ]
       ],
-      'btn:add_menu',
+      'btn:back_to_value',
       'post:cancel'
     )
   };
@@ -1576,7 +1717,10 @@ async function openCreatePostInputStep(ctx: any, userId: number, keepExistingCon
     preview_message_id: keepExistingContent ? draft.preview_message_id : null
   });
 
-  const hasSavedPost = keepExistingContent && Boolean(draft.raw_text || draft.media_file_id);
+  const hasSavedPost =
+    keepExistingContent &&
+    (Boolean((draft.rendered_text || draft.raw_text || '').trim()) ||
+      (draft.media_type !== 'none' && Boolean(draft.media_file_id)));
   const extraNote = hasSavedPost
     ? '\n\n💡 আগের পোস্টের পরিবর্তে নতুন পোস্ট বা ক্যাপশন পাঠান:'
     : '';
@@ -1603,37 +1747,57 @@ async function sendPanelMessage(
   userId: number,
   rawText: string,
   markupExtra: any = buildMainKeyboard(),
-  options: { forceNew?: boolean } = {}
+  options: { forceNew?: boolean; preservePreview?: boolean } = {}
 ) {
   const draft = getOrCreateDraft(userId);
   const chatId = resolveChatIdFromCtx(ctx, draft);
+  const oldPanelId = draft.panel_message_id;
   const rendered = renderBotText(rawText);
   const isKeyboardMarkup = Boolean(markupExtra?.reply_markup?.keyboard);
+  const activePreviewId =
+    !isKeyboardMarkup &&
+    options.preservePreview !== false &&
+    draft.step !== 'idle' &&
+    draft.preview_message_id
+      ? Number(draft.preview_message_id)
+      : null;
 
   if (isKeyboardMarkup) {
-    const sent = await sendWithStyleFallback(
+    const sent: any = await sendWithStyleFallback(
       (opts) => ctx.telegram.sendMessage(chatId, rendered.text || '(Empty)', opts),
       {
         entities: rendered.entities.length ? rendered.entities : undefined,
         ...markupExtra
       }
     );
-    if (chatId && draft.step === 'idle') {
-      saveDraft(userId, { panel_chat_id: chatId, panel_message_id: null, panel_is_media: 0 });
+    if (chatId && sent && sent.message_id) {
+      if (draft.step === 'idle') {
+        saveDraft(userId, {
+          panel_chat_id: chatId,
+          panel_message_id: null,
+          panel_is_media: 0,
+          preview_message_id: null
+        });
+      }
+      replaceTrackedBotMessages(ctx, chatId, [sent.message_id]);
+      if (oldPanelId && Number(oldPanelId) !== Number(sent.message_id)) {
+        deleteMsgBackground(ctx, chatId, oldPanelId);
+      }
     }
     return sent;
   }
 
-  if (!options.forceNew && chatId && draft.panel_message_id) {
+  if (!options.forceNew && chatId && oldPanelId) {
     try {
+      let edited: any;
       if (draft.panel_is_media) {
         const captionText =
           rendered.text.length > 1024 ? `${rendered.text.slice(0, 1020)}...` : rendered.text;
-        return await sendWithStyleFallback(
+        edited = await sendWithStyleFallback(
           (opts) =>
             ctx.telegram.editMessageCaption(
               chatId,
-              draft.panel_message_id,
+              oldPanelId,
               undefined,
               captionText,
               opts
@@ -1643,24 +1807,28 @@ async function sendPanelMessage(
             ...markupExtra
           }
         );
+      } else {
+        edited = await sendWithStyleFallback(
+          (opts) =>
+            ctx.telegram.editMessageText(
+              chatId,
+              oldPanelId,
+              undefined,
+              rendered.text || '(Empty)',
+              opts
+            ),
+          {
+            entities: rendered.entities.length ? rendered.entities : [],
+            ...markupExtra
+          }
+        );
       }
-      return await sendWithStyleFallback(
-        (opts) =>
-          ctx.telegram.editMessageText(
-            chatId,
-            draft.panel_message_id,
-            undefined,
-            rendered.text || '(Empty)',
-            opts
-          ),
-        {
-          entities: rendered.entities.length ? rendered.entities : [],
-          ...markupExtra
-        }
-      );
+      replaceTrackedBotMessages(ctx, chatId, [oldPanelId, activePreviewId]);
+      return edited;
     } catch (err: any) {
       if (isMessageNotModifiedError(err)) {
-        return { message_id: draft.panel_message_id };
+        replaceTrackedBotMessages(ctx, chatId, [oldPanelId, activePreviewId]);
+        return { message_id: oldPanelId };
       }
       if (!isUneditableMessageError(err)) {
         throw err;
@@ -1668,7 +1836,7 @@ async function sendPanelMessage(
     }
   }
 
-  const sent = await sendWithStyleFallback(
+  const sent: any = await sendWithStyleFallback(
     (opts) => ctx.telegram.sendMessage(chatId, rendered.text || '(Empty)', opts),
     {
       entities: rendered.entities.length ? rendered.entities : undefined,
@@ -1676,12 +1844,17 @@ async function sendPanelMessage(
     }
   );
 
-  if (chatId && sent && (sent as any).message_id) {
+  if (chatId && sent && sent.message_id) {
     saveDraft(userId, {
       panel_chat_id: chatId,
-      panel_message_id: (sent as any).message_id,
+      panel_message_id: sent.message_id,
       panel_is_media: 0
     });
+    const keepIds = activePreviewId ? [sent.message_id, activePreviewId] : [sent.message_id];
+    replaceTrackedBotMessages(ctx, chatId, keepIds);
+    if (oldPanelId && Number(oldPanelId) !== Number(sent.message_id)) {
+      deleteMsgBackground(ctx, chatId, oldPanelId);
+    }
   }
   return sent;
 }
@@ -1853,155 +2026,185 @@ async function deleteSentPostFromTarget(ctx: any, userId: number) {
   );
 }
 
-async function upsertPostEditorMessage(
+async function upsertPostPreviewMessage(
   ctx: any,
   userId: number,
-  options: { mediaChanged?: boolean; previousPanelId?: number | null } = {}
+  options: { mediaChanged?: boolean; recreatePreview?: boolean } = {}
 ) {
   const draft = getOrCreateDraft(userId);
   const chatId = resolveChatIdFromCtx(ctx, draft);
+  if (!chatId) return null;
+
   const built = buildFinalPostContent(draft);
   const hasMedia = draft.media_type !== 'none' && Boolean(draft.media_file_id);
-  const managerKb = buildPostManagerInlineKeyboard();
-  const displayPostText =
-    built.text || (hasMedia ? '' : getPostManagerBoxText(ctx));
 
-  if (!hasMedia) {
-    if (chatId && draft.panel_message_id && !draft.panel_is_media) {
-      try {
-        return await sendWithStyleFallback(
-          (o) =>
-            ctx.telegram.editMessageText(
-              chatId,
-              draft.panel_message_id,
-              undefined,
-              displayPostText,
-              o
-            ),
-          {
-            entities: built.text && built.entities.length ? built.entities : [],
-            reply_markup: managerKb
-          }
-        );
-      } catch (err: any) {
-        if (isMessageNotModifiedError(err)) {
-          return { message_id: draft.panel_message_id };
+  if (draft.preview_message_id && !options.recreatePreview) {
+    try {
+      if (hasMedia) {
+        if (options.mediaChanged) {
+          return await sendWithStyleFallback(
+            (o) =>
+              ctx.telegram.editMessageMedia(
+                chatId,
+                draft.preview_message_id,
+                undefined,
+                {
+                  type: draft.media_type,
+                  media: draft.media_file_id,
+                  caption: built.text || '',
+                  caption_entities: built.text && built.entities.length ? built.entities : []
+                },
+                o
+              ),
+            { reply_markup: built.replyMarkup }
+          );
         }
-        if (!isUneditableMessageError(err)) {
-          throw err;
-        }
-      }
-    }
-
-    const sentPost: any = await sendWithStyleFallback(
-      (o) => ctx.telegram.sendMessage(chatId, displayPostText, o),
-      {
-        entities: built.text && built.entities.length ? built.entities : undefined,
-        reply_markup: managerKb
-      }
-    );
-    if (chatId && sentPost && sentPost.message_id) {
-      saveDraft(userId, {
-        panel_chat_id: chatId,
-        panel_message_id: sentPost.message_id,
-        panel_is_media: 0
-      });
-    }
-    return sentPost;
-  }
-
-  if (chatId && draft.panel_message_id && draft.panel_is_media) {
-    if (options.mediaChanged) {
-      try {
-        return await sendWithStyleFallback(
-          (o) =>
-            ctx.telegram.editMessageMedia(
-              chatId,
-              draft.panel_message_id,
-              undefined,
-              {
-                type: draft.media_type,
-                media: draft.media_file_id,
-                caption: built.text || '',
-                caption_entities: built.text && built.entities.length ? built.entities : []
-              },
-              o
-            ),
-          { reply_markup: managerKb }
-        );
-      } catch (err: any) {
-        if (isMessageNotModifiedError(err)) {
-          return { message_id: draft.panel_message_id };
-        }
-      }
-    } else {
-      try {
         return await sendWithStyleFallback(
           (o) =>
             ctx.telegram.editMessageCaption(
               chatId,
-              draft.panel_message_id,
+              draft.preview_message_id,
               undefined,
               built.text || '',
               o
             ),
           {
             caption_entities: built.text && built.entities.length ? built.entities : [],
-            reply_markup: managerKb
+            reply_markup: built.replyMarkup
           }
         );
-      } catch (err: any) {
-        if (isMessageNotModifiedError(err)) {
-          return { message_id: draft.panel_message_id };
+      }
+      return await sendWithStyleFallback(
+        (o) =>
+          ctx.telegram.editMessageText(
+            chatId,
+            draft.preview_message_id,
+            undefined,
+            built.text || '(Empty)',
+            o
+          ),
+        {
+          entities: built.text && built.entities.length ? built.entities : [],
+          reply_markup: built.replyMarkup
         }
-        if (!isUneditableMessageError(err)) {
-          throw err;
-        }
+      );
+    } catch (err: any) {
+      if (isMessageNotModifiedError(err)) {
+        return { message_id: draft.preview_message_id };
       }
     }
   }
 
-  let sentMedia: any = null;
-  const mediaOpts = {
-    caption: built.text || undefined,
-    caption_entities: built.text && built.entities.length ? built.entities : undefined,
-    reply_markup: managerKb
-  };
-  if (draft.media_type === 'photo')
-    sentMedia = await sendWithStyleFallback((o) => ctx.telegram.sendPhoto(chatId, draft.media_file_id, o), mediaOpts);
-  else if (draft.media_type === 'video')
-    sentMedia = await sendWithStyleFallback((o) => ctx.telegram.sendVideo(chatId, draft.media_file_id, o), mediaOpts);
-  else if (draft.media_type === 'document')
-    sentMedia = await sendWithStyleFallback((o) => ctx.telegram.sendDocument(chatId, draft.media_file_id, o), mediaOpts);
-  else if (draft.media_type === 'audio')
-    sentMedia = await sendWithStyleFallback((o) => ctx.telegram.sendAudio(chatId, draft.media_file_id, o), mediaOpts);
-  else if (draft.media_type === 'voice')
-    sentMedia = await sendWithStyleFallback((o) => ctx.telegram.sendVoice(chatId, draft.media_file_id, o), mediaOpts);
-  else if (draft.media_type === 'animation')
-    sentMedia = await sendWithStyleFallback((o) => ctx.telegram.sendAnimation(chatId, draft.media_file_id, o), mediaOpts);
-
-  if (chatId && sentMedia && sentMedia.message_id) {
-    const oldPromptId = options.previousPanelId ?? draft.panel_message_id;
-    if (oldPromptId && Number(oldPromptId) !== Number(sentMedia.message_id)) {
-      await deleteMsgNow(ctx, chatId, oldPromptId);
-    }
-    saveDraft(userId, {
-      panel_chat_id: chatId,
-      panel_message_id: sentMedia.message_id,
-      panel_is_media: 1
-    });
+  const sentPreview: any = await createBotSourcePostMessage(ctx, chatId, draft);
+  if (sentPreview && sentPreview.message_id) {
+    saveDraft(userId, { preview_message_id: sentPreview.message_id });
   }
-  return sentMedia;
+  return sentPreview;
 }
 
-async function sendCleanPreviewMessage(ctx: any, userId: number) {
+async function upsertPostEditorMessage(
+  ctx: any,
+  userId: number,
+  options: {
+    mediaChanged?: boolean;
+    previousPanelId?: number | null;
+    editPostOnly?: boolean;
+    recreatePreview?: boolean;
+  } = {}
+) {
   const draft = getOrCreateDraft(userId);
   const chatId = resolveChatIdFromCtx(ctx, draft);
   if (!chatId) return null;
 
+  const managerKb = buildPostManagerInlineKeyboard();
+
+  if (options.editPostOnly) {
+    const edited: any = await upsertPostPreviewMessage(ctx, userId, {
+      mediaChanged: options.mediaChanged
+    });
+    if (edited && edited.message_id) {
+      addTrackedBotMessage(chatId, edited.message_id);
+    }
+    if (draft.panel_message_id) {
+      addTrackedBotMessage(chatId, draft.panel_message_id);
+      return edited;
+    }
+  }
+
+  const oldPreviewId = options.recreatePreview ? draft.preview_message_id || null : null;
+  const cbMsgId =
+    options.recreatePreview && ctx?.callbackQuery?.message?.message_id
+      ? ctx.callbackQuery.message.message_id
+      : null;
+
+  const shouldRecreatePanel =
+    Boolean(options.recreatePreview) ||
+    Boolean(options.previousPanelId) ||
+    !draft.panel_message_id ||
+    Boolean(draft.panel_is_media) ||
+    draft.step === 'waiting_post';
+
+  const oldPanelId =
+    shouldRecreatePanel && (options.previousPanelId || draft.panel_message_id)
+      ? options.previousPanelId ?? draft.panel_message_id
+      : null;
+
+  if (oldPanelId) {
+    saveDraft(userId, { panel_message_id: null, panel_is_media: 0 });
+  }
+
+  const previewRes: any = await upsertPostPreviewMessage(ctx, userId, {
+    mediaChanged: options.mediaChanged,
+    recreatePreview: Boolean(options.recreatePreview || (shouldRecreatePanel && !draft.preview_message_id))
+  });
+  const nextPreviewId =
+    (previewRes && previewRes.message_id) || getOrCreateDraft(userId).preview_message_id || null;
+
+  const managerText = getPostManagerBoxText(ctx);
+  if (!shouldRecreatePanel) {
+    return sendPanelMessage(ctx, userId, managerText, { reply_markup: managerKb });
+  }
+
+  const renderedManager = renderBotText(managerText);
+  const sentManager: any = await sendWithStyleFallback(
+    (o) => ctx.telegram.sendMessage(chatId, renderedManager.text || managerText, o),
+    {
+      entities: renderedManager.entities.length ? renderedManager.entities : undefined,
+      reply_markup: managerKb
+    }
+  );
+  if (sentManager && sentManager.message_id) {
+    saveDraft(userId, {
+      panel_chat_id: chatId,
+      panel_message_id: sentManager.message_id,
+      panel_is_media: 0
+    });
+    replaceTrackedBotMessages(ctx, chatId, [nextPreviewId, sentManager.message_id]);
+  }
+  const staleIds = [oldPreviewId, oldPanelId, cbMsgId].filter(
+    (id) =>
+      id &&
+      Number(id) !== Number(nextPreviewId) &&
+      (!sentManager || Number(id) !== Number(sentManager.message_id))
+  );
+  deleteMessagesBackground(ctx, chatId, staleIds);
+  return sentManager;
+}
+
+async function sendCleanPreviewMessage(ctx: any, userId: number, draftArg?: any, chatIdArg?: any) {
+  const draft = draftArg || getOrCreateDraft(userId);
+  const chatId = chatIdArg || resolveChatIdFromCtx(ctx, draft);
+  if (!chatId) {
+    throw new Error('Chat ID not found');
+  }
   const sentPreview: any = await createBotSourcePostMessage(ctx, chatId, draft);
   if (sentPreview && sentPreview.message_id) {
-    saveDraft(userId, { preview_message_id: sentPreview.message_id });
+    saveDraft(userId, {
+      panel_chat_id: chatId,
+      preview_message_id: sentPreview.message_id
+    });
+    addTrackedBotMessage(chatId, sentPreview.message_id);
+    addTrackedBotMessage(chatId, draft.panel_message_id);
   }
   return sentPreview;
 }
@@ -2117,7 +2320,7 @@ async function openHelpAndGuide(ctx: any, userId: number) {
   return sendPanelMessage(ctx, userId, guideText, buildMainKeyboard());
 }
 
-async function openAdminDashboard(ctx: any, userId: number) {
+async function openAdminDashboard(ctx: any, userId: number, forceNew = false) {
   const postEmojiCount =
     (db.prepare(`SELECT COUNT(*) AS cnt FROM post_emoji_mappings`).get() || {}).cnt || 0;
   const botEmojiCount =
@@ -2163,7 +2366,7 @@ async function openAdminDashboard(ctx: any, userId: number) {
     )
   };
 
-  return sendPanelMessage(ctx, userId, dashText, { reply_markup: kb });
+  return sendPanelMessage(ctx, userId, dashText, { reply_markup: kb }, { forceNew });
 }
 
 async function openAdminForceSubMenu(ctx: any, userId: number) {
@@ -2302,7 +2505,7 @@ async function openEditBotEmojiMenu(ctx: any, userId: number) {
   });
 }
 
-async function openMyChannelsMenu(ctx: any, userId: number, editInPlace = false) {
+async function openMyChannelsMenu(ctx: any, userId: number, editInPlace = false, forceNew = false) {
   const allTargets = getUserTargets(userId);
   const spacer = 'ㅤ';
   const headerText = formatMessageTemplate('my_channels_header', {
@@ -2330,26 +2533,25 @@ async function openMyChannelsMenu(ctx: any, userId: number, editInPlace = false)
     })
   ]);
 
-  const rendered = renderBotText(lines.join('\n'));
-  const cbMsg = editInPlace && ctx.callbackQuery?.message;
-  if (cbMsg) {
-    try {
-      return await sendWithStyleFallback(
-        (o) => ctx.telegram.editMessageText(cbMsg.chat.id, cbMsg.message_id, undefined, rendered.text, o),
-        {
-          entities: rendered.entities.length ? rendered.entities : [],
-          reply_markup: inlineRows.length ? { inline_keyboard: inlineRows } : { inline_keyboard: [] }
-        }
-      );
-    } catch (err: any) {
-      if (isMessageNotModifiedError(err)) return;
-    }
+  if (inlineRows.length === 0) {
+    return sendPanelMessage(ctx, userId, lines.join('\n'), buildMainKeyboard());
   }
 
-  return sendWithStyleFallback((o) => ctx.reply(rendered.text, o), {
-    entities: rendered.entities.length ? rendered.entities : undefined,
-    reply_markup: inlineRows.length ? { inline_keyboard: inlineRows } : undefined
-  });
+  if (editInPlace && ctx.callbackQuery?.message) {
+    return sendPanelMessage(ctx, userId, lines.join('\n'), {
+      reply_markup: { inline_keyboard: inlineRows }
+    });
+  }
+
+  return sendPanelMessage(
+    ctx,
+    userId,
+    lines.join('\n'),
+    {
+      reply_markup: { inline_keyboard: inlineRows }
+    },
+    { forceNew }
+  );
 }
 
 export async function registerForceSubEntry(
@@ -2420,7 +2622,7 @@ export async function registerForceSubEntry(
 }
 
 // ---------------------------------------------------------------------------
-// Video Downloader module
+// Video Downloader module (multi-source fallback chain & URL normalization)
 // ---------------------------------------------------------------------------
 const DL_MAX_SIZE_MB = Number(process.env.MAX_FILE_MB || 49);
 const DL_MAX_CONCURRENT = Math.max(
@@ -2432,6 +2634,12 @@ const DL_CACHE_DB = path.resolve(process.env.CACHE_DB || path.join(path.dirname(
 const DL_UPDATE_EVERY_MS = 1500;
 const DL_SEP = '❃──────✧❃✦❃✧──────❃';
 const DL_SAD_REACTIONS = ['😢', '😭', '💔', '👎', '🤡', '🥱', '🤨', '😐', '🥴', '🙈', '🤷', '😨', '🤬', '💩', '😡'];
+const DL_BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const DL_ANDROID_VR_UA =
+  'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
+const DL_IOS_UA = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)';
+const DL_DNS_CACHE = new Map<string, { ok: boolean; exp: number }>();
 
 fs.mkdirSync(DL_DIR, { recursive: true });
 fs.mkdirSync(path.dirname(DL_CACHE_DB), { recursive: true });
@@ -2463,6 +2671,14 @@ const dlActiveJobs = new Map<string, AbortController>();
 let dlActiveCount = 0;
 const dlWaitQueue: Array<() => void> = [];
 
+class DlError extends Error {
+  code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code || 'unknown';
+  }
+}
+
 async function dlAcquireSlot() {
   if (dlActiveCount < DL_MAX_CONCURRENT) {
     dlActiveCount++;
@@ -2487,11 +2703,100 @@ function dlToken() {
   return crypto.randomBytes(5).toString('hex');
 }
 
+function dlIsPrivateIp(ip: string): boolean {
+  if (!ip) return true;
+  let clean = String(ip).trim().toLowerCase().split('%')[0];
+  if (clean.startsWith('::ffff:')) {
+    clean = clean.slice(7);
+  }
+  const ipVer = net.isIP(clean);
+  if (ipVer === 4) {
+    const parts = clean.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (ipVer === 6) {
+    if (clean === '::' || clean === '::1') return true;
+    const first = clean.split(':')[0] || '';
+    if (/^(fc|fd)/i.test(first)) return true;
+    if (/^fe[89ab]/i.test(first)) return true;
+    if (/^ff/i.test(first)) return true;
+    return false;
+  }
+  return true;
+}
+
+async function dlAssertSafePublicUrl(rawUrl: string): Promise<string> {
+  let parsed: URL;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new DlError('unsupported', 'Invalid URL format');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new DlError('unsupported', 'Only http and https links are supported');
+  }
+  if (parsed.username || parsed.password) {
+    throw new DlError('unsupported', 'Credentials in URL are not allowed');
+  }
+  if (parsed.port && !['80', '443'].includes(parsed.port)) {
+    throw new DlError('unsupported', 'Non-standard URL ports are not allowed');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (
+    !host ||
+    host === 'localhost' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localdomain')
+  ) {
+    throw new DlError('unsupported', 'Blocked local or internal host');
+  }
+  if (net.isIP(host)) {
+    if (dlIsPrivateIp(host)) throw new DlError('unsupported', 'Blocked private IP address');
+    return parsed.href;
+  }
+  const cached = DL_DNS_CACHE.get(host);
+  if (cached && cached.exp > Date.now()) {
+    if (!cached.ok) throw new DlError('unsupported', 'Blocked private host address');
+    return parsed.href;
+  }
+  try {
+    const entries = await dns.lookup(host, { all: true });
+    if (!entries || !entries.length) {
+      throw new DlError('network', 'Could not resolve host');
+    }
+    const hasPrivate = entries.some((e) => dlIsPrivateIp(e.address));
+    DL_DNS_CACHE.set(host, { ok: !hasPrivate, exp: Date.now() + 60000 });
+    if (hasPrivate) {
+      throw new DlError('unsupported', 'Blocked private host address');
+    }
+  } catch (err: any) {
+    if (err instanceof DlError) throw err;
+    throw new DlError('network', `Host lookup failed: ${err?.message || 'DNS error'}`);
+  }
+  return parsed.href;
+}
+
 function dlExtractUrl(text = '') {
-  const match = String(text || '').trim().match(/(?:https?:\/\/|www\.)[^\s<>]+/i);
+  const str = String(text || '').trim();
+  const match =
+    str.match(/(?:https?:\/\/|www\.)[^\s<>]+/i) ||
+    str.match(
+      /(?:youtube\.com|youtu\.be|music\.youtube\.com|tiktok\.com|vt\.tiktok\.com|vm\.tiktok\.com|instagram\.com|facebook\.com|fb\.watch|x\.com|twitter\.com|reddit\.com|redd\.it|vimeo\.com|soundcloud\.com)\/[^\s<>]+/i
+    );
   if (!match) return null;
   let value = match[0].replace(/[.,!?;:)\]}]+$/g, '');
-  if (/^www\./i.test(value)) value = `https://${value}`;
+  if (!/^https?:\/\//i.test(value)) value = `https://${value}`;
   try {
     const parsed = new URL(value);
     if (!['http:', 'https:'].includes(parsed.protocol)) return null;
@@ -2499,6 +2804,257 @@ function dlExtractUrl(text = '') {
   } catch {
     return null;
   }
+}
+
+async function dlSafeAxiosRequest(config: any, maxRedirects = 5): Promise<any> {
+  let currentUrl = String(config.url);
+  let method = String(config.method || 'GET').toUpperCase();
+  let data = config.data;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    await dlAssertSafePublicUrl(currentUrl);
+    const res: any = await axios({
+      ...config,
+      url: currentUrl,
+      method,
+      data,
+      maxRedirects: 0,
+      validateStatus: (s: number) =>
+        (s >= 200 && s < 400) || (Array.isArray(config.allowStatuses) && config.allowStatuses.includes(s))
+    });
+    if (res.status >= 300 && res.status < 400 && res.headers?.location) {
+      if (config.responseType === 'stream' && res.data && typeof res.data.destroy === 'function') {
+        res.data.destroy();
+      }
+      const nextUrl = new URL(res.headers.location, currentUrl).href;
+      currentUrl = nextUrl;
+      if (res.status === 301 || res.status === 302 || res.status === 303) {
+        if (method !== 'HEAD') {
+          method = 'GET';
+          data = undefined;
+        }
+      }
+      continue;
+    }
+    res._finalUrl = currentUrl;
+    return res;
+  }
+  throw new DlError('network', 'Too many redirects');
+}
+
+function dlStripTrackingParams(urlStr: string): string {
+  try {
+    const u = new URL(urlStr);
+    const stripExact = new Set([
+      'si',
+      'igsh',
+      'igshid',
+      'fbclid',
+      'gclid',
+      'dclid',
+      'msclkid',
+      'mc_cid',
+      'mc_eid',
+      '_r',
+      '_t',
+      'u_code',
+      'share_app_id',
+      'share_link_id',
+      'sender_device',
+      'sender_web_id',
+      'is_from_webapp',
+      'is_copy_url',
+      'feature',
+      'pp',
+      's',
+      'ref',
+      'ref_src',
+      'ref_url',
+      'mibextid',
+      'rdid',
+      'share_url'
+    ]);
+    for (const k of [...u.searchParams.keys()]) {
+      const lower = k.toLowerCase();
+      if (lower.startsWith('utm_') || stripExact.has(lower)) {
+        u.searchParams.delete(k);
+      }
+    }
+    return u.toString();
+  } catch {
+    return urlStr;
+  }
+}
+
+interface DlNormalizedMeta {
+  normalizedUrl: string;
+  platform: string;
+  youtubeId?: string;
+  tweetUser?: string;
+  tweetId?: string;
+  igType?: string;
+  igCode?: string;
+  vimeoId?: string | null;
+}
+
+function dlParseNormalizedMeta(urlStr: string): DlNormalizedMeta {
+  const clean = dlStripTrackingParams(urlStr);
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return { normalizedUrl: urlStr, platform: 'generic' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+
+  if (
+    host === 'youtu.be' ||
+    host === 'youtube.com' ||
+    host === 'm.youtube.com' ||
+    host === 'music.youtube.com' ||
+    host === 'youtube-nocookie.com'
+  ) {
+    let ytId: string | null = null;
+    if (host === 'youtu.be') {
+      ytId = parsed.pathname.split('/').filter(Boolean)[0] || null;
+    } else if (
+      parsed.pathname.startsWith('/shorts/') ||
+      parsed.pathname.startsWith('/live/') ||
+      parsed.pathname.startsWith('/embed/') ||
+      parsed.pathname.startsWith('/v/')
+    ) {
+      ytId = parsed.pathname.split('/').filter(Boolean)[1] || null;
+    } else {
+      ytId = parsed.searchParams.get('v');
+    }
+    if (ytId && /^[A-Za-z0-9_-]{11}$/.test(ytId)) {
+      return {
+        normalizedUrl: `https://www.youtube.com/watch?v=${ytId}`,
+        platform: 'youtube',
+        youtubeId: ytId
+      };
+    }
+    return { normalizedUrl: clean, platform: 'youtube' };
+  }
+
+  if (
+    ['x.com', 'twitter.com', 'mobile.twitter.com', 'vxtwitter.com', 'fxtwitter.com', 'fixupx.com', 'fixvx.com'].includes(
+      host
+    )
+  ) {
+    const m = parsed.pathname.match(/^\/([^/]+)\/status\/(\d+)/i);
+    if (m) {
+      return {
+        normalizedUrl: `https://x.com/${m[1]}/status/${m[2]}`,
+        platform: 'twitter',
+        tweetUser: m[1],
+        tweetId: m[2]
+      };
+    }
+    return { normalizedUrl: clean, platform: 'twitter' };
+  }
+
+  if (host.endsWith('tiktok.com')) {
+    if (host === 'm.tiktok.com') parsed.hostname = 'www.tiktok.com';
+    return { normalizedUrl: parsed.toString(), platform: 'tiktok' };
+  }
+
+  if (
+    ['instagram.com', 'ddinstagram.com', 'kkinstagram.com', 'vxinstagram.com', 'instagramez.com', 'eeinstagram.com'].includes(
+      host
+    )
+  ) {
+    const m = parsed.pathname.match(/^\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+    if (m) {
+      const igType = m[1].toLowerCase() === 'reels' ? 'reel' : m[1].toLowerCase();
+      return {
+        normalizedUrl: `https://www.instagram.com/${igType}/${m[2]}/`,
+        platform: 'instagram',
+        igType,
+        igCode: m[2]
+      };
+    }
+    return { normalizedUrl: clean, platform: 'instagram' };
+  }
+
+  if (
+    [
+      'facebook.com',
+      'm.facebook.com',
+      'mbasic.facebook.com',
+      'web.facebook.com',
+      'touch.facebook.com',
+      'fb.watch',
+      'fb.com'
+    ].includes(host)
+  ) {
+    if (
+      host === 'm.facebook.com' ||
+      host === 'mbasic.facebook.com' ||
+      host === 'web.facebook.com' ||
+      host === 'touch.facebook.com'
+    ) {
+      parsed.hostname = 'www.facebook.com';
+    }
+    return { normalizedUrl: parsed.toString(), platform: 'facebook' };
+  }
+
+  if (
+    host === 'reddit.com' ||
+    host === 'old.reddit.com' ||
+    host === 'np.reddit.com' ||
+    host === 'redd.it' ||
+    host === 'vxreddit.com' ||
+    host === 'rxddit.com'
+  ) {
+    if (host !== 'redd.it') parsed.hostname = 'www.reddit.com';
+    return { normalizedUrl: parsed.toString(), platform: 'reddit' };
+  }
+
+  if (host === 'vimeo.com' || host === 'player.vimeo.com') {
+    const m = parsed.pathname.match(/(?:\/video)?\/(\d+)/);
+    return {
+      normalizedUrl: clean,
+      platform: 'vimeo',
+      vimeoId: m ? m[1] : null
+    };
+  }
+
+  return { normalizedUrl: clean, platform: 'generic' };
+}
+
+async function dlNormalizeAndResolveUrl(rawUrl: string, signal?: AbortSignal): Promise<DlNormalizedMeta> {
+  await dlAssertSafePublicUrl(rawUrl);
+  let targetUrl = rawUrl;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    const isShortlink =
+      /^(?:vt|vm)\.tiktok\.com$/i.test(host) ||
+      /^(?:t\.co|fb\.watch|fb\.me|l\.facebook\.com|redd\.it|bit\.ly|tinyurl\.com|goo\.gl|rb\.gy|shorturl\.at|youtu\.be)$/i.test(
+        host
+      ) ||
+      (/tiktok\.com$/i.test(host) && /\/t\//i.test(rawUrl)) ||
+      (/facebook\.com$/i.test(host) && /\/share\//i.test(rawUrl));
+
+    if (isShortlink) {
+      const res = await dlSafeAxiosRequest(
+        {
+          url: rawUrl,
+          method: 'GET',
+          timeout: 8000,
+          signal,
+          responseType: 'stream',
+          headers: { 'User-Agent': DL_BROWSER_UA, Accept: 'text/html,*/*' }
+        },
+        6
+      ).catch(() => null);
+      if (res) {
+        if (res.data && typeof res.data.destroy === 'function') res.data.destroy();
+        if (res._finalUrl) targetUrl = res._finalUrl;
+      }
+    }
+  } catch (_) {}
+  return dlParseNormalizedMeta(targetUrl);
 }
 
 function dlFmtMb(size: number) {
@@ -2685,7 +3241,7 @@ function dlRunProcess(
     child.on('error', reject);
     child.on('close', (code) => {
       if (signal) signal.removeEventListener('abort', abort);
-      if (signal?.aborted) return reject(new Error('Download cancelled'));
+      if (signal?.aborted) return reject(new DlError('cancelled', 'Download cancelled'));
       if (code !== 0)
         return reject(new Error((stderr || stdout || `${command} exited ${code}`).slice(-1500)));
       resolve({ stdout, stderr });
@@ -2693,47 +3249,1385 @@ function dlRunProcess(
   });
 }
 
-async function dlInspectInfo(url: string) {
-  const { stdout } = await dlRunProcess('yt-dlp', [
+let dlYtDlpCmdCache: { cmd: string; prefixArgs: string[] } | null | undefined;
+async function dlResolveYtDlpCmd() {
+  if (dlYtDlpCmdCache !== undefined) return dlYtDlpCmdCache;
+  const customBin = (process.env.YT_DLP_PATH || '').trim();
+  const candidates: Array<{ cmd: string; prefixArgs: string[] }> = [];
+  if (customBin) candidates.push({ cmd: customBin, prefixArgs: [] });
+  candidates.push({ cmd: 'yt-dlp', prefixArgs: [] });
+  candidates.push({ cmd: 'python3', prefixArgs: ['-m', 'yt_dlp'] });
+
+  for (const cand of candidates) {
+    try {
+      await execFileAsync(cand.cmd, [...cand.prefixArgs, '--version'], { timeout: 4000 });
+      dlYtDlpCmdCache = cand;
+      return cand;
+    } catch (_) {}
+  }
+  dlYtDlpCmdCache = null;
+  return null;
+}
+
+function dlResolveCookiesFile(): string | null {
+  const candidates = [
+    (process.env.YTDLP_COOKIES_PATH || '').trim(),
+    path.resolve('cookies.txt'),
+    path.resolve('data/cookies.txt')
+  ].filter(Boolean);
+  for (const p of candidates) {
+    if (fsSync.existsSync(p)) return p;
+  }
+  return null;
+}
+
+let dlYoutubeCookieCache: { path: string | null; mtimeMs: number; header: string } = {
+  path: null,
+  mtimeMs: 0,
+  header: ''
+};
+function dlGetYoutubeCookieHeader(): string {
+  const envCookie = String(process.env.YOUTUBE_COOKIES || '').trim();
+  if (envCookie) return envCookie;
+  const cookiesFile = dlResolveCookiesFile();
+  if (!cookiesFile) return '';
+  try {
+    const st = fsSync.statSync(cookiesFile);
+    if (dlYoutubeCookieCache.path === cookiesFile && dlYoutubeCookieCache.mtimeMs === st.mtimeMs) {
+      return dlYoutubeCookieCache.header;
+    }
+    const raw = fsSync.readFileSync(cookiesFile, 'utf8');
+    const pairs: string[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_'))) continue;
+      const cleanLine = trimmed.replace(/^#HttpOnly_/, '');
+      const parts = cleanLine.split('\t');
+      if (parts.length < 7) continue;
+      const domain = parts[0].toLowerCase();
+      if (domain.endsWith('youtube.com') || domain.endsWith('google.com')) {
+        if (parts[5] && parts[6] !== undefined) pairs.push(`${parts[5]}=${parts[6]}`);
+      }
+    }
+    const header = pairs.join('; ');
+    dlYoutubeCookieCache = { path: cookiesFile, mtimeMs: st.mtimeMs, header };
+    return header;
+  } catch {
+    return '';
+  }
+}
+
+let dlYoutubeVisitorCache: { value: string | null; exp: number } = { value: null, exp: 0 };
+async function dlGetYoutubeVisitorData(signal?: AbortSignal): Promise<string | null> {
+  if (dlYoutubeVisitorCache.value && dlYoutubeVisitorCache.exp > Date.now()) {
+    return dlYoutubeVisitorCache.value;
+  }
+  try {
+    const res = await dlSafeAxiosRequest({
+      url: 'https://www.youtube.com/sw.js_data',
+      method: 'GET',
+      timeout: 5000,
+      signal,
+      responseType: 'text',
+      headers: { 'User-Agent': DL_BROWSER_UA, Accept: '*/*' }
+    });
+    const raw = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
+    const m = raw.match(/"(Cg[A-Za-z0-9_%-]+)"/);
+    if (m && m[1]) {
+      const val = decodeURIComponent(m[1]);
+      dlYoutubeVisitorCache = { value: val, exp: Date.now() + 20 * 60 * 1000 };
+      return val;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function dlPickQualitySubset(entries: any[]): any[] {
+  const byHeight = new Map<number, any>();
+  for (const item of entries) {
+    const h = Number(item.height || 0);
+    if (!h) continue;
+    const prev = byHeight.get(h);
+    if (!prev || (item.score || 0) > (prev.score || 0)) {
+      byHeight.set(h, item);
+    }
+  }
+  const heights = [...byHeight.keys()].sort((a, b) => b - a);
+  if (!heights.length) return [];
+  let chosen = heights;
+  if (heights.length > 3) {
+    const preferredTop = heights.find((h) => h <= 1080) || heights[0];
+    const belowTop = heights.filter((h) => h <= preferredTop);
+    if (belowTop.length >= 3) {
+      chosen = [belowTop[0], belowTop[Math.floor(belowTop.length / 2)], belowTop[belowTop.length - 1]];
+    } else {
+      chosen = [heights[0], heights[Math.floor(heights.length / 2)], heights[heights.length - 1]];
+    }
+  }
+  return [...new Set(chosen)].map((h) => byHeight.get(h));
+}
+
+async function dlProbeUrlSize(url: string, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<number> {
+  if (!url) return 0;
+  try {
+    const res = await dlSafeAxiosRequest(
+      {
+        url,
+        method: 'HEAD',
+        timeout: 3500,
+        signal,
+        headers: { 'User-Agent': DL_BROWSER_UA, ...headers }
+      },
+      4
+    );
+    const len = Number(res.headers?.['content-length'] || 0);
+    return Number.isFinite(len) && len > 0 ? len : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function dlUnescapeHtmlUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let val = String(raw)
+    .replace(/\\u0025/gi, '%')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\u003d/gi, '=')
+    .replace(/\\u002f/gi, '/')
+    .replace(/\\\//g, '/')
+    .replace(/&amp;/g, '&')
+    .trim();
+  if (val.startsWith('//')) val = `https:${val}`;
+  try {
+    const u = new URL(val);
+    if (!['http:', 'https:'].includes(u.protocol)) return null;
+    return u.href;
+  } catch {
+    return null;
+  }
+}
+
+function dlExtractBalancedJson(text: string, marker: string): any {
+  const idx = text.indexOf(marker);
+  if (idx === -1) return null;
+  const start = text.indexOf('{', idx);
+  if (start === -1) return null;
+  let depth = 0;
+  let inStr = false;
+  let escape = false;
+  for (let i = start; i < text.length && i < start + 600000; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(text.slice(start, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function dlBuildFromYoutubeStreamingData(
+  videoId: string,
+  title: string | undefined,
+  lengthSeconds: number | string | undefined,
+  streamingData: any,
+  headers: Record<string, string>,
+  providerName: string
+) {
+  const formats = Array.isArray(streamingData?.formats) ? streamingData.formats : [];
+  const adaptive = Array.isArray(streamingData?.adaptiveFormats) ? streamingData.adaptiveFormats : [];
+  const duration = Number(lengthSeconds || 0);
+
+  let bestAudio: any = null;
+  for (const f of adaptive) {
+    if (!f.url || !/^audio\//i.test(f.mimeType || '')) continue;
+    const isM4a = /audio\/mp4/i.test(f.mimeType || '');
+    const bitrate = Number(f.averageBitrate || f.bitrate || 0);
+    const size = Number(f.contentLength || (bitrate && duration ? (bitrate / 8) * duration : 0)) || 0;
+    const score = (isM4a ? 10000000 : 0) + bitrate;
+    if (!bestAudio || score > bestAudio.score) {
+      bestAudio = { url: f.url, size, headers, score };
+    }
+  }
+
+  const combinedByH = new Map<number, any>();
+  for (const f of formats) {
+    if (!f.url) continue;
+    const h = Number(f.height || 360);
+    const bitrate = Number(f.bitrate || 0);
+    const size = Number(f.contentLength || (bitrate && duration ? (bitrate / 8) * duration : 0)) || 0;
+    combinedByH.set(h, {
+      height: h,
+      size,
+      videoUrl: f.url,
+      audioUrl: null,
+      headers,
+      score: 50000000 + bitrate
+    });
+  }
+
+  const candidates: any[] = [];
+  for (const item of combinedByH.values()) candidates.push(item);
+
+  for (const f of adaptive) {
+    if (!f.url || !/^video\//i.test(f.mimeType || '')) continue;
+    if (!bestAudio) continue;
+    const h = Number(f.height || 0);
+    if (!h) continue;
+    const isMp4 = /video\/mp4/i.test(f.mimeType || '');
+    const isAvc = /avc1/i.test(f.mimeType || '');
+    const bitrate = Number(f.averageBitrate || f.bitrate || 0);
+    const vSize = Number(f.contentLength || (bitrate && duration ? (bitrate / 8) * duration : 0)) || 0;
+    const totalSize = vSize && bestAudio.size ? vSize + bestAudio.size : vSize;
+    const score = (isMp4 ? 20000000 : 0) + (isAvc ? 10000000 : 0) + bitrate;
+    if (!combinedByH.has(h) || h >= 720) {
+      candidates.push({
+        height: h,
+        size: totalSize,
+        videoUrl: f.url,
+        audioUrl: bestAudio.url,
+        headers,
+        score
+      });
+    }
+  }
+
+  const qualities = dlPickQualitySubset(candidates);
+  if (!qualities.length && !bestAudio) return null;
+
+  return {
+    title: String(title || 'YouTube Video').slice(0, 80),
+    videoId: `yt:${videoId}`,
+    provider: providerName,
+    qualities: qualities.length
+      ? qualities
+      : [{ height: 360, size: bestAudio?.size || 0, videoUrl: bestAudio?.url, audioUrl: null, headers }],
+    audioSource: bestAudio
+      ? { url: bestAudio.url, size: bestAudio.size, headers }
+      : { url: qualities[0].videoUrl, size: qualities[0].size, headers }
+  };
+}
+
+async function dlInspectYoutubeInnertube(youtubeId: string | undefined, clientKey: string, signal?: AbortSignal) {
+  if (!youtubeId) return null;
+  const clients: Record<string, { client: any; ua: string; clientId: string }> = {
+    ANDROID_VR: {
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        osName: 'Android',
+        osVersion: '12L',
+        androidSdkVersion: 32,
+        hl: 'en',
+        gl: 'US'
+      },
+      clientId: '28',
+      ua: DL_ANDROID_VR_UA
+    },
+    IOS: {
+      client: {
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.1.22D72',
+        hl: 'en',
+        gl: 'US'
+      },
+      clientId: '5',
+      ua: DL_IOS_UA
+    },
+    TVHTML5: {
+      client: {
+        clientName: 'TVHTML5',
+        clientVersion: '7.20250212.16.00',
+        hl: 'en',
+        gl: 'US'
+      },
+      clientId: '7',
+      ua: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version'
+    },
+    MWEB: {
+      client: {
+        clientName: 'MWEB',
+        clientVersion: '2.20241118.01.00',
+        hl: 'en',
+        gl: 'US'
+      },
+      clientId: '2',
+      ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+    }
+  };
+  const cfg = clients[clientKey];
+  if (!cfg) return null;
+
+  const visitorData = await dlGetYoutubeVisitorData(signal);
+  const cookieHeader = dlGetYoutubeCookieHeader();
+  const clientContext = visitorData ? { ...cfg.client, visitorData } : { ...cfg.client };
+  const reqHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': cfg.ua,
+    'X-YouTube-Client-Name': cfg.clientId,
+    'X-YouTube-Client-Version': cfg.client.clientVersion,
+    Origin: 'https://www.youtube.com',
+    Referer: 'https://www.youtube.com/',
+    Accept: 'application/json',
+    ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+    ...(cookieHeader ? { Cookie: cookieHeader } : {})
+  };
+
+  const res = await dlSafeAxiosRequest({
+    url: 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+    method: 'POST',
+    timeout: 10000,
+    signal,
+    headers: reqHeaders,
+    data: {
+      videoId: youtubeId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+      context: { client: clientContext }
+    }
+  });
+
+  const data = res.data;
+  const playStatus = data?.playabilityStatus?.status;
+  if (playStatus && playStatus !== 'OK') {
+    const reason = String(
+      data?.playabilityStatus?.reason ||
+        data?.playabilityStatus?.errorScreen?.playerErrorMessageRenderer?.reason?.simpleText ||
+        ''
+    );
+    if (/not a bot|confirm you.?re not a bot|bot check/i.test(reason)) {
+      throw new DlError('bot_check', reason);
+    }
+    if (/private|sign in|login|members-only|age[- ]restrict/i.test(reason)) {
+      throw new DlError('private', reason);
+    }
+    if (
+      /unavailable|not available|removed|deleted|copyright|country|blocked/i.test(reason) ||
+      playStatus === 'UNPLAYABLE'
+    ) {
+      throw new DlError('unavailable', reason || 'Video unavailable');
+    }
+  }
+  const streamHeaders: Record<string, string> = {
+    'User-Agent': cfg.ua,
+    ...(cookieHeader ? { Cookie: cookieHeader } : {})
+  };
+  return dlBuildFromYoutubeStreamingData(
+    youtubeId,
+    data?.videoDetails?.title,
+    data?.videoDetails?.lengthSeconds,
+    data?.streamingData,
+    streamHeaders,
+    `youtube_innertube_${clientKey.toLowerCase()}`
+  );
+}
+
+async function dlInspectYoutubeHtml(youtubeId: string | undefined, signal?: AbortSignal) {
+  if (!youtubeId) return null;
+  const cookieHeader = dlGetYoutubeCookieHeader();
+  const headers: Record<string, string> = {
+    'User-Agent': DL_BROWSER_UA,
+    'Accept-Language': 'en-US,en;q=0.9',
+    ...(cookieHeader ? { Cookie: cookieHeader } : {})
+  };
+  const res = await dlSafeAxiosRequest({
+    url: `https://www.youtube.com/watch?v=${youtubeId}&hl=en&bpctr=9999999999`,
+    method: 'GET',
+    timeout: 10000,
+    signal,
+    headers
+  });
+  const html = String(res.data || '');
+  const player =
+    dlExtractBalancedJson(html, 'var ytInitialPlayerResponse =') ||
+    dlExtractBalancedJson(html, 'ytInitialPlayerResponse =');
+  if (!player) return null;
+  const playStatus = player?.playabilityStatus?.status;
+  if (playStatus && playStatus !== 'OK') {
+    const reason = String(
+      player?.playabilityStatus?.reason ||
+        player?.playabilityStatus?.errorScreen?.playerErrorMessageRenderer?.reason?.simpleText ||
+        ''
+    );
+    if (/not a bot|confirm you.?re not a bot|bot check/i.test(reason)) {
+      throw new DlError('bot_check', reason);
+    }
+    if (/private|sign in|login|members-only|age[- ]restrict/i.test(reason)) {
+      throw new DlError('private', reason);
+    }
+    if (
+      /unavailable|not available|removed|deleted|copyright|country|blocked/i.test(reason) ||
+      playStatus === 'UNPLAYABLE'
+    ) {
+      throw new DlError('unavailable', reason || 'Video unavailable');
+    }
+  }
+  return dlBuildFromYoutubeStreamingData(
+    youtubeId,
+    player?.videoDetails?.title,
+    player?.videoDetails?.lengthSeconds,
+    player?.streamingData,
+    { 'User-Agent': DL_BROWSER_UA, ...(cookieHeader ? { Cookie: cookieHeader } : {}) },
+    'youtube_html'
+  );
+}
+
+async function dlInspectPipedInvidious(youtubeId: string | undefined, signal?: AbortSignal) {
+  if (!youtubeId) return null;
+  const pipedHosts = [process.env.PIPED_API_URL]
+    .map((v) => String(v || '').trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  for (const host of pipedHosts) {
+    try {
+      const res = await dlSafeAxiosRequest({
+        url: `${host}/streams/${youtubeId}`,
+        method: 'GET',
+        timeout: 6000,
+        signal,
+        headers: { 'User-Agent': DL_BROWSER_UA }
+      });
+      const d = res.data;
+      const vStreams = Array.isArray(d?.videoStreams) ? d.videoStreams : [];
+      const aStreams = Array.isArray(d?.audioStreams) ? d.audioStreams : [];
+      const bestAudio =
+        aStreams.find((a: any) => a.url && /m4a|mp4/i.test(a.mimeType || '')) || aStreams.find((a: any) => a.url);
+      const candidates: any[] = [];
+      for (const v of vStreams) {
+        if (!v.url) continue;
+        const h = parseInt(String(v.quality || v.height || '0'), 10);
+        if (!h) continue;
+        const needsAudio = v.videoOnly !== false;
+        if (needsAudio && !bestAudio?.url) continue;
+        candidates.push({
+          height: h,
+          size: Number(v.contentLength || 0) + (needsAudio ? Number(bestAudio?.contentLength || 0) : 0),
+          videoUrl: v.url,
+          audioUrl: needsAudio ? bestAudio.url : null,
+          headers: { 'User-Agent': DL_BROWSER_UA },
+          score: (!needsAudio ? 40000000 : 0) + (/mp4/i.test(v.mimeType || '') ? 10000000 : 0) + h * 1000
+        });
+      }
+      const qualities = dlPickQualitySubset(candidates);
+      if (qualities.length) {
+        return {
+          title: String(d.title || 'YouTube Video').slice(0, 80),
+          videoId: `yt:${youtubeId}`,
+          provider: 'piped',
+          qualities,
+          audioSource: bestAudio?.url
+            ? { url: bestAudio.url, size: Number(bestAudio.contentLength || 0), headers: { 'User-Agent': DL_BROWSER_UA } }
+            : { url: qualities[0].videoUrl, size: qualities[0].size }
+        };
+      }
+    } catch (_) {}
+  }
+
+  const invHosts = [process.env.INVIDIOUS_API_URL]
+    .map((v) => String(v || '').trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  for (const host of invHosts) {
+    try {
+      const res = await dlSafeAxiosRequest({
+        url: `${host}/api/v1/videos/${youtubeId}`,
+        method: 'GET',
+        timeout: 6000,
+        signal,
+        headers: { 'User-Agent': DL_BROWSER_UA }
+      });
+      const d = res.data;
+      const fmts = Array.isArray(d?.formatStreams) ? d.formatStreams : [];
+      const adap = Array.isArray(d?.adaptiveFormats) ? d.adaptiveFormats : [];
+      const bestAudio = adap.find((a: any) => a.url && /^audio\//i.test(a.type || ''));
+      const candidates: any[] = [];
+      for (const f of fmts) {
+        if (!f.url) continue;
+        const h = parseInt(String(f.resolution || '360'), 10) || 360;
+        candidates.push({
+          height: h,
+          size: Number(f.clen || 0),
+          videoUrl: f.url,
+          audioUrl: null,
+          headers: { 'User-Agent': DL_BROWSER_UA },
+          score: 50000000 + h
+        });
+      }
+      for (const f of adap) {
+        if (!f.url || !/^video\//i.test(f.type || '') || !bestAudio?.url) continue;
+        const h = parseInt(String(f.resolution || '0'), 10);
+        if (!h) continue;
+        candidates.push({
+          height: h,
+          size: Number(f.clen || 0) + Number(bestAudio.clen || 0),
+          videoUrl: f.url,
+          audioUrl: bestAudio.url,
+          headers: { 'User-Agent': DL_BROWSER_UA },
+          score: (/mp4/i.test(f.type || '') ? 10000000 : 0) + h
+        });
+      }
+      const qualities = dlPickQualitySubset(candidates);
+      if (qualities.length) {
+        return {
+          title: String(d.title || 'YouTube Video').slice(0, 80),
+          videoId: `yt:${youtubeId}`,
+          provider: 'invidious',
+          qualities,
+          audioSource: bestAudio?.url
+            ? { url: bestAudio.url, size: Number(bestAudio.clen || 0), headers: { 'User-Agent': DL_BROWSER_UA } }
+            : { url: qualities[0].videoUrl, size: qualities[0].size }
+        };
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function dlInspectTikWm(url: string, signal?: AbortSignal) {
+  const res = await dlSafeAxiosRequest({
+    url: `https://www.tikwm.com/api/?url=${encodeURIComponent(url)}&hd=1`,
+    method: 'GET',
+    timeout: 12000,
+    signal,
+    headers: { 'User-Agent': DL_BROWSER_UA, Accept: 'application/json' }
+  });
+  const payload = res.data;
+  if (!payload || payload.code !== 0 || !payload.data) return null;
+  const d = payload.data;
+  const abs = (u: string | undefined) => {
+    if (!u) return null;
+    if (/^https?:\/\//i.test(u)) return u;
+    return `https://www.tikwm.com${u.startsWith('/') ? '' : '/'}${u}`;
+  };
+  const hdUrl = abs(d.hdplay);
+  const sdUrl = abs(d.play);
+  const wmUrl = abs(d.wmplay);
+  const musicUrl = abs(d.music || d.music_info?.play);
+
+  const candidates: any[] = [];
+  if (hdUrl)
+    candidates.push({ height: 1080, size: Number(d.hd_size || 0), videoUrl: hdUrl, headers: { 'User-Agent': DL_BROWSER_UA }, score: 100 });
+  if (sdUrl && sdUrl !== hdUrl)
+    candidates.push({ height: 720, size: Number(d.size || 0), videoUrl: sdUrl, headers: { 'User-Agent': DL_BROWSER_UA }, score: 80 });
+  if (!candidates.length && wmUrl)
+    candidates.push({ height: 480, size: Number(d.wm_size || d.size || 0), videoUrl: wmUrl, headers: { 'User-Agent': DL_BROWSER_UA }, score: 50 });
+
+  if (!candidates.length && !musicUrl) return null;
+
+  await Promise.allSettled(
+    candidates.map(async (c) => {
+      if (!c.size) c.size = await dlProbeUrlSize(c.videoUrl, c.headers, signal);
+    })
+  );
+
+  return {
+    title: String(d.title || `TikTok ${d.id || ''}`).trim().slice(0, 80) || 'TikTok Video',
+    videoId: `tt:${d.id || url}`,
+    provider: 'tikwm',
+    qualities: candidates.length ? candidates : [{ height: 480, size: 0, videoUrl: musicUrl, headers: { 'User-Agent': DL_BROWSER_UA } }],
+    audioSource: musicUrl
+      ? { url: musicUrl, size: 0, headers: { 'User-Agent': DL_BROWSER_UA } }
+      : { url: candidates[0].videoUrl, size: candidates[0].size, headers: { 'User-Agent': DL_BROWSER_UA } }
+  };
+}
+
+async function dlInspectTikTokHtml(url: string, signal?: AbortSignal) {
+  const res = await dlSafeAxiosRequest({
+    url,
+    method: 'GET',
+    timeout: 10000,
+    signal,
+    headers: { 'User-Agent': DL_BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' }
+  });
+  const html = String(res.data || '');
+  const setCookie = Array.isArray(res.headers?.['set-cookie'])
+    ? res.headers['set-cookie'].map((c: string) => c.split(';')[0]).join('; ')
+    : '';
+  const headers: Record<string, string> = {
+    'User-Agent': DL_BROWSER_UA,
+    Referer: 'https://www.tiktok.com/',
+    ...(setCookie ? { Cookie: setCookie } : {})
+  };
+
+  const matchUniv = html.match(/<script[^>]*id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>([\s\S]*?)<\/script>/i);
+  if (matchUniv) {
+    try {
+      const json = JSON.parse(matchUniv[1]);
+      const item = json?.__DEFAULT_SCOPE__?.['webapp.video-detail']?.itemInfo?.itemStruct;
+      if (item?.video) {
+        const videoUrl = dlUnescapeHtmlUrl(item.video.playAddr || item.video.downloadAddr);
+        const musicUrl = dlUnescapeHtmlUrl(item.music?.playUrl);
+        if (videoUrl) {
+          return {
+            title: String(item.desc || 'TikTok Video').slice(0, 80),
+            videoId: `tt:${item.id || url}`,
+            provider: 'tiktok_html',
+            qualities: [
+              {
+                height: Number(item.video.height || 720),
+                size: Number(item.video.bitrateInfo?.[0]?.PlayAddr?.DataSize || 0),
+                videoUrl,
+                headers
+              }
+            ],
+            audioSource: musicUrl ? { url: musicUrl, headers } : { url: videoUrl, headers }
+          };
+        }
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function dlInspectFxTwitter(tweetUser: string | undefined, tweetId: string | undefined, signal?: AbortSignal) {
+  if (!tweetId) return null;
+  const user = tweetUser || 'i';
+  const res = await dlSafeAxiosRequest({
+    url: `https://api.fxtwitter.com/${encodeURIComponent(user)}/status/${encodeURIComponent(tweetId)}`,
+    method: 'GET',
+    timeout: 10000,
+    signal,
+    headers: { 'User-Agent': DL_BROWSER_UA, Accept: 'application/json' }
+  });
+  const tweet = res.data?.tweet;
+  const videos = tweet?.media?.videos;
+  if (!Array.isArray(videos) || !videos.length) return null;
+  const first = videos[0];
+  const variants = Array.isArray(first.variants) ? first.variants : [];
+  const candidates: any[] = [];
+  for (const v of variants) {
+    if (!v.url || !/mp4/i.test(v.content_type || v.url)) continue;
+    const m = String(v.url).match(/\/(\d+)x(\d+)\//);
+    const h = m ? Number(m[2]) : Number(first.height || 720);
+    candidates.push({
+      height: h || 720,
+      size: 0,
+      videoUrl: v.url,
+      headers: { 'User-Agent': DL_BROWSER_UA },
+      score: Number(v.bitrate || h || 0)
+    });
+  }
+  if (!candidates.length && first.url) {
+    candidates.push({
+      height: Number(first.height || 720),
+      size: 0,
+      videoUrl: first.url,
+      headers: { 'User-Agent': DL_BROWSER_UA },
+      score: 100
+    });
+  }
+  const qualities = dlPickQualitySubset(candidates);
+  if (!qualities.length) return null;
+  await Promise.allSettled(
+    qualities.map(async (q) => {
+      q.size = await dlProbeUrlSize(q.videoUrl, q.headers, signal);
+    })
+  );
+  return {
+    title: String(tweet.text || `X Post ${tweetId}`).replace(/\s+/g, ' ').slice(0, 80),
+    videoId: `tw:${tweetId}`,
+    provider: 'fxtwitter',
+    qualities,
+    audioSource: { url: qualities[0].videoUrl, size: qualities[0].size, headers: qualities[0].headers }
+  };
+}
+
+async function dlInspectVxTwitter(tweetUser: string | undefined, tweetId: string | undefined, signal?: AbortSignal) {
+  if (!tweetId) return null;
+  const user = tweetUser || 'i';
+  const res = await dlSafeAxiosRequest({
+    url: `https://api.vxtwitter.com/${encodeURIComponent(user)}/status/${encodeURIComponent(tweetId)}`,
+    method: 'GET',
+    timeout: 10000,
+    signal,
+    headers: { 'User-Agent': DL_BROWSER_UA, Accept: 'application/json' }
+  });
+  const media = Array.isArray(res.data?.media_extended) ? res.data.media_extended : [];
+  const vid = media.find((m: any) => (m.type === 'video' || m.type === 'gif') && m.url);
+  if (!vid) return null;
+  const size = await dlProbeUrlSize(vid.url, {}, signal);
+  const h = Number(vid.size?.height || 720);
+  return {
+    title: String(res.data?.text || `X Post ${tweetId}`).replace(/\s+/g, ' ').slice(0, 80),
+    videoId: `tw:${tweetId}`,
+    provider: 'vxtwitter',
+    qualities: [{ height: h, size, videoUrl: vid.url, headers: { 'User-Agent': DL_BROWSER_UA } }],
+    audioSource: { url: vid.url, size, headers: { 'User-Agent': DL_BROWSER_UA } }
+  };
+}
+
+async function dlInspectTwitterSyndication(tweetId: string | undefined, signal?: AbortSignal) {
+  if (!tweetId) return null;
+  const res = await dlSafeAxiosRequest({
+    url: `https://cdn.syndication.twimg.com/tweet-result?id=${encodeURIComponent(tweetId)}&lang=en&token=42`,
+    method: 'GET',
+    timeout: 10000,
+    signal,
+    headers: { 'User-Agent': DL_BROWSER_UA, Accept: 'application/json' }
+  });
+  const d = res.data;
+  const variants = d?.video?.variants || d?.mediaDetails?.[0]?.video_info?.variants || [];
+  const candidates: any[] = [];
+  for (const v of variants) {
+    const u = v.src || v.url;
+    if (!u || !/mp4/i.test(v.type || v.content_type || u)) continue;
+    const m = String(u).match(/\/(\d+)x(\d+)\//);
+    const h = m ? Number(m[2]) : 720;
+    candidates.push({
+      height: h,
+      size: 0,
+      videoUrl: u,
+      headers: { 'User-Agent': DL_BROWSER_UA },
+      score: Number(v.bitrate || h || 0)
+    });
+  }
+  const qualities = dlPickQualitySubset(candidates);
+  if (!qualities.length) return null;
+  await Promise.allSettled(
+    qualities.map(async (q) => {
+      q.size = await dlProbeUrlSize(q.videoUrl, q.headers, signal);
+    })
+  );
+  return {
+    title: String(d?.text || `X Post ${tweetId}`).replace(/\s+/g, ' ').slice(0, 80),
+    videoId: `tw:${tweetId}`,
+    provider: 'twitter_syndication',
+    qualities,
+    audioSource: { url: qualities[0].videoUrl, size: qualities[0].size, headers: qualities[0].headers }
+  };
+}
+
+async function dlInspectInstagram(
+  igType: string | undefined,
+  igCode: string | undefined,
+  url: string,
+  signal?: AbortSignal
+) {
+  const headers: Record<string, string> = {
+    'User-Agent': DL_BROWSER_UA,
+    'Accept-Language': 'en-US,en;q=0.9',
+    'X-IG-App-ID': '936619743392459'
+  };
+
+  if (igCode) {
+    for (const docId of ['8845758582119845', '10015901848480474']) {
+      try {
+        const res = await dlSafeAxiosRequest({
+          url: 'https://www.instagram.com/graphql/query',
+          method: 'POST',
+          timeout: 8000,
+          signal,
+          headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+          data: new URLSearchParams({
+            variables: JSON.stringify({ shortcode: igCode }),
+            doc_id: docId
+          }).toString()
+        });
+        const media = res.data?.data?.xdt_shortcode_media;
+        if (media) {
+          let videoUrl = media.video_url;
+          let height = Number(media.dimensions?.height || 720);
+          if (!videoUrl && Array.isArray(media.edge_sidecar_to_children?.edges)) {
+            const vidEdge = media.edge_sidecar_to_children.edges.find(
+              (e: any) => e?.node?.is_video && e?.node?.video_url
+            );
+            if (vidEdge) {
+              videoUrl = vidEdge.node.video_url;
+              height = Number(vidEdge.node.dimensions?.height || 720);
+            }
+          }
+          if (videoUrl) {
+            const size = await dlProbeUrlSize(videoUrl, { 'User-Agent': DL_BROWSER_UA }, signal);
+            const caption = media.edge_media_to_caption?.edges?.[0]?.node?.text || `Instagram ${igCode}`;
+            return {
+              title: String(caption).replace(/\s+/g, ' ').slice(0, 80),
+              videoId: `ig:${igCode}`,
+              provider: 'instagram_graphql',
+              qualities: [{ height, size, videoUrl, headers: { 'User-Agent': DL_BROWSER_UA } }],
+              audioSource: { url: videoUrl, size, headers: { 'User-Agent': DL_BROWSER_UA } }
+            };
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
+  const pageUrls: string[] = [];
+  if (igCode) {
+    pageUrls.push(`https://www.instagram.com/${igType || 'p'}/${igCode}/embed/captioned/`);
+    pageUrls.push(`https://www.instagram.com/p/${igCode}/embed/`);
+    pageUrls.push(`https://kkinstagram.com/${igType || 'reel'}/${igCode}/`);
+    pageUrls.push(`https://eeinstagram.com/${igType || 'reel'}/${igCode}/`);
+    pageUrls.push(`https://vxinstagram.com/${igType || 'reel'}/${igCode}/`);
+  }
+  pageUrls.push(url);
+
+  for (const target of pageUrls) {
+    try {
+      const isProxy = !/instagram\.com/i.test(new URL(target).hostname);
+      const res = await dlSafeAxiosRequest({
+        url: target,
+        method: 'GET',
+        timeout: 6500,
+        signal,
+        headers: {
+          'User-Agent': isProxy ? 'TelegramBot (like TwitterBot)' : DL_BROWSER_UA,
+          'Accept-Language': 'en-US,en;q=0.9'
+        }
+      });
+      const html = String(res.data || '');
+      const patterns = [
+        /meta[^>]*property=["']og:video(?::secure_url|:url)?["'][^>]*content=["']([^"']+)["']/i,
+        /meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:video(?::secure_url|:url)?["']/i,
+        /"video_url"\s*:\s*"([^"]+)"/,
+        /"video_versions"\s*:\s*\[\s*\{[^}]*"url"\s*:\s*"([^"]+)"/,
+        /<video[^>]*src=["']([^"']+)["']/i
+      ];
+      let foundUrl: string | null = null;
+      for (const re of patterns) {
+        const m = html.match(re);
+        if (m && m[1]) {
+          foundUrl = dlUnescapeHtmlUrl(m[1]);
+          if (foundUrl) break;
+        }
+      }
+      if (foundUrl) {
+        const titleMatch = html.match(/meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i);
+        const size = await dlProbeUrlSize(foundUrl, { 'User-Agent': DL_BROWSER_UA }, signal);
+        return {
+          title: String(titleMatch?.[1] || `Instagram ${igCode || 'Video'}`).slice(0, 80),
+          videoId: `ig:${igCode || url}`,
+          provider: isProxy ? 'instagram_mirror' : 'instagram_embed',
+          qualities: [{ height: 720, size, videoUrl: foundUrl, headers: { 'User-Agent': DL_BROWSER_UA } }],
+          audioSource: { url: foundUrl, size, headers: { 'User-Agent': DL_BROWSER_UA } }
+        };
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function dlInspectFacebook(url: string, signal?: AbortSignal) {
+  const urlsToTry = [url];
+  try {
+    const u = new URL(url);
+    const mUrl = new URL(url);
+    mUrl.hostname = 'm.facebook.com';
+    if (u.hostname !== mUrl.hostname) urlsToTry.push(mUrl.toString());
+    const mbUrl = new URL(url);
+    mbUrl.hostname = 'mbasic.facebook.com';
+    urlsToTry.push(mbUrl.toString());
+  } catch (_) {}
+
+  for (const target of urlsToTry) {
+    try {
+      const res = await dlSafeAxiosRequest({
+        url: target,
+        method: 'GET',
+        timeout: 10000,
+        signal,
+        headers: {
+          'User-Agent': DL_BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Sec-Fetch-Site': 'none',
+          'Sec-Fetch-Mode': 'navigate'
+        }
+      });
+      const html = String(res.data || '');
+      const hdPatterns = [
+        /"browser_native_hd_url"\s*:\s*"([^"]+)"/,
+        /"playable_url_quality_hd"\s*:\s*"([^"]+)"/,
+        /"hd_src_no_ratelimit"\s*:\s*"([^"]+)"/,
+        /"hd_src"\s*:\s*"([^"]+)"/
+      ];
+      const sdPatterns = [
+        /"browser_native_sd_url"\s*:\s*"([^"]+)"/,
+        /"playable_url"\s*:\s*"([^"]+)"/,
+        /"sd_src_no_ratelimit"\s*:\s*"([^"]+)"/,
+        /"sd_src"\s*:\s*"([^"]+)"/,
+        /meta[^>]*property=["']og:video(?::secure_url|:url)?["'][^>]*content=["']([^"']+)["']/i
+      ];
+
+      let hdUrl: string | null = null;
+      for (const re of hdPatterns) {
+        const m = html.match(re);
+        if (m?.[1]) {
+          hdUrl = dlUnescapeHtmlUrl(m[1]);
+          if (hdUrl) break;
+        }
+      }
+      let sdUrl: string | null = null;
+      for (const re of sdPatterns) {
+        const m = html.match(re);
+        if (m?.[1]) {
+          sdUrl = dlUnescapeHtmlUrl(m[1]);
+          if (sdUrl) break;
+        }
+      }
+      if (!hdUrl && !sdUrl) {
+        const redirMatch = html.match(/\/video_redirect\/\?src=([^"&\s]+)/i);
+        if (redirMatch?.[1]) {
+          sdUrl = dlUnescapeHtmlUrl(decodeURIComponent(redirMatch[1]));
+        }
+      }
+
+      const candidates: any[] = [];
+      if (hdUrl) candidates.push({ height: 720, size: 0, videoUrl: hdUrl, headers: { 'User-Agent': DL_BROWSER_UA } });
+      if (sdUrl && sdUrl !== hdUrl)
+        candidates.push({ height: 480, size: 0, videoUrl: sdUrl, headers: { 'User-Agent': DL_BROWSER_UA } });
+
+      if (candidates.length) {
+        await Promise.allSettled(
+          candidates.map(async (c) => {
+            c.size = await dlProbeUrlSize(c.videoUrl, c.headers, signal);
+          })
+        );
+        const titleMatch =
+          html.match(/<title[^>]*>([^<]+)<\/title>/i) ||
+          html.match(/meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i);
+        const title =
+          String(titleMatch?.[1] || 'Facebook Video').replace(/\s*\|\s*Facebook.*$/i, '').trim().slice(0, 80) ||
+          'Facebook Video';
+        return {
+          title,
+          videoId: `fb:${crypto.createHash('md5').update(url).digest('hex').slice(0, 12)}`,
+          provider: 'facebook_html',
+          qualities: candidates,
+          audioSource: { url: candidates[0].videoUrl, size: candidates[0].size, headers: candidates[0].headers }
+        };
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function dlInspectReddit(url: string, signal?: AbortSignal) {
+  try {
+    const clean = url.split('?')[0].replace(/\/$/, '');
+    const res = await dlSafeAxiosRequest({
+      url: `${clean}.json`,
+      method: 'GET',
+      timeout: 8000,
+      signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; TelegramBot/1.0)', Accept: 'application/json' }
+    });
+    const post = res.data?.[0]?.data?.children?.[0]?.data;
+    const media = post?.secure_media?.reddit_video || post?.crosspost_parent_list?.[0]?.secure_media?.reddit_video;
+    if (media?.fallback_url) {
+      const videoUrl = dlUnescapeHtmlUrl(media.fallback_url);
+      if (videoUrl) {
+        const base = videoUrl.split('/DASH_')[0];
+        let audioUrl: string | null = null;
+        for (const audioName of ['DASH_AUDIO_128.mp4', 'DASH_AUDIO_64.mp4', 'DASH_audio.mp4']) {
+          const cand = `${base}/${audioName}`;
+          const sz = await dlProbeUrlSize(cand, {}, signal);
+          if (sz > 0) {
+            audioUrl = cand;
+            break;
+          }
+        }
+        const size = await dlProbeUrlSize(videoUrl, {}, signal);
+        return {
+          title: String(post.title || 'Reddit Video').slice(0, 80),
+          videoId: `rd:${post.id || url}`,
+          provider: 'reddit_json',
+          qualities: [{ height: Number(media.height || 720), size, videoUrl, audioUrl, headers: { 'User-Agent': DL_BROWSER_UA } }],
+          audioSource: audioUrl ? { url: audioUrl, headers: { 'User-Agent': DL_BROWSER_UA } } : { url: videoUrl, headers: { 'User-Agent': DL_BROWSER_UA } }
+        };
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+async function dlInspectVimeo(vimeoId: string | null | undefined, signal?: AbortSignal) {
+  if (!vimeoId) return null;
+  const res = await dlSafeAxiosRequest({
+    url: `https://player.vimeo.com/video/${vimeoId}/config`,
+    method: 'GET',
+    timeout: 8000,
+    signal,
+    headers: { 'User-Agent': DL_BROWSER_UA, Referer: 'https://vimeo.com/' }
+  });
+  const prog = res.data?.request?.files?.progressive;
+  if (!Array.isArray(prog) || !prog.length) return null;
+  const candidates = prog
+    .filter((p: any) => p.url)
+    .map((p: any) => ({
+      height: Number(p.height || 720),
+      size: Number(p.size || 0),
+      videoUrl: p.url,
+      headers: { 'User-Agent': DL_BROWSER_UA, Referer: 'https://vimeo.com/' },
+      score: Number(p.height || 0)
+    }));
+  const qualities = dlPickQualitySubset(candidates);
+  if (!qualities.length) return null;
+  return {
+    title: String(res.data?.video?.title || `Vimeo ${vimeoId}`).slice(0, 80),
+    videoId: `vm:${vimeoId}`,
+    provider: 'vimeo_config',
+    qualities,
+    audioSource: { url: qualities[0].videoUrl, size: qualities[0].size, headers: qualities[0].headers }
+  };
+}
+
+async function dlInspectCobalt(url: string, signal?: AbortSignal) {
+  const configured = String(process.env.COBALT_API_URL || '').trim().replace(/\/$/, '');
+  if (!configured) return null;
+  const apiKey = String(process.env.COBALT_API_KEY || '').trim();
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    'User-Agent': DL_BROWSER_UA,
+    ...(apiKey ? { Authorization: `Api-Key ${apiKey}` } : {})
+  };
+
+  for (const [endpoint, body] of [
+    [`${configured}/`, { url, videoQuality: '720' }],
+    [`${configured}/api/json`, { url, vQuality: '720' }]
+  ] as Array<[string, any]>) {
+    try {
+      const res = await dlSafeAxiosRequest({
+        url: endpoint,
+        method: 'POST',
+        timeout: 10000,
+        signal,
+        headers,
+        data: body
+      });
+      const d = res.data;
+      if (!d) continue;
+      let directUrl: string | null = null;
+      if ((d.status === 'tunnel' || d.status === 'redirect' || d.status === 'stream') && d.url) {
+        directUrl = d.url;
+      } else if (d.status === 'picker' && Array.isArray(d.picker)) {
+        const vid = d.picker.find((p: any) => p.type === 'video' && p.url) || d.picker.find((p: any) => p.url);
+        if (vid) directUrl = vid.url;
+      }
+      if (directUrl) {
+        const size = await dlProbeUrlSize(directUrl, {}, signal);
+        return {
+          title: String(d.filename || 'Video').replace(/\.[a-z0-9]{2,5}$/i, '').slice(0, 80),
+          videoId: `cb:${crypto.createHash('md5').update(url).digest('hex').slice(0, 12)}`,
+          provider: 'cobalt',
+          qualities: [{ height: 720, size, videoUrl: directUrl, headers: { 'User-Agent': DL_BROWSER_UA } }],
+          audioSource: { url: directUrl, size, headers: { 'User-Agent': DL_BROWSER_UA } }
+        };
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function dlInspectDirectOrGenericHtml(url: string, signal?: AbortSignal) {
+  try {
+    const head = await dlSafeAxiosRequest({
+      url,
+      method: 'HEAD',
+      timeout: 6000,
+      signal,
+      headers: { 'User-Agent': DL_BROWSER_UA }
+    });
+    const ct = String(head.headers?.['content-type'] || '').toLowerCase();
+    const len = Number(head.headers?.['content-length'] || 0);
+    if (
+      ct.startsWith('video/') ||
+      ct.startsWith('audio/') ||
+      /\.(?:mp4|webm|mov|mkv|m4v|mp3|m4a|m3u8)(?:$|\?)/i.test(url)
+    ) {
+      const isHls = ct.includes('mpegurl') || /\.m3u8(?:$|\?)/i.test(url);
+      const isAud = ct.startsWith('audio/') || /\.(?:mp3|m4a)(?:$|\?)/i.test(url);
+      const nameFromUrl = path.basename(new URL(url).pathname).replace(/\.[a-z0-9]{2,5}$/i, '') || 'Media File';
+      return {
+        title: nameFromUrl.slice(0, 80),
+        videoId: `dir:${crypto.createHash('md5').update(url).digest('hex').slice(0, 12)}`,
+        provider: 'direct_media',
+        qualities: [{ height: isAud ? 360 : 720, size: len, videoUrl: url, isHls, headers: { 'User-Agent': DL_BROWSER_UA } }],
+        audioSource: { url, size: len, isHls, headers: { 'User-Agent': DL_BROWSER_UA } }
+      };
+    }
+  } catch (_) {}
+
+  const res = await dlSafeAxiosRequest({
+    url,
+    method: 'GET',
+    timeout: 10000,
+    signal,
+    headers: { 'User-Agent': DL_BROWSER_UA, Accept: 'text/html,application/xhtml+xml,*/*' }
+  });
+  const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+  if (ct.startsWith('video/') || ct.startsWith('audio/')) {
+    if (res.data && typeof res.data.destroy === 'function') res.data.destroy();
+    return {
+      title: 'Media File',
+      videoId: `dir:${crypto.createHash('md5').update(url).digest('hex').slice(0, 12)}`,
+      provider: 'direct_media',
+      qualities: [{ height: 720, size: Number(res.headers?.['content-length'] || 0), videoUrl: url, headers: { 'User-Agent': DL_BROWSER_UA } }],
+      audioSource: { url, size: Number(res.headers?.['content-length'] || 0), headers: { 'User-Agent': DL_BROWSER_UA } }
+    };
+  }
+  const html = typeof res.data === 'string' ? res.data : '';
+  if (!html) return null;
+
+  const patterns = [
+    /meta[^>]*property=["']og:video(?::secure_url|:url)?["'][^>]*content=["']([^"']+)["']/i,
+    /meta[^>]*content=["']([^"']+)["'][^>]*property=["']og:video(?::secure_url|:url)?["']/i,
+    /meta[^>]*name=["']twitter:player:stream["'][^>]*content=["']([^"']+)["']/i,
+    /"contentUrl"\s*:\s*"([^"]+)"/i,
+    /<(?:video|source)[^>]*src=["']([^"']+)["']/i,
+    /(https?:\/\/[^\s"'<>\\]+\.(?:mp4|m3u8)(?:\?[^\s"'<>\\]*)?)/i
+  ];
+
+  let mediaUrl: string | null = null;
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m?.[1]) {
+      mediaUrl = dlUnescapeHtmlUrl(m[1]);
+      if (mediaUrl) break;
+    }
+  }
+  if (!mediaUrl) return null;
+
+  const titleMatch =
+    html.match(/meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i) ||
+    html.match(/<title[^>]*>([^<]+)<\/title>/i);
+  const isHls = /\.m3u8(?:$|\?)/i.test(mediaUrl);
+  const size = isHls ? 0 : await dlProbeUrlSize(mediaUrl, { Referer: url }, signal);
+
+  return {
+    title: String(titleMatch?.[1] || 'Video').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Video',
+    videoId: `gen:${crypto.createHash('md5').update(url).digest('hex').slice(0, 12)}`,
+    provider: 'generic_html',
+    qualities: [{ height: 720, size, videoUrl: mediaUrl, isHls, headers: { 'User-Agent': DL_BROWSER_UA, Referer: url } }],
+    audioSource: { url: mediaUrl, size, isHls, headers: { 'User-Agent': DL_BROWSER_UA, Referer: url } }
+  };
+}
+
+async function dlInspectYtDlp(url: string, platform: string, signal?: AbortSignal) {
+  const ytdlp = await dlResolveYtDlpCmd();
+  if (!ytdlp) return null;
+  const cookiesFile = dlResolveCookiesFile();
+  const baseArgs = [
+    ...ytdlp.prefixArgs,
     '--dump-single-json',
     '--skip-download',
     '--no-warnings',
     '--no-playlist',
+    '--geo-bypass',
     '--socket-timeout',
-    '30',
-    url
-  ]);
-  const info = JSON.parse(stdout);
-  const duration = Number(info.duration || 0);
-  const byHeight = new Map<number, number>();
+    '20'
+  ];
+  if (cookiesFile) baseArgs.push('--cookies', cookiesFile);
 
+  const attempts = [baseArgs];
+  if (platform === 'youtube') {
+    attempts.push([...baseArgs, '--extractor-args', 'youtube:player_client=android,ios,web']);
+  }
+
+  let info: any = null;
+  let lastErr: any = null;
+  for (const args of attempts) {
+    try {
+      const { stdout } = await dlRunProcess(ytdlp.cmd, [...args, url], { signal });
+      info = JSON.parse(stdout);
+      if (info) break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (!info) {
+    if (lastErr) throw lastErr;
+    return null;
+  }
+
+  const duration = Number(info.duration || 0);
+  const candidates: any[] = [];
   for (const f of info.formats || []) {
     const h = Number(f.height || 0);
     if (!h || !f.vcodec || f.vcodec === 'none') continue;
     let size = Number(f.filesize || f.filesize_approx || 0);
-    if (!size && f.tbr && duration) {
-      size = ((Number(f.tbr) * 1000) / 8) * duration;
-    }
-    if ((!f.acodec || f.acodec === 'none') && duration) {
-      size = (size || 0) + ((128 * 1000) / 8) * duration;
-    }
-    const prev = byHeight.get(h);
-    if (!prev || (size || 0) > (prev || 0)) {
-      byHeight.set(h, size || 0);
-    }
+    if (!size && f.tbr && duration) size = ((Number(f.tbr) * 1000) / 8) * duration;
+    if ((!f.acodec || f.acodec === 'none') && duration) size = (size || 0) + ((128 * 1000) / 8) * duration;
+    candidates.push({
+      height: h,
+      size: size || 0,
+      useYtDlp: true,
+      score: Number(f.tbr || size || h)
+    });
   }
-
-  const heights = [...byHeight.keys()].sort((a, b) => b - a);
-  let chosen = heights;
-  if (heights.length >= 3) {
-    chosen = [heights[0], heights[Math.floor(heights.length / 2)], heights[heights.length - 1]];
+  const qualities = dlPickQualitySubset(candidates);
+  if (!qualities.length) {
+    qualities.push({
+      height: Number(info.height || 720),
+      size: Number(info.filesize || info.filesize_approx || 0),
+      useYtDlp: true
+    });
   }
-
   return {
     title: String(info.title || 'Video').slice(0, 80),
-    videoId: `${info.extractor_key || 'x'}:${info.id || url}`,
-    qualities: chosen.map((h) => ({ height: h, size: byHeight.get(h) || 0 }))
+    videoId: `${info.extractor_key || 'ytdlp'}:${info.id || url}`,
+    provider: 'yt_dlp',
+    qualities,
+    audioSource: { useYtDlp: true }
   };
+}
+
+function dlClassifyError(err: any): DlError {
+  if (err instanceof DlError) return err;
+  const msg = String(err?.message || err || '');
+  if (/cancelled|aborted/i.test(msg)) return new DlError('cancelled', msg);
+  if (/not a bot|confirm you.?re not a bot|bot check/i.test(msg)) return new DlError('bot_check', msg);
+  if (/private|sign in|login|protected|members-only|age[- ]restrict/i.test(msg)) return new DlError('private', msg);
+  if (/unavailable|not available|removed|deleted|copyright|not found|404|410|geo|country/i.test(msg))
+    return new DlError('unavailable', msg);
+  if (/429|rate limit|too many requests/i.test(msg)) return new DlError('rate_limited', msg);
+  if (/timeout|timed out|etimedout|econnaborted|enotfound|econnrefused|network/i.test(msg))
+    return new DlError('timeout', msg);
+  return new DlError('unsupported', msg);
+}
+
+function dlFormatUserError(err: any, context: 'inspect' | 'download' = 'inspect'): string {
+  const classified = dlClassifyError(err);
+  switch (classified.code) {
+    case 'bot_check':
+      return '⏳ YouTube temporarily blocked automated requests from this server ("not a bot" check). Please try again shortly or try another link.';
+    case 'private':
+      return '🔒 This link appears to be private, login-protected, or age-restricted, so it cannot be downloaded.';
+    case 'unavailable':
+      return '⚠️ This media is unavailable, deleted, or restricted in this region.';
+    case 'rate_limited':
+    case 'timeout':
+    case 'network':
+      return '⏳ Download providers are temporarily busy or timed out. Please try again in a moment or send another link.';
+    case 'too_large':
+      return '⚠️ This file is too large for Telegram (50 MB bot limit). Try a lower quality or Audio (MP3).';
+    default:
+      return context === 'download'
+        ? '❌ Could not download or send this media across our providers. Please try a lower quality or another link.'
+        : '❌ Could not find downloadable video or audio at this link. Please check the URL or try another link.';
+  }
+}
+
+async function dlInspectInfo(
+  rawUrl: string,
+  opts: { skipProviders?: string[]; signal?: AbortSignal } = {}
+): Promise<any> {
+  const { skipProviders = [], signal } = opts;
+  const meta = await dlNormalizeAndResolveUrl(rawUrl, signal);
+  const url = meta.normalizedUrl;
+
+  const providerChain: Array<[string, () => Promise<any>]> = [];
+  if (meta.platform === 'youtube') {
+    providerChain.push(
+      ['youtube_innertube_android_vr', () => dlInspectYoutubeInnertube(meta.youtubeId, 'ANDROID_VR', signal)],
+      ['youtube_innertube_ios', () => dlInspectYoutubeInnertube(meta.youtubeId, 'IOS', signal)],
+      ['youtube_innertube_tvhtml5', () => dlInspectYoutubeInnertube(meta.youtubeId, 'TVHTML5', signal)],
+      ['youtube_html', () => dlInspectYoutubeHtml(meta.youtubeId, signal)],
+      ['yt_dlp', () => dlInspectYtDlp(url, meta.platform, signal)],
+      ['cobalt', () => dlInspectCobalt(url, signal)],
+      ['piped_invidious', () => dlInspectPipedInvidious(meta.youtubeId, signal)]
+    );
+  } else if (meta.platform === 'tiktok') {
+    providerChain.push(
+      ['tikwm', () => dlInspectTikWm(url, signal)],
+      ['tiktok_html', () => dlInspectTikTokHtml(url, signal)],
+      ['yt_dlp', () => dlInspectYtDlp(url, meta.platform, signal)],
+      ['cobalt', () => dlInspectCobalt(url, signal)]
+    );
+  } else if (meta.platform === 'twitter') {
+    providerChain.push(
+      ['fxtwitter', () => dlInspectFxTwitter(meta.tweetUser, meta.tweetId, signal)],
+      ['vxtwitter', () => dlInspectVxTwitter(meta.tweetUser, meta.tweetId, signal)],
+      ['twitter_syndication', () => dlInspectTwitterSyndication(meta.tweetId, signal)],
+      ['yt_dlp', () => dlInspectYtDlp(url, meta.platform, signal)],
+      ['cobalt', () => dlInspectCobalt(url, signal)]
+    );
+  } else if (meta.platform === 'instagram') {
+    providerChain.push(
+      ['instagram', () => dlInspectInstagram(meta.igType, meta.igCode, url, signal)],
+      ['yt_dlp', () => dlInspectYtDlp(url, meta.platform, signal)],
+      ['cobalt', () => dlInspectCobalt(url, signal)],
+      ['generic_html', () => dlInspectDirectOrGenericHtml(url, signal)]
+    );
+  } else if (meta.platform === 'facebook') {
+    providerChain.push(
+      ['facebook_html', () => dlInspectFacebook(url, signal)],
+      ['yt_dlp', () => dlInspectYtDlp(url, meta.platform, signal)],
+      ['cobalt', () => dlInspectCobalt(url, signal)],
+      ['generic_html', () => dlInspectDirectOrGenericHtml(url, signal)]
+    );
+  } else if (meta.platform === 'reddit') {
+    providerChain.push(
+      ['reddit_json', () => dlInspectReddit(url, signal)],
+      ['yt_dlp', () => dlInspectYtDlp(url, meta.platform, signal)],
+      ['generic_html', () => dlInspectDirectOrGenericHtml(url, signal)]
+    );
+  } else if (meta.platform === 'vimeo') {
+    providerChain.push(
+      ['vimeo_config', () => dlInspectVimeo(meta.vimeoId, signal)],
+      ['yt_dlp', () => dlInspectYtDlp(url, meta.platform, signal)],
+      ['generic_html', () => dlInspectDirectOrGenericHtml(url, signal)]
+    );
+  } else {
+    providerChain.push(
+      ['yt_dlp', () => dlInspectYtDlp(url, meta.platform, signal)],
+      ['cobalt', () => dlInspectCobalt(url, signal)],
+      ['generic_html', () => dlInspectDirectOrGenericHtml(url, signal)]
+    );
+  }
+
+  let bestError: DlError | null = null;
+  const attemptNotes: string[] = [];
+  for (const [name, fn] of providerChain) {
+    if (skipProviders.includes(name)) continue;
+    if (signal?.aborted) throw new DlError('cancelled', 'Download cancelled');
+    try {
+      const result = await fn();
+      if (result && Array.isArray(result.qualities) && result.qualities.length) {
+        return {
+          ...result,
+          normalizedUrl: url,
+          platform: meta.platform
+        };
+      }
+    } catch (err) {
+      const classified = dlClassifyError(err);
+      if (classified.code === 'cancelled') throw classified;
+      if (
+        !bestError ||
+        ['private', 'unavailable'].includes(classified.code) ||
+        (classified.code === 'bot_check' && !['private', 'unavailable'].includes(bestError.code))
+      ) {
+        bestError = classified;
+      }
+      attemptNotes.push(`${name}: ${classified.message}`);
+      if (process.env.DL_DEBUG === '1') {
+        console.log(`[VIDEO DOWNLOADER] Inspect provider ${name} failed for ${url}:`, classified.message);
+      }
+    }
+  }
+  if (process.env.DL_DEBUG === '1' && attemptNotes.length) {
+    console.log(`[VIDEO DOWNLOADER] All inspect providers failed for ${url}:`, attemptNotes.join(' | '));
+  }
+  throw bestError || new DlError('unsupported', 'No downloadable media found across providers');
 }
 
 async function dlGetDuration(file: string): Promise<number> {
@@ -2752,67 +4646,321 @@ async function dlGetDuration(file: string): Promise<number> {
   return dur;
 }
 
-async function dlDownloadFile(
+async function dlVerifyMediaFile(filePath: string) {
+  const st = await fsPromises.stat(filePath).catch(() => null);
+  if (!st || st.size < 1024) throw new Error('Downloaded file is empty or incomplete');
+  const { stdout } = await dlRunProcess('ffprobe', [
+    '-v',
+    'error',
+    '-show_entries',
+    'stream=codec_type',
+    '-of',
+    'json',
+    filePath
+  ]);
+  const parsed = JSON.parse(stdout);
+  if (!Array.isArray(parsed?.streams) || !parsed.streams.length) {
+    throw new Error('Downloaded file contains no playable audio or video streams');
+  }
+}
+
+async function dlStreamToFile(
   url: string,
+  destPath: string,
+  headers: Record<string, string> = {},
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal
+): Promise<string> {
+  const res = await dlSafeAxiosRequest(
+    {
+      url,
+      method: 'GET',
+      timeout: 60000,
+      signal,
+      responseType: 'stream',
+      headers: { 'User-Agent': DL_BROWSER_UA, ...headers }
+    },
+    6
+  );
+
+  const ct = String(res.headers?.['content-type'] || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml') || ct.includes('application/json')) {
+    if (res.data && typeof res.data.destroy === 'function') res.data.destroy();
+    throw new Error(`Unexpected content-type ${ct}`);
+  }
+
+  const total = Number(res.headers?.['content-length'] || 0);
+  let downloaded = 0;
+
+  res.data.on('data', (chunk: Buffer) => {
+    downloaded += chunk.length;
+    if (total > 0 && onProgress) {
+      onProgress(Math.max(0, Math.min(100, (downloaded * 100) / total)));
+    }
+  });
+
+  const writer = fsSync.createWriteStream(destPath);
+  try {
+    await pipeline(res.data, writer, { signal });
+  } catch (err) {
+    await fsPromises.rm(destPath, { force: true }).catch(() => {});
+    throw err;
+  }
+
+  const st = await fsPromises.stat(destPath).catch(() => null);
+  if (!st || st.size < 1024) {
+    await fsPromises.rm(destPath, { force: true }).catch(() => {});
+    throw new Error('Stream ended prematurely');
+  }
+  return destPath;
+}
+
+async function dlDownloadCandidate(
+  cand: any,
+  mode: string,
+  folder: string,
+  stage: DlStage,
+  signal: AbortSignal,
+  fallbackUrl: string
+): Promise<string> {
+  if (cand.useYtDlp) {
+    const ytdlp = await dlResolveYtDlpCmd();
+    if (!ytdlp) throw new Error('yt-dlp not available');
+    const cookiesFile = dlResolveCookiesFile();
+    const outtmpl = path.join(folder, '%(title).80s.%(ext)s');
+    const args = [
+      ...ytdlp.prefixArgs,
+      '--newline',
+      '--no-warnings',
+      '--no-playlist',
+      '--geo-bypass',
+      '--socket-timeout',
+      '25',
+      '--output',
+      outtmpl
+    ];
+    if (cookiesFile) args.push('--cookies', cookiesFile);
+    if (mode === 'a') {
+      args.push('--format', 'bestaudio/best', '--extract-audio', '--audio-format', 'mp3', '--audio-quality', '192K');
+    } else {
+      const h = Number(cand.height || 720);
+      args.push('--format', `bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`, '--merge-output-format', 'mp4');
+    }
+    args.push(fallbackUrl);
+
+    await dlRunProcess(ytdlp.cmd, args, {
+      signal,
+      cwd: folder,
+      onLine(line) {
+        const pctMatch = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+        if (pctMatch) stage.percent = Math.max(0, Math.min(100, Number(pctMatch[1])));
+      }
+    });
+
+    const entries = await fsPromises.readdir(folder);
+    const files: Array<{ full: string; size: number }> = [];
+    for (const name of entries) {
+      const full = path.join(folder, name);
+      const st = await fsPromises.stat(full).catch(() => null);
+      if (st && st.isFile()) files.push({ full, size: st.size });
+    }
+    files.sort((a, b) => b.size - a.size);
+    if (!files[0]?.full) throw new Error('yt-dlp produced no output file');
+    return files[0].full;
+  }
+
+  const targetUrl = mode === 'a' ? cand.url || cand.audioUrl || cand.videoUrl : cand.videoUrl;
+  if (!targetUrl) throw new Error('Missing media stream URL');
+  await dlAssertSafePublicUrl(targetUrl);
+  const headers: Record<string, string> = cand.headers || { 'User-Agent': DL_BROWSER_UA };
+
+  if (cand.isHls) {
+    const outPath = path.join(folder, mode === 'a' ? 'output.mp3' : 'output.mp4');
+    const headerLines = Object.entries(headers)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join('\r\n');
+    const ffArgs = ['-y'];
+    if (headerLines) ffArgs.push('-headers', `${headerLines}\r\n`);
+    ffArgs.push('-i', targetUrl);
+    if (mode === 'a') {
+      ffArgs.push('-vn', '-c:a', 'libmp3lame', '-b:a', '192k', outPath);
+    } else {
+      ffArgs.push('-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', '+faststart', outPath);
+    }
+    stage.fake = true;
+    try {
+      await dlRunProcess('ffmpeg', ffArgs, { signal });
+    } finally {
+      stage.fake = false;
+    }
+    await dlVerifyMediaFile(outPath);
+    return outPath;
+  }
+
+  if (mode === 'a') {
+    const rawAudio = path.join(folder, 'audio_raw.dat');
+    await dlStreamToFile(
+      targetUrl,
+      rawAudio,
+      headers,
+      (p) => {
+        stage.percent = p;
+      },
+      signal
+    );
+    await dlVerifyMediaFile(rawAudio);
+    const mp3Out = path.join(folder, 'audio.mp3');
+    await dlRunProcess('ffmpeg', ['-y', '-i', rawAudio, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', mp3Out], {
+      signal
+    });
+    await fsPromises.rm(rawAudio, { force: true }).catch(() => {});
+    return mp3Out;
+  }
+
+  if (cand.audioUrl) {
+    await dlAssertSafePublicUrl(cand.audioUrl);
+    const vidPart = path.join(folder, 'video_part.dat');
+    const audPart = path.join(folder, 'audio_part.dat');
+    let vPct = 0;
+    let aPct = 0;
+    const updateBoth = () => {
+      stage.percent = Math.min(98, vPct * 0.8 + aPct * 0.2);
+    };
+    await Promise.all([
+      dlStreamToFile(
+        targetUrl,
+        vidPart,
+        headers,
+        (p) => {
+          vPct = p;
+          updateBoth();
+        },
+        signal
+      ),
+      dlStreamToFile(
+        cand.audioUrl,
+        audPart,
+        headers,
+        (p) => {
+          aPct = p;
+          updateBoth();
+        },
+        signal
+      )
+    ]);
+    const muxOut = path.join(folder, 'merged.mp4');
+    try {
+      await dlRunProcess(
+        'ffmpeg',
+        ['-y', '-i', vidPart, '-i', audPart, '-c:v', 'copy', '-c:a', 'aac', '-shortest', '-movflags', '+faststart', muxOut],
+        { signal }
+      );
+    } catch (_) {
+      await dlRunProcess(
+        'ffmpeg',
+        ['-y', '-i', vidPart, '-i', audPart, '-c:v', 'libx264', '-preset', 'veryfast', '-c:a', 'aac', '-shortest', '-movflags', '+faststart', muxOut],
+        { signal }
+      );
+    }
+    await fsPromises.rm(vidPart, { force: true }).catch(() => {});
+    await fsPromises.rm(audPart, { force: true }).catch(() => {});
+    await dlVerifyMediaFile(muxOut);
+    stage.percent = 100;
+    return muxOut;
+  }
+
+  const rawVideo = path.join(folder, 'video_raw.mp4');
+  await dlStreamToFile(
+    targetUrl,
+    rawVideo,
+    headers,
+    (p) => {
+      stage.percent = p;
+    },
+    signal
+  );
+  await dlVerifyMediaFile(rawVideo);
+  return rawVideo;
+}
+
+async function dlDownloadFile(
+  item: any,
   mode: string,
   height: number | null,
   folder: string,
   stage: DlStage,
   signal: AbortSignal
 ) {
-  const outtmpl = path.join(folder, '%(title).80s.%(ext)s');
-  const args = [
-    '--newline',
-    '--no-warnings',
-    '--no-playlist',
-    '--socket-timeout',
-    '30',
-    '--output',
-    outtmpl
-  ];
+  const attempts: Array<{ label: string; cand: any }> = [];
+  const subFolder = () => path.join(folder, dlToken());
 
   if (mode === 'a') {
-    args.push(
-      '--format',
-      'bestaudio/best',
-      '--extract-audio',
-      '--audio-format',
-      'mp3',
-      '--audio-quality',
-      '192K'
-    );
-  } else {
-    const h = Number(height || 720);
-    args.push(
-      '--format',
-      `bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`,
-      '--merge-output-format',
-      'mp4'
-    );
-  }
-
-  args.push(url);
-
-  await dlRunProcess('yt-dlp', args, {
-    signal,
-    cwd: folder,
-    onLine(line) {
-      const pctMatch = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
-      if (pctMatch) {
-        stage.percent = Math.max(0, Math.min(100, Number(pctMatch[1])));
+    if (item.audioSource) attempts.push({ label: `${item.provider}:audio`, cand: item.audioSource });
+    for (const q of item.qualities || []) {
+      if (q.videoUrl && q.videoUrl !== item.audioSource?.url) {
+        attempts.push({ label: `${item.provider}:vid2aud:${q.height}`, cand: q });
       }
     }
-  });
-
-  const entries = await fsPromises.readdir(folder);
-  const files: Array<{ full: string; size: number }> = [];
-  for (const name of entries) {
-    const full = path.join(folder, name);
-    const st = await fsPromises.stat(full).catch(() => null);
-    if (st && st.isFile()) files.push({ full, size: st.size });
+  } else {
+    const exact = (item.qualities || []).find((q: any) => Number(q.height) === Number(height));
+    if (exact) attempts.push({ label: `${item.provider}:${exact.height}`, cand: exact });
+    for (const q of item.qualities || []) {
+      if (q !== exact) attempts.push({ label: `${item.provider}:${q.height}`, cand: q });
+    }
   }
-  files.sort((a, b) => b.size - a.size);
-  return files[0]?.full || null;
+
+  if (await dlResolveYtDlpCmd()) {
+    attempts.push({ label: 'yt_dlp_fallback', cand: { useYtDlp: true, height: height || 720 } });
+  }
+
+  let lastErr: any = null;
+  for (const att of attempts) {
+    if (signal?.aborted) throw new DlError('cancelled', 'Download cancelled');
+    const dir = subFolder();
+    await fsPromises.mkdir(dir, { recursive: true });
+    try {
+      const filePath = await dlDownloadCandidate(
+        att.cand,
+        mode,
+        dir,
+        stage,
+        signal,
+        item.normalizedUrl || item.url
+      );
+      if (filePath && fsSync.existsSync(filePath)) return filePath;
+    } catch (err) {
+      dlWipe(dir);
+      const classified = dlClassifyError(err);
+      if (classified.code === 'cancelled') throw classified;
+      lastErr = classified;
+      if (process.env.DL_DEBUG === '1') {
+        console.log(`[VIDEO DOWNLOADER] Download attempt ${att.label} failed:`, classified.message);
+      }
+    }
+  }
+
+  try {
+    const alt = await dlInspectInfo(item.normalizedUrl || item.url, {
+      skipProviders: [item.provider].filter(Boolean),
+      signal
+    });
+    const altCand =
+      mode === 'a'
+        ? alt.audioSource || alt.qualities?.[0]
+        : alt.qualities?.find((q: any) => Number(q.height) <= Number(height || 720)) || alt.qualities?.[0];
+    if (altCand) {
+      const dir = subFolder();
+      await fsPromises.mkdir(dir, { recursive: true });
+      const filePath = await dlDownloadCandidate(altCand, mode, dir, stage, signal, alt.normalizedUrl || item.url);
+      if (filePath && fsSync.existsSync(filePath)) return filePath;
+    }
+  } catch (err) {
+    const classified = dlClassifyError(err);
+    if (classified.code === 'cancelled') throw classified;
+    lastErr = classified;
+  }
+
+  throw lastErr || new DlError('unsupported', 'Download failed across all providers');
 }
 
 async function dlCompressVideo(
@@ -2875,12 +5023,15 @@ async function dlUploadFile(
   signal: AbortSignal
 ) {
   const total = (await fsPromises.stat(filePath)).size;
+  if (total > 49.5 * 1024 * 1024) {
+    throw new DlError('too_large', 'File exceeds Telegram 50 MB upload limit');
+  }
   let sent = 0;
   const source = fsSync.createReadStream(filePath);
   const meter = new Transform({
     transform(chunk, _enc, cb) {
       if (signal?.aborted) {
-        cb(new Error('Download cancelled'));
+        cb(new DlError('cancelled', 'Download cancelled'));
         return;
       }
       sent += chunk.length;
@@ -2926,6 +5077,86 @@ setInterval(() => {
 }, 1800 * 1000);
 
 export function configureBotHandlers(bot: Telegraf<any>): void {
+  const apSetupSessions = new Map<
+    number,
+    {
+      step: 'await_message' | 'await_url' | 'await_button_text';
+      chatId: number;
+      message: string;
+      entities: any[];
+      url: string;
+      buttonText: string;
+    }
+  >();
+
+  async function sendApSetupMessage(
+    ctx: any,
+    chatId: number,
+    text: string,
+    markupExtra: any = {},
+    options: { rawText?: boolean; entities?: any[] } = {}
+  ) {
+    const rendered = options.rawText
+      ? { text: String(text || ''), entities: options.entities || [] }
+      : renderBotText(text);
+    const sent: any = await sendWithStyleFallback(
+      (opts) => ctx.telegram.sendMessage(chatId, rendered.text || '(Empty)', opts),
+      {
+        entities: rendered.entities && rendered.entities.length ? rendered.entities : undefined,
+        ...markupExtra
+      }
+    );
+    if (chatId && sent && sent.message_id) {
+      replaceTrackedBotMessages(ctx, chatId, [sent.message_id]);
+    }
+    return sent;
+  }
+
+  async function promptApStep1(ctx: any, chatId: number) {
+    const existing = readApConfig();
+    const lines = ['🔗 /ap লিংক সেটআপ (ধাপ ১/৩)'];
+    if (existing) {
+      lines.push(`বর্তমান সেভ করা বাটন: ${existing.buttonText}`);
+      lines.push('নতুন তথ্য দিলে আগের সেটআপ আপডেট হয়ে যাবে।');
+    }
+    lines.push('', 'প্রথমে বাটনের উপরে দেখানোর জন্য মেসেজ টেক্সট পাঠান 👇');
+
+    return sendApSetupMessage(ctx, chatId, lines.join('\n'), {
+      reply_markup: {
+        inline_keyboard: attachCancelOnlyRow([], 'ap:cancel')
+      }
+    });
+  }
+
+  async function promptApStep2(ctx: any, chatId: number) {
+    const text = [
+      '🔗 /ap লিংক সেটআপ (ধাপ ২/৩)',
+      '',
+      'এবার বাটনের জন্য একটি সঠিক URL / লিংক পাঠান 👇',
+      'যেমন: https://example.com বা https://t.me/channel'
+    ].join('\n');
+
+    return sendApSetupMessage(ctx, chatId, text, {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow([], 'ap:back_msg', 'ap:cancel')
+      }
+    });
+  }
+
+  async function promptApStep3(ctx: any, chatId: number) {
+    const text = [
+      '🔗 /ap লিংক সেটআপ (ধাপ ৩/৩)',
+      '',
+      'এবার বাটনের নাম (Button Label) পাঠান 👇',
+      'যেমন: Join Channel বা Visit Link'
+    ].join('\n');
+
+    return sendApSetupMessage(ctx, chatId, text, {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow([], 'ap:back_url', 'ap:cancel')
+      }
+    });
+  }
 
   bot.on('chat_join_request', async (ctx: any) => {
     const req = ctx.chatJoinRequest;
@@ -2989,27 +5220,99 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return next();
   });
 
+  bot.command(['addlink', 'setap', 'add_link', 'set_ap'], async (ctx: any) => {
+    const userId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    if (!userId || !chatId) return;
+
+    if (!isEnvAdmin(userId)) {
+      const denied = await sendApSetupMessage(
+        ctx,
+        chatId,
+        '⛔ এই কমান্ডটি শুধুমাত্র অ্যাডমিনের জন্য।',
+        buildMainKeyboard()
+      );
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return denied;
+    }
+
+    downloaderModeUsers.delete(userId);
+    apSetupSessions.set(Number(userId), {
+      step: 'await_message',
+      chatId,
+      message: '',
+      entities: [],
+      url: '',
+      buttonText: ''
+    });
+
+    const sent = await promptApStep1(ctx, chatId);
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return sent;
+  });
+
+  bot.command('ap', async (ctx: any) => {
+    const chatId = ctx.chat?.id;
+    if (!chatId) return;
+
+    const cfg = readApConfig();
+    if (!cfg) {
+      const emptyMsg = await sendApSetupMessage(
+        ctx,
+        chatId,
+        '⚠️ এখনো কোনো /ap লিংক বা মেসেজ সেট করা হয়নি।\nঅ্যাডমিনকে আগে /addlink অথবা /setap দিয়ে সেটআপ করতে বলুন।',
+        buildMainKeyboard()
+      );
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return emptyMsg;
+    }
+
+    const inlineMarkup = {
+      reply_markup: {
+        inline_keyboard: [[{ text: cfg.buttonText, url: cfg.url }]]
+      }
+    };
+
+    let sent: any;
+    try {
+      sent = await ctx.telegram.sendMessage(chatId, cfg.message, {
+        entities: cfg.entities && cfg.entities.length ? cfg.entities : undefined,
+        ...inlineMarkup
+      });
+    } catch {
+      sent = await ctx.telegram.sendMessage(chatId, cfg.message, inlineMarkup);
+    }
+
+    if (sent && sent.message_id) {
+      replaceTrackedBotMessages(ctx, chatId, [sent.message_id]);
+    }
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return sent;
+  });
+
   bot.command('admin', async (ctx: any) => {
     const userId = ctx.from.id;
     if (!isEnvAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
-    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    apSetupSessions.delete(Number(userId));
     saveDraft(userId, { step: 'idle', pending_bot_emoji: null, btn_draft: {} });
-    return openAdminDashboard(ctx, userId);
+    const res = await openAdminDashboard(ctx, userId, true);
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return res;
   });
 
   bot.command('emoji', async (ctx: any) => {
     const userId = ctx.from.id;
     if (!isEnvAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
-    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    apSetupSessions.delete(Number(userId));
 
     saveDraft(userId, {
       step: 'emoji_loop_target',
       pending_bot_emoji: null
     });
 
-    return sendPanelMessage(
+    const res = await sendPanelMessage(
       ctx,
       userId,
       '✨ ইমোজি ম্যাপিং চালু: সাধারণ ইমোজি পাঠান (Cancel না করা পর্যন্ত চলবে):',
@@ -3017,57 +5320,72 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         reply_markup: {
           inline_keyboard: attachCancelOnlyRow([], 'post:cancel')
         }
-      }
+      },
+      { forceNew: true }
     );
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return res;
   });
 
   bot.command('emojilist', async (ctx: any) => {
     const userId = ctx.from.id;
     if (!isEnvAdmin(userId)) return;
+    const chatId = ctx.chat && ctx.chat.id;
     const rows = db
       .prepare(`SELECT standard_emoji, custom_emoji_id FROM bot_emoji_mappings ORDER BY updated_at DESC`)
       .all();
 
+    let res;
     if (!rows.length) {
-      return sendPanelMessage(ctx, userId, 'No bot emoji mappings saved yet.', buildMainKeyboard());
+      res = await sendPanelMessage(ctx, userId, 'No bot emoji mappings saved yet.', buildMainKeyboard());
+    } else {
+      const lines = rows.map((r: any) => `${r.standard_emoji} : ${r.custom_emoji_id}`).join('\n');
+      res = await sendPanelMessage(ctx, userId, `Saved Bot Emoji Mappings:\n${lines}`, buildMainKeyboard());
     }
-
-    const lines = rows.map((r: any) => `${r.standard_emoji} : ${r.custom_emoji_id}`).join('\n');
-    return sendPanelMessage(ctx, userId, `Saved Bot Emoji Mappings:\n${lines}`, buildMainKeyboard());
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return res;
   });
 
   bot.command('delemoji', async (ctx: any) => {
     const userId = ctx.from.id;
     if (!isEnvAdmin(userId)) return;
+    const chatId = ctx.chat && ctx.chat.id;
     const parts = (ctx.message.text || '').trim().split(/\s+/).slice(1);
+    let res;
     if (!parts[0]) {
-      return sendPanelMessage(ctx, userId, 'Usage: /delemoji <normal_emoji>', buildMainKeyboard());
+      res = await sendPanelMessage(ctx, userId, 'Usage: /delemoji <normal_emoji>', buildMainKeyboard());
+    } else {
+      const key = normKey(parts[0]);
+      const delRes = db.prepare(`DELETE FROM bot_emoji_mappings WHERE standard_emoji_key = ?`).run(key);
+      invalidateEmojiCache();
+      res = await sendPanelMessage(
+        ctx,
+        userId,
+        delRes.changes > 0 ? `Deleted bot emoji mapping: ${parts[0]}` : `Not found: ${parts[0]}`,
+        buildMainKeyboard()
+      );
     }
-    const key = normKey(parts[0]);
-    const res = db.prepare(`DELETE FROM bot_emoji_mappings WHERE standard_emoji_key = ?`).run(key);
-    invalidateEmojiCache();
-    return sendPanelMessage(
-      ctx,
-      userId,
-      res.changes > 0 ? `Deleted bot emoji mapping: ${parts[0]}` : `Not found: ${parts[0]}`,
-      buildMainKeyboard()
-    );
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return res;
   });
 
   bot.command('connect', async (ctx: any) => {
     const userId = ctx.from.id;
     if (!isEnvAdmin(userId)) return;
+    const msgChatId = ctx.chat && ctx.chat.id;
     const parts = (ctx.message.text || '').trim().split(/\s+/).slice(1);
     const firstArg = parts[0] || '';
     const secondArg = parts[1] || '';
 
     if (!firstArg) {
-      return sendPanelMessage(
+      const res = await sendPanelMessage(
         ctx,
         userId,
         'Usage: /connect <chat_id> <username>\nOr share a private channel post link.',
         buildMainKeyboard()
       );
+      deleteMsgBackground(ctx, msgChatId, ctx.message && ctx.message.message_id);
+      return res;
     }
 
     let chatId: string | null = null;
@@ -3096,26 +5414,29 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     const saved = await registerForceSubEntry(ctx.telegram, chatId, username, inviteLink);
-    if (!saved.ok) {
-      return sendPanelMessage(ctx, userId, 'Usage: /connect <chat_id> <username>', buildMainKeyboard());
-    }
-
-    return sendPanelMessage(
+    const res = await sendPanelMessage(
       ctx,
       userId,
-      `✅ কানেক্ট হয়েছে: ${saved.title} | ID: ${saved.chatId}`,
+      saved.ok
+        ? `✅ কানেক্ট হয়েছে: ${saved.title} | ID: ${saved.chatId}`
+        : 'Usage: /connect <chat_id> <username>',
       buildMainKeyboard()
     );
+    deleteMsgBackground(ctx, msgChatId, ctx.message && ctx.message.message_id);
+    return res;
   });
 
   bot.command('disconnect', async (ctx: any) => {
     const userId = ctx.from.id;
     if (!isEnvAdmin(userId)) return;
+    const chatId = ctx.chat && ctx.chat.id;
     const parts = (ctx.message.text || '').trim().split(/\s+/).slice(1);
     const targetRaw = (parts[0] || '').trim();
 
     if (!targetRaw) {
-      return sendPanelMessage(ctx, userId, 'Usage: /disconnect <chat_id>', buildMainKeyboard());
+      const res = await sendPanelMessage(ctx, userId, 'Usage: /disconnect <chat_id>', buildMainKeyboard());
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return res;
     }
 
     const parsed = parseTelegramLinkOrId(targetRaw);
@@ -3126,45 +5447,58 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     let totalChanges = 0;
     for (const c of candidates) {
-      const res = db
+      const delRes = db
         .prepare(
           `DELETE FROM force_sub_chats WHERE chat_id = ? OR LOWER(username) = LOWER(?) OR invite_link = ?`
         )
         .run(String(c), String(c), String(c));
-      totalChanges += Number(res.changes || 0);
+      totalChanges += Number(delRes.changes || 0);
     }
 
-    if (totalChanges > 0) {
-      return sendPanelMessage(ctx, userId, `✅ ডিসকানেক্ট হয়েছে: ${targetRaw}`, buildMainKeyboard());
-    }
-    return sendPanelMessage(ctx, userId, `⚠️ লিস্টে পাওয়া যায়নি: ${targetRaw}`, buildMainKeyboard());
+    const res = await sendPanelMessage(
+      ctx,
+      userId,
+      totalChanges > 0 ? `✅ ডিসকানেক্ট হয়েছে: ${targetRaw}` : `⚠️ লিস্টে পাওয়া যায়নি: ${targetRaw}`,
+      buildMainKeyboard()
+    );
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return res;
   });
 
   bot.command(['start', 'help'], async (ctx: any) => {
     const userId = ctx.from.id;
+    const chatId = ctx.chat && ctx.chat.id;
+    apSetupSessions.delete(Number(userId));
+    downloaderModeUsers.delete(userId);
 
     const missing = await getMissingForceSubChannels(ctx, userId);
     if (missing.length > 0) {
       return sendForceSubPrompt(ctx, userId, false, missing);
     }
 
-    await clearDraftAndMessagesNow(ctx, userId);
+    const snap = snapshotAndResetDraft(ctx, userId, chatId);
 
-    return sendPanelMessage(
+    const sent = await sendPanelMessage(
       ctx,
       userId,
       formatMessageTemplate('welcome_verified', getCtxUserVars(ctx)),
       buildMainKeyboard()
     );
+    deleteMessagesBackground(ctx, snap.chatId || chatId, [
+      snap.previewId,
+      snap.panelId,
+      ctx.message && ctx.message.message_id
+    ]);
+    return sent;
   });
 
   bot.command('addemoji', async (ctx: any) => {
     const userId = ctx.from.id;
     if (!isEnvAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
-    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    apSetupSessions.delete(Number(userId));
     saveDraft(userId, { step: 'adding_emojis', pending_bot_emoji: null });
-    return sendPanelMessage(
+    const res = await sendPanelMessage(
       ctx,
       userId,
       '✨ প্যাক থেকে কাস্টম ইমোজি পাঠান; পুরো প্যাক ইমপোর্ট হবে (শেষ করতে /cancel)।',
@@ -3172,22 +5506,54 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         reply_markup: {
           inline_keyboard: attachCancelOnlyRow([], 'post:cancel')
         }
-      }
+      },
+      { forceNew: true }
     );
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return res;
   });
 
   bot.command('cancel', async (ctx: any) => {
     const userId = ctx.from.id;
     const chatId = ctx.chat && ctx.chat.id;
-    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
-    await clearDraftAndMessagesNow(ctx, userId, chatId);
+    const hadApSession = apSetupSessions.delete(Number(userId));
+    downloaderModeUsers.delete(userId);
 
-    return sendPanelMessage(
+    if (hadApSession) {
+      const sent = await sendApSetupMessage(
+        ctx,
+        chatId,
+        '❌ লিংক সেটআপ বাতিল করা হয়েছে।',
+        buildMainKeyboard()
+      );
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return sent;
+    }
+
+    const snap = snapshotAndResetDraft(ctx, userId, chatId);
+
+    const sent = await sendPanelMessage(
       ctx,
       userId,
       formatMessageTemplate('cancelled', getCtxUserVars(ctx)),
       buildMainKeyboard()
     );
+    deleteMessagesBackground(ctx, snap.chatId || chatId, [
+      snap.previewId,
+      snap.panelId,
+      ctx.message && ctx.message.message_id
+    ]);
+    return sent;
+  });
+
+  bot.command('dlstart', async (ctx: any) => {
+    const userId = ctx.from?.id;
+    if (!userId) return;
+    const chatId = ctx.chat && ctx.chat.id;
+    apSetupSessions.delete(Number(userId));
+    const res = await enterDownloaderMode(ctx, userId);
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return res;
   });
 
   bot.on('callback_query', async (ctx: any, next) => {
@@ -3196,25 +5562,66 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (/^(?:dlv|dla|dlcancel|songcancel|songpick|canceljob|cancel|fmt|mode):/.test(data))
       return next();
 
+    if (data === 'ap:cancel') {
+      await ctx.answerCbQuery().catch(() => {});
+      apSetupSessions.delete(Number(userId));
+      const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
+      const cbMsgId = ctx.callbackQuery?.message?.message_id;
+      const sent = await sendApSetupMessage(
+        ctx,
+        cbChatId,
+        '❌ লিংক সেটআপ বাতিল করা হয়েছে।',
+        buildMainKeyboard()
+      );
+      deleteMsgBackground(ctx, cbChatId, cbMsgId);
+      return sent;
+    }
+
+    if (data === 'ap:back_msg' || data === 'ap:back_url') {
+      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      await ctx.answerCbQuery().catch(() => {});
+      const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
+      const session = apSetupSessions.get(Number(userId));
+      if (!session) {
+        apSetupSessions.set(Number(userId), {
+          step: 'await_message',
+          chatId: cbChatId,
+          message: '',
+          entities: [],
+          url: '',
+          buttonText: ''
+        });
+        return promptApStep1(ctx, cbChatId);
+      }
+      if (data === 'ap:back_msg') {
+        session.step = 'await_message';
+        apSetupSessions.set(Number(userId), session);
+        return promptApStep1(ctx, cbChatId);
+      }
+      session.step = 'await_url';
+      apSetupSessions.set(Number(userId), session);
+      return promptApStep2(ctx, cbChatId);
+    }
+
     if (data === 'fsub:verify') {
       const missing = await getMissingForceSubChannels(ctx, userId);
       if (missing.length > 0) {
         return sendForceSubPrompt(ctx, userId, true, missing);
       }
       await ctx.answerCbQuery().catch(() => {});
-      if (ctx.callbackQuery.message) {
-        deleteMsgBackground(
-          ctx,
-          ctx.callbackQuery.message.chat.id,
-          ctx.callbackQuery.message.message_id
-        );
-      }
-      return sendPanelMessage(
+      const cbMsg = ctx.callbackQuery.message;
+      downloaderModeUsers.delete(userId);
+      const sent = await sendPanelMessage(
         ctx,
         userId,
         formatMessageTemplate('welcome_verified', getCtxUserVars(ctx)),
-        buildMainKeyboard()
+        buildMainKeyboard(),
+        { forceNew: true }
       );
+      if (cbMsg) {
+        deleteMsgBackground(ctx, cbMsg.chat.id, cbMsg.message_id);
+      }
+      return sent;
     }
 
     if (data === 'admin:dash') {
@@ -3293,7 +5700,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
       removeUserTarget(userId, rowId);
       ctx.answerCbQuery().catch(() => {});
-      return openMyChannelsMenu(ctx, userId, true);
+      const cbMsg = ctx.callbackQuery.message;
+      const res = await openMyChannelsMenu(ctx, userId, true);
+      if (getUserTargets(userId).length === 0 && cbMsg) {
+        deleteMsgBackground(ctx, cbMsg.chat.id, cbMsg.message_id);
+      }
+      return res;
     }
 
     if (data.startsWith('send:to:')) {
@@ -3313,17 +5725,32 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (data === 'post:preview_chat') {
       const draft = getOrCreateDraft(userId);
+      const chatId = resolveChatIdFromCtx(ctx, draft);
       const hasContent =
         Boolean((draft.rendered_text || draft.raw_text || '').trim()) ||
         (draft.media_type !== 'none' && Boolean(draft.media_file_id));
 
       if (!hasContent) {
-        await ctx.answerCbQuery().catch(() => {});
+        await ctx.answerCbQuery('⚠️ প্রিভিউ করার মতো কোনো লেখা বা মিডিয়া নেই।', { show_alert: true }).catch(() => {});
         return;
       }
 
-      await ctx.answerCbQuery().catch(() => {});
-      return sendCleanPreviewMessage(ctx, userId);
+      if (!chatId) {
+        await ctx.answerCbQuery('❌ Chat ID পাওয়া যায়নি।', { show_alert: true }).catch(() => {});
+        return;
+      }
+
+      try {
+        const sentPreview = await sendCleanPreviewMessage(ctx, userId, draft, chatId);
+        await ctx.answerCbQuery('✅ Preview sent').catch(() => {});
+        return sentPreview;
+      } catch (err: any) {
+        console.error('[post:preview_chat] error:', err);
+        const errMsg = String(err?.description || err?.message || err || 'Unknown error').slice(0, 180);
+        await ctx.answerCbQuery(`❌ Preview error: ${errMsg}`, { show_alert: true }).catch(() => {});
+        await ctx.reply(`❌ প্রিভিউ পাঠানো যায়নি: ${errMsg}`).catch(() => {});
+        return;
+      }
     }
 
     if (data === 'post:refresh') {
@@ -3351,7 +5778,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         used_combinations: [...draft.used_combinations, res.combinationKey].slice(-80)
       });
       await ctx.answerCbQuery().catch(() => {});
-      return upsertPostEditorMessage(ctx, userId);
+      return upsertPostEditorMessage(ctx, userId, { editPostOnly: true });
     }
 
     ctx.answerCbQuery().catch(() => {});
@@ -3531,8 +5958,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'btn:done') {
+      const cur = getOrCreateDraft(userId);
+      const hasPost =
+        Boolean((cur.rendered_text || cur.raw_text || '').trim()) ||
+        (cur.media_type !== 'none' && Boolean(cur.media_file_id));
+      if (!hasPost) {
+        return openCreatePostInputStep(ctx, userId, false);
+      }
       saveDraft(userId, { step: 'preview', btn_draft: {} });
-      return upsertPostEditorMessage(ctx, userId);
+      return upsertPostEditorMessage(ctx, userId, { recreatePreview: true });
     }
 
     if (data === 'post:back_to_input') {
@@ -3556,29 +5990,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return openCreatePostInputStep(ctx, userId, false);
       }
       saveDraft(userId, { step: 'preview', btn_draft: {} });
-      return upsertPostEditorMessage(ctx, userId);
+      return upsertPostEditorMessage(ctx, userId, { recreatePreview: true });
     }
 
     if (data === 'post:cancel') {
-      const cur = getOrCreateDraft(userId);
-      const hadPanel = Boolean(cur.panel_message_id);
-      if (hadPanel) {
-        await sendPanelMessage(
-          ctx,
-          userId,
-          formatMessageTemplate('cancelled', getCtxUserVars(ctx)),
-          { reply_markup: { inline_keyboard: [] } }
-        ).catch(() => {});
-        await clearDraftAndMessagesNow(ctx, userId);
-        return;
-      }
-      await clearDraftAndMessagesNow(ctx, userId);
-      return sendPanelMessage(
+      const snap = snapshotAndResetDraft(ctx, userId);
+      const cbMsgId = ctx.callbackQuery?.message?.message_id;
+      downloaderModeUsers.delete(userId);
+      const sent = await sendPanelMessage(
         ctx,
         userId,
         formatMessageTemplate('cancelled', getCtxUserVars(ctx)),
         buildMainKeyboard()
       );
+      deleteMessagesBackground(ctx, snap.chatId, [snap.previewId, snap.panelId, cbMsgId]);
+      return sent;
     }
   });
 
@@ -3605,74 +6031,78 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const isHelpGuideBtn =
       matchesKeyboardBtn(incomingPanelKey, 'kb_help_guide', 'help and guide') ||
       incomingPanelKey === 'help guide';
+    const isBackToPremiumBotBtn = matchesKeyboardBtn(
+      incomingPanelKey,
+      'kb_back_to_premium_bot',
+      'back to premium bot'
+    );
 
-    if (downloaderModeUsers.has(userId) && !isCreatePostBtn && !isVideoDownloaderBtn && !isMyAccountBtn && !isMyChannelBtn && !isHelpGuideBtn) {
+    if (
+      downloaderModeUsers.has(userId) &&
+      !isBackToPremiumBotBtn &&
+      !isCreatePostBtn &&
+      !isVideoDownloaderBtn &&
+      !isMyAccountBtn &&
+      !isMyChannelBtn &&
+      !isHelpGuideBtn
+    ) {
       return next();
     }
 
-    if (isVideoDownloaderBtn) {
-      downloaderModeUsers.add(userId);
+    if (isBackToPremiumBotBtn) {
+      apSetupSessions.delete(Number(userId));
+      const res = await exitDownloaderMode(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
-      return sendPanelMessage(
-        ctx,
-        userId,
-        formatMessageTemplate('downloader_activated', getCtxUserVars(ctx)),
-        buildMainKeyboard()
-      );
+      return res;
+    }
+
+    if (isVideoDownloaderBtn) {
+      apSetupSessions.delete(Number(userId));
+      const res = await enterDownloaderMode(ctx, userId);
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return res;
     }
 
     if (isCreatePostBtn) {
+      apSetupSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
+      const res = await startCreatePostFlow(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
-      const missing = await getMissingForceSubChannels(ctx, userId);
-      if (missing.length > 0) return sendForceSubPrompt(ctx, userId, false, missing);
-      if (getUserTargets(userId).length === 0) {
-        return sendPanelMessage(
-          ctx,
-          userId,
-          formatMessageTemplate('create_post_no_target', getCtxUserVars(ctx)),
-          buildMainKeyboard()
-        );
-      }
-      return openCreatePostInputStep(ctx, userId, false);
+      return res;
     }
 
     if (isMyAccountBtn) {
+      apSetupSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
+      const res = await openMyAccountView(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
-      if (draft.step !== 'idle' && draft.step !== 'preview' && draft.step !== 'posted' && draft.step !== 'deleted') {
-        saveDraft(userId, { step: 'idle', btn_draft: {}, pending_bot_emoji: null });
-      }
-      const chCount = getUserTargets(userId, 'channel').length;
-      const grpCount = getUserTargets(userId, 'group').length;
-      const infoText = formatMessageTemplate('my_account', {
-        ...getCtxUserVars(ctx),
-        channels: chCount,
-        groups: grpCount
-      });
-      return sendPanelMessage(ctx, userId, infoText, buildMainKeyboard());
+      return res;
     }
 
     if (isMyChannelBtn) {
+      apSetupSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
-      deleteMsgBackground(ctx, chatId, msg.message_id);
       if (draft.step !== 'idle' && draft.step !== 'preview' && draft.step !== 'posted' && draft.step !== 'deleted') {
         saveDraft(userId, { step: 'idle', btn_draft: {}, pending_bot_emoji: null });
       }
-      return openMyChannelsMenu(ctx, userId);
+      const res = await openMyChannelsMenu(ctx, userId, false, true);
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return res;
     }
 
     if (isHelpGuideBtn) {
+      apSetupSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
+      const res = await openHelpAndGuide(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
-      return openHelpAndGuide(ctx, userId);
+      return res;
     }
 
     if (msg.chat_shared) {
+      apSetupSessions.delete(Number(userId));
       const shared = msg.chat_shared;
       const pickedChatId = String(shared.chat_id);
       const expectedType = Number(shared.request_id) === 102 ? 'group' : 'channel';
-      deleteMsgBackground(ctx, chatId, msg.message_id);
 
       const check = await verifyBotAdminInChat(ctx, pickedChatId);
       if (!check.ok) {
@@ -3681,6 +6111,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           target_type: expectedType
         });
         await sendPanelMessage(ctx, userId, errText, buildMainKeyboard());
+        deleteMsgBackground(ctx, chatId, msg.message_id);
         return;
       }
 
@@ -3699,7 +6130,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         VALUES (?, ?, ?, ?, ?, datetime('now'))
       `).run(Number(userId), pickedChatId, expectedType, title, username);
 
-      return sendPanelMessage(
+      const res = await sendPanelMessage(
         ctx,
         userId,
         formatMessageTemplate('target_added_success', {
@@ -3709,18 +6140,152 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }),
         buildMainKeyboard()
       );
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return res;
+    }
+
+    const apSession = apSetupSessions.get(Number(userId));
+    if (apSession) {
+      if (!isEnvAdmin(userId)) {
+        apSetupSessions.delete(Number(userId));
+      } else {
+        const rawInput = (msg.text || msg.caption || '').trim();
+        if (/^\/cancel(\s|$)/i.test(rawInput)) {
+          apSetupSessions.delete(Number(userId));
+          const res = await sendApSetupMessage(
+            ctx,
+            chatId,
+            '❌ লিংক সেটআপ বাতিল করা হয়েছে।',
+            buildMainKeyboard()
+          );
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        }
+
+        if (apSession.step === 'await_message') {
+          if (!rawInput) {
+            const res = await sendApSetupMessage(
+              ctx,
+              chatId,
+              '⚠️ অনুগ্রহ করে মেসেজ টেক্সট পাঠান (খালি রাখা যাবে না) 👇',
+              {
+                reply_markup: {
+                  inline_keyboard: attachCancelOnlyRow([], 'ap:cancel')
+                }
+              }
+            );
+            deleteMsgBackground(ctx, chatId, msg.message_id);
+            return res;
+          }
+          apSession.message = rawInput;
+          apSession.entities = Array.isArray(msg.entities)
+            ? msg.entities
+            : Array.isArray(msg.caption_entities)
+              ? msg.caption_entities
+              : [];
+          apSession.step = 'await_url';
+          apSetupSessions.set(Number(userId), apSession);
+          const res = await promptApStep2(ctx, chatId);
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        }
+
+        if (apSession.step === 'await_url') {
+          const checked = normalizeAndValidateApUrl(rawInput);
+          if (!checked.ok || !checked.url) {
+            const res = await sendApSetupMessage(
+              ctx,
+              chatId,
+              '⚠️ সঠিক HTTP/HTTPS বা Telegram লিংক দিন।\nউদাহরণ: https://example.com বা https://t.me/channel',
+              {
+                reply_markup: {
+                  inline_keyboard: attachBackCancelRow([], 'ap:back_msg', 'ap:cancel')
+                }
+              }
+            );
+            deleteMsgBackground(ctx, chatId, msg.message_id);
+            return res;
+          }
+          apSession.url = checked.url;
+          apSession.step = 'await_button_text';
+          apSetupSessions.set(Number(userId), apSession);
+          const res = await promptApStep3(ctx, chatId);
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        }
+
+        if (apSession.step === 'await_button_text') {
+          if (!rawInput) {
+            const res = await sendApSetupMessage(
+              ctx,
+              chatId,
+              '⚠️ বাটনের নাম খালি রাখা যাবে না। বাটনের নাম পাঠান 👇',
+              {
+                reply_markup: {
+                  inline_keyboard: attachBackCancelRow([], 'ap:back_url', 'ap:cancel')
+                }
+              }
+            );
+            deleteMsgBackground(ctx, chatId, msg.message_id);
+            return res;
+          }
+          if (rawInput.length > 64) {
+            const res = await sendApSetupMessage(
+              ctx,
+              chatId,
+              '⚠️ বাটনের নাম ৬৪ অক্ষরের মধ্যে রাখুন 👇',
+              {
+                reply_markup: {
+                  inline_keyboard: attachBackCancelRow([], 'ap:back_url', 'ap:cancel')
+                }
+              }
+            );
+            deleteMsgBackground(ctx, chatId, msg.message_id);
+            return res;
+          }
+
+          const hadExisting = Boolean(readApConfig());
+          const saved = saveApConfig({
+            message: apSession.message,
+            entities: apSession.entities,
+            url: apSession.url,
+            buttonText: rawInput,
+            updatedBy: userId
+          });
+          apSetupSessions.delete(Number(userId));
+
+          const prefix = renderBotText(
+            `✅ /ap লিংক সেটআপ সফলভাবে ${hadExisting ? 'আপডেট' : 'সেভ'} হয়েছে!\n\n👉 বাটন: ${saved.buttonText}\n👉 লিংক: `
+          );
+          const suffix = renderBotText('\n\nএখন যেকোনো সময় /ap কমান্ড দিয়ে দেখতে পারেন।');
+          const fullText = prefix.text + saved.url + suffix.text;
+          const shift = prefix.text.length + saved.url.length;
+          const fullEntities = [
+            ...prefix.entities,
+            ...suffix.entities.map((e: any) => ({ ...e, offset: e.offset + shift }))
+          ];
+
+          const res = await sendApSetupMessage(ctx, chatId, fullText, buildMainKeyboard(), {
+            rawText: true,
+            entities: fullEntities
+          });
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        }
+      }
     }
 
     if (draft.step === 'await_btn_name') {
       const rawBtnName = (msg.text || '').trim();
-      deleteMsgBackground(ctx, chatId, msg.message_id);
 
       if (!rawBtnName) {
-        return sendPanelMessage(ctx, userId, '⚠️ সঠিক বাটনের নাম লিখুন:', {
+        const res = await sendPanelMessage(ctx, userId, '⚠️ সঠিক বাটনের নাম লিখুন:', {
           reply_markup: {
             inline_keyboard: attachBackCancelRow([], 'btn:add_menu', 'post:cancel')
           }
         });
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
       }
 
       const entities = msg.entities || [];
@@ -3749,7 +6314,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       });
 
       if (btnType === 'copy') {
-        return sendPanelMessage(
+        const res = await sendPanelMessage(
           ctx,
           userId,
           formatMessageTemplate('ask_btn_copy_text', getCtxUserVars(ctx)),
@@ -3759,36 +6324,42 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             }
           }
         );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
       }
 
-      return sendPanelMessage(ctx, userId, formatMessageTemplate('ask_btn_url', getCtxUserVars(ctx)), {
+      const res = await sendPanelMessage(ctx, userId, formatMessageTemplate('ask_btn_url', getCtxUserVars(ctx)), {
         reply_markup: {
           inline_keyboard: attachBackCancelRow([], 'btn:back_to_name', 'post:cancel')
         }
       });
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return res;
     }
 
     if (draft.step === 'await_btn_copy_text') {
       const copyVal = (msg.text || '').trim();
-      deleteMsgBackground(ctx, chatId, msg.message_id);
 
       if (!copyVal) {
-        return sendPanelMessage(ctx, userId, '⚠️ কপি টেক্সট লিখুন:', {
+        const res = await sendPanelMessage(ctx, userId, '⚠️ কপি টেক্সট লিখুন:', {
           reply_markup: {
             inline_keyboard: attachBackCancelRow([], 'btn:back_to_name', 'post:cancel')
           }
         });
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
       }
 
-      return openButtonColorMenu(ctx, userId, { copy_text: copyVal });
+      const res = await openButtonColorMenu(ctx, userId, { copy_text: copyVal });
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return res;
     }
 
     if (draft.step === 'await_btn_url') {
       const urlVal = (msg.text || '').trim();
-      deleteMsgBackground(ctx, chatId, msg.message_id);
 
       if (!/^https?:\/\/\S+$/i.test(urlVal)) {
-        return sendPanelMessage(
+        const res = await sendPanelMessage(
           ctx,
           userId,
           '⚠️ সঠিক লিংক দিন (http:// বা https:// দিয়ে শুরু):',
@@ -3798,25 +6369,35 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             }
           }
         );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
       }
 
-      return openButtonColorMenu(ctx, userId, { url: urlVal });
+      const res = await openButtonColorMenu(ctx, userId, { url: urlVal });
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return res;
     }
 
     if (draft.step === 'emoji_loop_target' || draft.step === 'emoji_loop_id') {
       const txt = (msg.text || '').trim();
-      deleteMsgBackground(ctx, chatId, msg.message_id);
 
       if (/^\/cancel(\s|$)/i.test(txt)) {
-        saveDraft(userId, { step: 'idle', pending_bot_emoji: null, panel_message_id: null, panel_is_media: 0 });
-        return sendPanelMessage(ctx, userId, '❌ Emoji mode cancelled.', buildMainKeyboard());
+        const snap = snapshotAndResetDraft(ctx, userId, chatId);
+        const res = await sendPanelMessage(
+          ctx,
+          userId,
+          formatMessageTemplate('cancelled', getCtxUserVars(ctx)),
+          buildMainKeyboard()
+        );
+        deleteMessagesBackground(ctx, snap.chatId || chatId, [snap.previewId, snap.panelId, msg.message_id]);
+        return res;
       }
 
       if (draft.step === 'emoji_loop_target') {
         const spans = findOrdinaryEmojiSpans(txt, []);
         const targetEmoji = spans[0] ? spans[0].emoji : txt;
         if (!targetEmoji) {
-          return sendPanelMessage(
+          const res = await sendPanelMessage(
             ctx,
             userId,
             '⚠️ Emoji loop active! Send a normal emoji (or tap Cancel):',
@@ -3826,6 +6407,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
               }
             }
           );
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
         }
 
         saveDraft(userId, {
@@ -3833,7 +6416,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           pending_bot_emoji: targetEmoji
         });
 
-        return sendPanelMessage(
+        const res = await sendPanelMessage(
           ctx,
           userId,
           `✨ ইমোজি: ${targetEmoji} — এবার Premium Emoji ID বা কাস্টম ইমোজি পাঠান:`,
@@ -3843,6 +6426,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             }
           }
         );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
       }
 
       if (draft.step === 'emoji_loop_id') {
@@ -3860,7 +6445,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
 
         if (!customEmojiId) {
-          return sendPanelMessage(
+          const res = await sendPanelMessage(
             ctx,
             userId,
             '⚠️ Invalid ID/emoji! Send a numeric premium emoji ID or custom emoji (or tap Cancel):',
@@ -3870,6 +6455,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
               }
             }
           );
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
         }
 
         const stdEmoji = draft.pending_bot_emoji || '✨';
@@ -3888,7 +6475,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           pending_bot_emoji: null
         });
 
-        return sendPanelMessage(
+        const res = await sendPanelMessage(
           ctx,
           userId,
           `✅ সেভ হয়েছে: ${stdEmoji} -> ${customEmojiId}। পরের সাধারণ ইমোজি পাঠান:`,
@@ -3898,6 +6485,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             }
           }
         );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
       }
     }
 
@@ -3905,7 +6494,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const txt = (msg.text || '').trim();
       const entities = msg.entities || [];
       const customEnt = entities.find((e: any) => e.type === 'custom_emoji' && e.custom_emoji_id);
-      deleteMsgBackground(ctx, chatId, msg.message_id);
 
       let customEmojiId: string | null = null;
       let fallbackEmoji = draft.pending_bot_emoji || '✨';
@@ -3919,7 +6507,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       if (!customEmojiId) {
-        return sendPanelMessage(
+        const res = await sendPanelMessage(
           ctx,
           userId,
           '⚠️ Send a valid numeric premium emoji ID or a custom emoji:',
@@ -3929,6 +6517,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             }
           }
         );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
       }
 
       const stdEmoji = draft.pending_bot_emoji || '✨';
@@ -3942,6 +6532,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       invalidateEmojiCache();
       rebuildEmojiMemoryCache();
 
+      const oldPanelId = draft.panel_message_id;
       saveDraft(userId, {
         step: 'idle',
         pending_bot_emoji: null,
@@ -3949,12 +6540,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         panel_is_media: 0
       });
 
-      return sendPanelMessage(
+      const res = await sendPanelMessage(
         ctx,
         userId,
         `✅ আপডেট হয়েছে: ${stdEmoji} -> ${customEmojiId}`,
         buildMainKeyboard()
       );
+      deleteMessagesBackground(ctx, chatId, [msg.message_id, oldPanelId]);
+      return res;
     }
 
     if (
@@ -3966,7 +6559,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     ) {
       const parsedLink = parseTelegramLinkOrId(incomingText);
       if (parsedLink && (parsedLink.chatId || parsedLink.inviteLink)) {
-        deleteMsgBackground(ctx, chatId, msg.message_id);
         const saved = await registerForceSubEntry(
           ctx.telegram,
           parsedLink.chatId,
@@ -3974,21 +6566,22 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           parsedLink.inviteLink
         );
         if (saved.ok) {
-          return sendPanelMessage(
+          const res = await sendPanelMessage(
             ctx,
             userId,
             `✅ কানেক্ট হয়েছে: ${saved.title} (ID: ${saved.chatId})`,
             buildMainKeyboard()
           );
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
         }
       }
     }
 
     if (draft.step === 'adding_emojis') {
-      deleteMsgBackground(ctx, chatId, msg.message_id);
       const result = await importEmojisFromMessage(ctx, msg);
       if (!result.hadCustom) {
-        return sendPanelMessage(
+        const res = await sendPanelMessage(
           ctx,
           userId,
           '⚠️ Please send a custom/premium emoji from a pack. Keep sending until /cancel.',
@@ -3998,13 +6591,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             }
           }
         );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
       }
       const packInfo =
         result.totalPackEmojis > 0
           ? `Pack total: ${result.totalPackEmojis} emojis | Newly added: ${result.addedCount}`
           : `Newly added: ${result.addedCount} emojis`;
 
-      return sendPanelMessage(
+      const res = await sendPanelMessage(
         ctx,
         userId,
         `✅ প্যাক ইমপোর্ট হয়েছে! ${packInfo} — আরেকটি পাঠান বা /cancel দিন।`,
@@ -4014,6 +6609,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           }
         }
       );
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return res;
     }
 
     if (draft.step !== 'waiting_post') {
@@ -4046,13 +6643,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const rawEntities = msg.entities || msg.caption_entities || [];
 
     if (!rawText && mediaType !== 'none') {
-      deleteMsgBackground(ctx, chatId, msg.message_id);
       saveDraft(userId, {
         step: 'waiting_post',
         media_type: mediaType,
         media_file_id: mediaFileId
       });
-      return sendPanelMessage(
+      const res = await sendPanelMessage(
         ctx,
         userId,
         formatMessageTemplate('media_saved_ask_caption', getCtxUserVars(ctx)),
@@ -4062,11 +6658,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           }
         }
       );
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return res;
     }
 
     if (!rawText) return;
-
-    deleteMsgBackground(ctx, chatId, msg.message_id);
 
     const mediaChanged =
       mediaType !== 'none' &&
@@ -4089,18 +6685,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       btn_draft: {}
     });
 
-    return upsertPostEditorMessage(ctx, userId, {
+    const res = await upsertPostEditorMessage(ctx, userId, {
       mediaChanged,
       previousPanelId: draft.panel_message_id
     });
-  });
-
-  bot.command('dlstart', async (ctx: any) => {
-    if (!downloaderModeUsers.has(ctx.from?.id)) return;
-    const rendered = renderBotText(formatMessageTemplate('downloader_welcome', getCtxUserVars(ctx)));
-    await sendWithStyleFallback((opts) => ctx.reply(rendered.text, opts), {
-      entities: rendered.entities.length ? rendered.entities : undefined
-    });
+    deleteMsgBackground(ctx, chatId, msg.message_id);
+    return res;
   });
 
   bot.on('message', async (ctx: any, next) => {
@@ -4119,6 +6709,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const chatId = msg.chat.id;
     const checkJobId = dlToken();
+    const controller = new AbortController();
+    dlActiveJobs.set(checkJobId, controller);
     const stage = new DlStage(
       ctx.telegram,
       chatId,
@@ -4130,13 +6722,17 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     await stage.begin();
 
     try {
-      const info = await dlInspectInfo(url);
+      const info = await dlInspectInfo(url, { signal: controller.signal });
       await stage.end();
 
       const key = dlToken();
       dlPending.set(key, {
-        url,
+        url: info.normalizedUrl || url,
+        normalizedUrl: info.normalizedUrl || url,
+        platform: info.platform,
+        provider: info.provider,
         qualities: info.qualities,
+        audioSource: info.audioSource,
         videoId: info.videoId,
         userMsgId: msg.message_id
       });
@@ -4152,16 +6748,30 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       const promptText = `${info.title}\n\nChoose a quality:`;
       const rendered = renderBotText(promptText);
-      await sendWithStyleFallback(
+      const pickerMsg: any = await sendWithStyleFallback(
         (opts) => ctx.telegram.sendMessage(chatId, rendered.text, opts),
         {
           entities: rendered.entities.length ? rendered.entities : undefined,
           reply_markup: { inline_keyboard: rows }
         }
       );
-    } catch (_) {
+      if (pickerMsg?.message_id) addTrackedBotMessage(chatId, pickerMsg.message_id);
+    } catch (err) {
       await stage.abort();
-      await dlReactRandom(ctx, msg);
+      if (!controller.signal.aborted && dlClassifyError(err).code !== 'cancelled') {
+        await dlReactRandom(ctx, msg);
+        const errRendered = renderBotText(dlFormatUserError(err, 'inspect'));
+        const errSent: any = await sendWithStyleFallback(
+          (opts) => ctx.telegram.sendMessage(chatId, errRendered.text, opts),
+          {
+            entities: errRendered.entities.length ? errRendered.entities : undefined,
+            reply_markup: buildDownloaderKeyboard().reply_markup
+          }
+        ).catch(() => null);
+        if (errSent?.message_id) addTrackedBotMessage(chatId, errSent.message_id);
+      }
+    } finally {
+      dlActiveJobs.delete(checkJobId);
     }
   });
 
@@ -4217,9 +6827,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return;
     }
 
-    await ctx.telegram.deleteMessage(chatId, qMsgId).catch(() => {});
+    deleteMsgBackground(ctx, chatId, qMsgId);
     if (item.userMsgId) {
-      await ctx.telegram.deleteMessage(chatId, item.userMsgId).catch(() => {});
+      deleteMsgBackground(ctx, chatId, item.userMsgId);
     }
 
     const cacheKey = `${item.videoId}|${mode}|${height}`;
@@ -4259,7 +6869,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       await currentStage.begin();
 
       let filePath = await dlDownloadFile(
-        item.url,
+        item,
         mode,
         height,
         folder,
@@ -4271,10 +6881,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       if (!filePath || !fsSync.existsSync(filePath)) {
         const errR = renderBotText('❌ Download failed.');
-        await sendWithStyleFallback(
+        const errMsg: any = await sendWithStyleFallback(
           (opts) => ctx.telegram.sendMessage(chatId, errR.text, opts),
           { entities: errR.entities.length ? errR.entities : undefined }
         );
+        if (errMsg?.message_id) addTrackedBotMessage(chatId, errMsg.message_id);
         return;
       }
 
@@ -4318,12 +6929,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (userId) incrementUserUses(userId);
     } catch (err: any) {
       if (currentStage) await currentStage.abort();
-      if (!controller.signal.aborted && !/cancelled/i.test(String(err?.message || ''))) {
-        const failR = renderBotText('❌ Something went wrong. Please try another link.');
-        await sendWithStyleFallback(
+      if (!controller.signal.aborted && dlClassifyError(err).code !== 'cancelled') {
+        const failR = renderBotText(dlFormatUserError(err, 'download'));
+        const failMsg: any = await sendWithStyleFallback(
           (opts) => ctx.telegram.sendMessage(chatId, failR.text, opts),
           { entities: failR.entities.length ? failR.entities : undefined }
-        ).catch(() => {});
+        ).catch(() => null);
+        if (failMsg?.message_id) addTrackedBotMessage(chatId, failMsg.message_id);
       }
     } finally {
       dlActiveJobs.delete(jobId);
@@ -4355,11 +6967,16 @@ export async function startTelegramBot(): Promise<Telegraf | null> {
 
   (async () => {
     try {
-      await execFileAsync('yt-dlp', ['--version']);
       await execFileAsync('ffmpeg', ['-version']);
-      console.log(`🎬 Video Downloader module ready. Concurrent downloads: ${DL_MAX_CONCURRENT}`);
+      const ytdlp = await dlResolveYtDlpCmd();
+      console.log(
+        `🎬 Video Downloader ready (multi-provider fallback${ytdlp ? ' + yt-dlp' : ''}). Concurrent: ${DL_MAX_CONCURRENT}`
+      );
     } catch (e: any) {
-      console.warn('[VIDEO DOWNLOADER] Install yt-dlp and FFmpeg to enable downloads:', e.message);
+      console.warn(
+        '[VIDEO DOWNLOADER] FFmpeg check warning (install ffmpeg for mux/MP3/compression):',
+        e.message
+      );
     }
   })();
 

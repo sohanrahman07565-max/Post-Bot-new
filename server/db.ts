@@ -8,6 +8,9 @@ const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
 
 export const BOT_START_TIME = Date.now();
 export const DB_PATH = path.resolve(process.env.DB_PATH || './data/postmaker.db');
+export const AP_CONFIG_PATH = path.resolve(
+  process.env.AP_CONFIG_PATH || path.join(path.dirname(DB_PATH), 'ap_config.json')
+);
 
 export const ADMIN_IDS = new Set<number>(
   String(process.env.ADMIN_IDS || process.env.ADMIN_ID || '')
@@ -20,6 +23,105 @@ export const ADMIN_IDS = new Set<number>(
 export function isEnvAdmin(userId: number | string | null | undefined): boolean {
   if (!userId || ADMIN_IDS.size === 0) return false;
   return ADMIN_IDS.has(Number(userId));
+}
+
+export interface ApConfig {
+  message: string;
+  url: string;
+  buttonText: string;
+  entities: any[];
+  updatedAt: string | null;
+  updatedBy: number | null;
+}
+
+export function readApConfig(): ApConfig | null {
+  try {
+    if (!fs.existsSync(AP_CONFIG_PATH)) return null;
+    const raw = fs.readFileSync(AP_CONFIG_PATH, 'utf8');
+    if (!raw || !raw.trim()) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const message = String(parsed.message || '').trim();
+    const url = String(parsed.url || '').trim();
+    const buttonText = String(parsed.buttonText || '').trim();
+    if (!message || !url || !buttonText) return null;
+    return {
+      message,
+      url,
+      buttonText,
+      entities: Array.isArray(parsed.entities) ? parsed.entities : [],
+      updatedAt: parsed.updatedAt ? String(parsed.updatedAt) : null,
+      updatedBy: parsed.updatedBy ? Number(parsed.updatedBy) : null
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveApConfig(config: {
+  message: string;
+  url: string;
+  buttonText: string;
+  entities?: any[];
+  updatedBy?: number | string | null;
+}): ApConfig {
+  const payload: ApConfig = {
+    message: String(config.message || '').trim(),
+    url: String(config.url || '').trim(),
+    buttonText: String(config.buttonText || '').trim(),
+    entities: Array.isArray(config.entities) ? config.entities : [],
+    updatedAt: new Date().toISOString(),
+    updatedBy: config.updatedBy ? Number(config.updatedBy) : null
+  };
+  fs.mkdirSync(path.dirname(AP_CONFIG_PATH), { recursive: true });
+  const tmpPath = `${AP_CONFIG_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmpPath, AP_CONFIG_PATH);
+  return payload;
+}
+
+export function normalizeAndValidateApUrl(input: string): { ok: boolean; url: string | null } {
+  const raw = String(input || '').trim();
+  if (!raw || /\s/.test(raw)) {
+    return { ok: false, url: null };
+  }
+
+  if (/^@[A-Za-z][A-Za-z0-9_]{3,31}$/.test(raw)) {
+    return { ok: true, url: `https://t.me/${raw.slice(1)}` };
+  }
+
+  if (/^tg:\/\/[A-Za-z0-9_/?=&.%+-]+$/i.test(raw)) {
+    return { ok: true, url: raw };
+  }
+
+  let candidate = raw;
+  if (/^(?:t\.me|telegram\.me|telegram\.dog)\//i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+
+  if (!/^https?:\/\//i.test(candidate)) {
+    return { ok: false, url: null };
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, url: null };
+    }
+    const host = String(parsed.hostname || '').toLowerCase();
+    if (!host || (!host.includes('.') && host !== 'localhost')) {
+      return { ok: false, url: null };
+    }
+    if (
+      (host === 't.me' || host === 'telegram.me' || host === 'telegram.dog') &&
+      (!parsed.pathname || parsed.pathname === '/')
+    ) {
+      return { ok: false, url: null };
+    }
+    return { ok: true, url: parsed.toString() };
+  } catch {
+    return { ok: false, url: null };
+  }
 }
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });

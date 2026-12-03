@@ -114,7 +114,7 @@ export const DEFAULT_MESSAGE_TEMPLATES: MessageTemplateDef[] = [
     key: 'post_manager',
     label: 'Post Manager Panel',
     category: 'Post Maker',
-    text: '👑 পোস্ট ম্যানেজার\n• Preview: পোস্টের প্রিভিউ দেখুন\n• Refresh Emoji: ইমোজি বদলান\n• Add Button: Copy বা Link বাটন দিন\n• Post Now: চ্যানেল বা গ্রুপে পাঠান',
+    text: '👑 পোস্ট ম্যানেজার\n👉 Preview: পোস্টের প্রিভিউ দেখুন\n👉 Refresh Emoji: ইমোজি বদলান\n👉 Add Button: Copy বা Link বাটন দিন\n👉 Post Now: চ্যানেল বা গ্রুপে পাঠান',
     variables: BASE_VARS
   },
   {
@@ -237,6 +237,7 @@ export const DEFAULT_BUTTON_TEMPLATES: ButtonTemplateDef[] = [
   { key: 'kb_video_downloader', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Video Downloader', emoji: '🎬', style: 'success' },
   { key: 'kb_help_guide', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Help & Guide', emoji: '📖', style: 'success' },
   { key: 'kb_create_post', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Create Post', emoji: '✨', style: 'primary' },
+  { key: 'kb_back_to_premium_bot', kind: 'keyboard', group_name: 'Video Downloader', label: 'Back to Premium Bot', emoji: '', style: 'primary' },
 
   // Inline buttons
   { key: 'inl_fsub_join', kind: 'inline', group_name: 'Force Sub', label: 'Join Channel', emoji: '📢', style: 'primary' },
