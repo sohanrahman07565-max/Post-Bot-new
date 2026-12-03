@@ -1,0 +1,19 @@
+{
+  "name": "telegram-premium-emoji-post-maker",
+  "version": "1.1.0",
+  "description": "Telegram Premium Emoji Post Maker with integrated Video Downloader mode",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "telegraf": "^4.16.3",
+    "axios": "^1.7.9",
+    "form-data": "^4.0.1",
+    "dotenv": "^16.4.7",
+    "archiver": "^7.0.1"
+  }
+}

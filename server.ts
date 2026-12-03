@@ -1,0 +1,1434 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'node:path';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import {
+  db,
+  BOT_START_TIME,
+  ADMIN_IDS,
+  isEnvAdmin,
+  normKey,
+  invalidateEmojiCache,
+  rebuildEmojiMemoryCache,
+  getForceSubChats,
+  parseTelegramLinkOrId,
+  buildFullPermissions,
+  normalizePermissions,
+  parsePermissionsJson,
+  hashPassword,
+  verifyPassword,
+  hashSessionToken,
+  type AdminPermissionKey,
+  type AdminPermissions
+} from './server/db.ts';
+import {
+  startTelegramBot,
+  getBotInstance,
+  registerForceSubEntry,
+  dlRawCacheDb
+} from './server/bot.ts';
+import {
+  invalidateTemplateCache,
+  listAllMessageTemplates,
+  listAllButtonTemplates
+} from './server/templates.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PORT = Number(process.env.PORT || 3000);
+const isProd = process.env.NODE_ENV === 'production';
+
+async function createServer() {
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '1mb' }));
+
+  const avatarCacheDir = path.resolve(__dirname, 'data', 'avatar_cache');
+  const avatarNegativeCache = new Map<string, number>();
+  const userSyncCache = new Map<number, number>();
+  let botMeCache: { id: number; name: string; username: string; fetchedAt: number } | null = null;
+
+  async function callTelegramApi(method: string, payload: Record<string, unknown> = {}) {
+    const bot = getBotInstance();
+    if (bot) {
+      return await bot.telegram.callApi(method as any, payload);
+    }
+    const token = String(process.env.BOT_TOKEN || '').trim();
+    if (!token) {
+      throw new Error('BOT_TOKEN not configured');
+    }
+    const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const json: any = await resp.json();
+    if (!json?.ok) {
+      throw new Error(json?.description || 'Telegram API error');
+    }
+    return json.result;
+  }
+
+  async function getCachedBotMe() {
+    if (botMeCache && Date.now() - botMeCache.fetchedAt < 5 * 60 * 1000) {
+      return botMeCache;
+    }
+    const me = (await callTelegramApi('getMe', {})) as any;
+    if (!me || !me.id) return null;
+    const fullName =
+      [me.first_name, me.last_name].filter(Boolean).join(' ').trim() ||
+      (me.username ? String(me.username) : 'Telegram Bot');
+    botMeCache = {
+      id: Number(me.id),
+      name: fullName,
+      username: me.username ? `@${String(me.username).replace(/^@/, '')}` : '',
+      fetchedAt: Date.now()
+    };
+    return botMeCache;
+  }
+
+  function scheduleUserProfileSync(userIds: number[]) {
+    const token = String(process.env.BOT_TOKEN || '').trim();
+    if (!token && !getBotInstance()) return;
+    const now = Date.now();
+    const candidates = userIds
+      .filter((uid) => Number.isFinite(uid) && uid > 0 && now - (userSyncCache.get(uid) || 0) > 30 * 60 * 1000)
+      .slice(0, 6);
+    if (!candidates.length) return;
+
+    for (const uid of candidates) {
+      userSyncCache.set(uid, now);
+    }
+
+    setImmediate(async () => {
+      for (const uid of candidates) {
+        try {
+          const chat = (await callTelegramApi('getChat', { chat_id: uid })) as any;
+          if (!chat) continue;
+          const realName =
+            [chat.first_name, chat.last_name].filter(Boolean).join(' ').trim() ||
+            (chat.username ? String(chat.username) : '');
+          const realUsername = chat.username
+            ? `@${String(chat.username).replace(/^@/, '')}`
+            : null;
+          if (realName) {
+            db.prepare(`UPDATE bot_users SET name = ?, username = COALESCE(?, username) WHERE user_id = ?`).run(
+              realName,
+              realUsername,
+              uid
+            );
+            db.prepare(`UPDATE admin_accounts SET name = ?, username = COALESCE(?, username) WHERE admin_id = ?`).run(
+              realName,
+              realUsername,
+              String(uid)
+            );
+          }
+        } catch {}
+      }
+    });
+  }
+
+  function parseCookies(req: express.Request): Record<string, string> {
+    const header = String(req.headers.cookie || '');
+    const out: Record<string, string> = {};
+    for (const part of header.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k) {
+        try {
+          out[k] = decodeURIComponent(v);
+        } catch {
+          out[k] = v;
+        }
+      }
+    }
+    return out;
+  }
+
+  function isHttpsRequest(req: express.Request): boolean {
+    const xfProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const origin = String(req.headers.origin || '').toLowerCase();
+    const referer = String(req.headers.referer || '').toLowerCase();
+    return (
+      req.secure ||
+      xfProto === 'https' ||
+      origin.startsWith('https://') ||
+      referer.startsWith('https://')
+    );
+  }
+
+  function setSessionCookie(req: express.Request, res: express.Response, token: string, remember: boolean) {
+    const isHttps = isHttpsRequest(req);
+    const parts = [
+      `admin_sid=${encodeURIComponent(token)}`,
+      'Path=/',
+      'HttpOnly',
+      isHttps ? 'SameSite=None' : 'SameSite=Lax'
+    ];
+    if (isHttps) {
+      parts.push('Secure', 'Partitioned');
+    }
+    if (remember) {
+      parts.push(`Max-Age=${24 * 60 * 60}`);
+    }
+    res.append('Set-Cookie', parts.join('; '));
+  }
+
+  function clearSessionCookie(req: express.Request, res: express.Response) {
+    const isHttps = isHttpsRequest(req);
+    const parts = [
+      'admin_sid=',
+      'Path=/',
+      'HttpOnly',
+      'Max-Age=0',
+      isHttps ? 'SameSite=None' : 'SameSite=Lax'
+    ];
+    if (isHttps) {
+      parts.push('Secure', 'Partitioned');
+    }
+    res.append('Set-Cookie', parts.join('; '));
+  }
+
+  function verifyCsrf(req: express.Request): boolean {
+    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
+    if (String(req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest') return true;
+    const origin = String(req.headers.origin || '');
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    if (origin && host) {
+      try {
+        return new URL(origin).host === host;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function timingSafeStringMatch(a: string, b: string): boolean {
+    const ha = crypto.createHash('sha256').update(a).digest();
+    const hb = crypto.createHash('sha256').update(b).digest();
+    return crypto.timingSafeEqual(ha, hb);
+  }
+
+  interface AuthSessionContext {
+    adminId: string;
+    name: string;
+    username: string;
+    isSuper: boolean;
+    remember: boolean;
+    permissions: AdminPermissions;
+  }
+
+  function getEnvAdminPassword(): string {
+    return String(process.env.ADMIN_PASSWORD || '').trim();
+  }
+
+  function needsInitialBootstrap(): boolean {
+    if (getEnvAdminPassword()) return false;
+    const row = db.prepare(`SELECT COUNT(*) AS cnt FROM admin_accounts`).get() as { cnt?: number } | undefined;
+    return Number(row?.cnt || 0) === 0;
+  }
+
+  async function resolveTelegramProfile(adminIdStr: string): Promise<{ name: string; username: string }> {
+    let name = '';
+    let username = '';
+    if (/^\d{4,20}$/.test(adminIdStr)) {
+      const uid = Number(adminIdStr);
+      const cachedRow = db
+        .prepare(`SELECT name, username FROM bot_users WHERE user_id = ?`)
+        .get(uid) as { name?: string; username?: string } | undefined;
+      if (cachedRow?.name) name = String(cachedRow.name);
+      if (cachedRow?.username) username = String(cachedRow.username);
+
+      try {
+        const chat = (await callTelegramApi('getChat', { chat_id: uid })) as any;
+        if (chat) {
+          const tgName =
+            [chat.first_name, chat.last_name].filter(Boolean).join(' ').trim() ||
+            (chat.username ? String(chat.username) : '');
+          const tgUsername = chat.username ? `@${String(chat.username).replace(/^@/, '')}` : '';
+          if (tgName) name = tgName;
+          if (tgUsername) username = tgUsername;
+        }
+      } catch {}
+    }
+    return { name: name || `Admin ${adminIdStr}`, username };
+  }
+
+  function listAllAdmins() {
+    const rows = db
+      .prepare(
+        `SELECT admin_id, name, username, permissions_json, is_super, created_at, updated_at
+         FROM admin_accounts
+         ORDER BY is_super DESC, rowid ASC`
+      )
+      .all() as any[];
+
+    const numericIds: number[] = [];
+    const items = rows.map((r) => {
+      const aid = String(r.admin_id);
+      if (/^\d{4,20}$/.test(aid)) numericIds.push(Number(aid));
+      const isSuper = Boolean(r.is_super);
+      return {
+        adminId: aid,
+        name: String(r.name || `Admin ${aid}`),
+        username: r.username ? String(r.username) : '',
+        isSuper,
+        permissions: parsePermissionsJson(r.permissions_json, isSuper),
+        createdAt: String(r.created_at || ''),
+        updatedAt: String(r.updated_at || '')
+      };
+    });
+
+    if (numericIds.length) {
+      scheduleUserProfileSync(numericIds);
+    }
+    return items;
+  }
+
+  function resolveAuthSession(req: express.Request): AuthSessionContext | null {
+    const cookies = parseCookies(req);
+    const rawCookieToken = cookies.admin_sid || '';
+    const authHeader = String(req.headers.authorization || '');
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const token = rawCookieToken || bearerToken;
+    if (!token) return null;
+
+    const tokenHash = hashSessionToken(token);
+    const sess = db
+      .prepare(
+        `SELECT token_hash, admin_id, remember, expires_at
+         FROM admin_sessions
+         WHERE token_hash = ? AND datetime(expires_at) > datetime('now')`
+      )
+      .get(tokenHash) as
+      | { token_hash: string; admin_id: string; remember: number; expires_at: string }
+      | undefined;
+
+    if (!sess) return null;
+
+    const adminId = String(sess.admin_id);
+    const envPass = getEnvAdminPassword();
+
+    const row = db
+      .prepare(`SELECT admin_id, name, username, permissions_json, is_super FROM admin_accounts WHERE admin_id = ?`)
+      .get(adminId) as
+      | { admin_id: string; name: string; username: string | null; permissions_json: string; is_super: number }
+      | undefined;
+
+    if (row) {
+      const isSuper = Boolean(row.is_super) || isEnvAdmin(row.admin_id);
+      return {
+        adminId: String(row.admin_id),
+        name: String(row.name || `Admin ${row.admin_id}`),
+        username: row.username ? String(row.username) : '',
+        isSuper,
+        remember: Boolean(sess.remember),
+        permissions: parsePermissionsJson(row.permissions_json, isSuper)
+      };
+    }
+
+    if (envPass && (adminId === '__env_admin__' || adminId === 'admin' || isEnvAdmin(adminId) || ADMIN_IDS.size === 0)) {
+      let cachedName = adminId === '__env_admin__' ? 'Super Admin' : `Admin ${adminId}`;
+      let cachedUsername = '';
+      if (/^\d{4,20}$/.test(adminId)) {
+        const uRow = db
+          .prepare(`SELECT name, username FROM bot_users WHERE user_id = ?`)
+          .get(Number(adminId)) as { name?: string; username?: string } | undefined;
+        if (uRow?.name) cachedName = String(uRow.name);
+        if (uRow?.username) cachedUsername = String(uRow.username);
+      }
+      return {
+        adminId,
+        name: cachedName,
+        username: cachedUsername,
+        isSuper: true,
+        remember: Boolean(sess.remember),
+        permissions: buildFullPermissions()
+      };
+    }
+
+    db.prepare(`DELETE FROM admin_sessions WHERE token_hash = ?`).run(tokenHash);
+    return null;
+  }
+
+  function createSessionForAdmin(req: express.Request, res: express.Response, adminId: string, remember: boolean): string {
+    db.prepare(`DELETE FROM admin_sessions WHERE datetime(expires_at) <= datetime('now')`).run();
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashSessionToken(rawToken);
+    const expiryExpr = remember ? "+24 hours" : "+12 hours";
+    db.prepare(
+      `INSERT INTO admin_sessions (token_hash, admin_id, remember, expires_at)
+       VALUES (?, ?, ?, datetime('now', ?))`
+    ).run(tokenHash, adminId, remember ? 1 : 0, expiryExpr);
+    setSessionCookie(req, res, rawToken, remember);
+    return rawToken;
+  }
+
+  function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+    if (!verifyCsrf(req)) {
+      res.status(403).json({ error: 'Invalid request origin' });
+      return;
+    }
+    const session = resolveAuthSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    (req as any).authAdmin = session;
+    next();
+  }
+
+  function requirePermission(perm: AdminPermissionKey) {
+    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (!verifyCsrf(req)) {
+        res.status(403).json({ error: 'Invalid request origin' });
+        return;
+      }
+      const session = resolveAuthSession(req);
+      if (!session) {
+        res.status(401).json({ error: 'Authentication required' });
+        return;
+      }
+      if (!session.isSuper && !session.permissions[perm]) {
+        res.status(403).json({ error: 'Insufficient permissions for this action' });
+        return;
+      }
+      (req as any).authAdmin = session;
+      next();
+    };
+  }
+
+  // Auth Endpoints
+  app.get('/api/auth/me', async (req, res) => {
+    try {
+      const needsBootstrap = needsInitialBootstrap();
+      const session = resolveAuthSession(req);
+      if (!session) {
+        res.json({
+          authenticated: false,
+          needsBootstrap,
+          ephemeral: false,
+          admin: null
+        });
+        return;
+      }
+      let adminName = session.name;
+      let adminUsername = session.username;
+      if (/^\d{4,20}$/.test(session.adminId) && (!adminName || adminName === `Admin ${session.adminId}`)) {
+        const profile = await resolveTelegramProfile(session.adminId);
+        if (profile.name && profile.name !== `Admin ${session.adminId}`) {
+          adminName = profile.name;
+          adminUsername = profile.username || adminUsername;
+          db.prepare(
+            `UPDATE admin_accounts SET name = ?, username = COALESCE(?, username), updated_at = datetime('now') WHERE admin_id = ?`
+          ).run(adminName, adminUsername || null, session.adminId);
+        }
+      }
+      res.json({
+        authenticated: true,
+        needsBootstrap: false,
+        ephemeral: !session.remember,
+        admin: {
+          adminId: session.adminId,
+          name: adminName,
+          username: adminUsername,
+          isSuper: session.isSuper,
+          permissions: session.permissions
+        }
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Auth check failed' });
+    }
+  });
+
+  app.post('/api/auth/bootstrap', async (req, res) => {
+    try {
+      if (!verifyCsrf(req)) {
+        res.status(403).json({ error: 'Invalid request origin' });
+        return;
+      }
+      const adminId = String(req.body?.adminId || '').trim();
+      const password = String(req.body?.password || '');
+      const remember = Boolean(req.body?.remember);
+
+      if (!adminId || adminId.length > 64) {
+        res.status(400).json({ error: 'Enter a valid Admin ID or Telegram User ID' });
+        return;
+      }
+      if (password.length < 4) {
+        res.status(400).json({ error: 'Password must be at least 4 characters' });
+        return;
+      }
+
+      const profile = await resolveTelegramProfile(adminId);
+      const pwHash = hashPassword(password);
+      const fullPermsJson = JSON.stringify(buildFullPermissions());
+
+      db.exec('BEGIN IMMEDIATE');
+      let bootstrapped = false;
+      try {
+        if (!needsInitialBootstrap()) {
+          db.exec('ROLLBACK');
+          res.status(409).json({ error: 'Initial admin is already configured' });
+          return;
+        }
+        db.prepare(
+          `INSERT INTO admin_accounts (admin_id, name, username, password_hash, permissions_json, is_super)
+           VALUES (?, ?, ?, ?, ?, 1)`
+        ).run(adminId, profile.name, profile.username || null, pwHash, fullPermsJson);
+        db.exec('COMMIT');
+        bootstrapped = true;
+      } catch (e) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {}
+        throw e;
+      }
+
+      if (!bootstrapped) {
+        res.status(409).json({ error: 'Setup already completed' });
+        return;
+      }
+
+      const sessionToken = createSessionForAdmin(req, res, adminId, remember);
+      res.json({
+        ok: true,
+        ephemeral: !remember,
+        sessionToken,
+        admin: {
+          adminId,
+          name: profile.name,
+          username: profile.username,
+          isSuper: true,
+          permissions: buildFullPermissions()
+        }
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to setup admin' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      if (!verifyCsrf(req)) {
+        res.status(403).json({ error: 'Invalid request origin' });
+        return;
+      }
+      const adminId = String(req.body?.adminId || '').trim();
+      const password = String(req.body?.password || '');
+      const remember = Boolean(req.body?.remember);
+
+      if (!adminId || !password) {
+        res.status(400).json({ error: 'Enter Admin ID and Password' });
+        return;
+      }
+
+      const envPass = getEnvAdminPassword();
+      if (envPass && timingSafeStringMatch(password, envPass)) {
+        const idAllowed = ADMIN_IDS.size === 0 || isEnvAdmin(adminId) || adminId === 'admin';
+        if (idAllowed) {
+          const resolvedId = adminId || '__env_admin__';
+          const profile = /^\d{4,20}$/.test(resolvedId)
+            ? await resolveTelegramProfile(resolvedId)
+            : { name: resolvedId === '__env_admin__' ? 'Super Admin' : `Admin ${resolvedId}`, username: '' };
+          const sessionToken = createSessionForAdmin(req, res, resolvedId, remember);
+          res.json({
+            ok: true,
+            ephemeral: !remember,
+            sessionToken,
+            admin: {
+              adminId: resolvedId,
+              name: profile.name,
+              username: profile.username,
+              isSuper: true,
+              permissions: buildFullPermissions()
+            }
+          });
+          return;
+        }
+      }
+
+      const row = db
+        .prepare(
+          `SELECT admin_id, name, username, password_hash, permissions_json, is_super
+           FROM admin_accounts
+           WHERE admin_id = ?`
+        )
+        .get(adminId) as
+        | {
+            admin_id: string;
+            name: string;
+            username: string | null;
+            password_hash: string;
+            permissions_json: string;
+            is_super: number;
+          }
+        | undefined;
+
+      if (!row || !verifyPassword(password, row.password_hash)) {
+        res.status(401).json({ error: 'Invalid Admin ID or Password' });
+        return;
+      }
+
+      const isSuper = Boolean(row.is_super) || isEnvAdmin(row.admin_id);
+      const permissions = parsePermissionsJson(row.permissions_json, isSuper);
+      let resolvedName = String(row.name || `Admin ${row.admin_id}`);
+      let resolvedUsername = row.username ? String(row.username) : '';
+      if (/^\d{4,20}$/.test(row.admin_id) && (!row.name || resolvedName === `Admin ${row.admin_id}`)) {
+        const profile = await resolveTelegramProfile(row.admin_id);
+        if (profile.name && profile.name !== `Admin ${row.admin_id}`) {
+          resolvedName = profile.name;
+          resolvedUsername = profile.username || resolvedUsername;
+          db.prepare(
+            `UPDATE admin_accounts SET name = ?, username = COALESCE(?, username), updated_at = datetime('now') WHERE admin_id = ?`
+          ).run(resolvedName, resolvedUsername || null, row.admin_id);
+        }
+      }
+      const sessionToken = createSessionForAdmin(req, res, String(row.admin_id), remember);
+      res.json({
+        ok: true,
+        ephemeral: !remember,
+        sessionToken,
+        admin: {
+          adminId: String(row.admin_id),
+          name: resolvedName,
+          username: resolvedUsername,
+          isSuper,
+          permissions
+        }
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Login failed' });
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    try {
+      const cookies = parseCookies(req);
+      const authHeader = String(req.headers.authorization || '');
+      const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      const token = cookies.admin_sid || bearerToken;
+      if (token) {
+        db.prepare(`DELETE FROM admin_sessions WHERE token_hash = ?`).run(hashSessionToken(token));
+      }
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    } catch {
+      clearSessionCookie(req, res);
+      res.json({ ok: true });
+    }
+  });
+
+  // Admin Management Endpoints
+  app.get('/api/admins', requirePermission('admins'), (_req, res) => {
+    try {
+      res.json({ items: listAllAdmins() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load admins' });
+    }
+  });
+
+  app.post('/api/admins', requirePermission('admins'), async (req, res) => {
+    try {
+      const adminId = String(req.body?.adminId || '').trim();
+      const password = String(req.body?.password || '');
+      if (!/^\d{4,20}$/.test(adminId)) {
+        res.status(400).json({ error: 'Enter a valid numeric Telegram User ID' });
+        return;
+      }
+      if (password.length < 4) {
+        res.status(400).json({ error: 'Password must be at least 4 characters' });
+        return;
+      }
+
+      const permissions = normalizePermissions(req.body?.permissions, false);
+      const profile = await resolveTelegramProfile(adminId);
+      const pwHash = hashPassword(password);
+
+      db.prepare(
+        `INSERT INTO admin_accounts (admin_id, name, username, password_hash, permissions_json, is_super, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, datetime('now'))
+         ON CONFLICT(admin_id) DO UPDATE SET
+           name = excluded.name,
+           username = COALESCE(excluded.username, admin_accounts.username),
+           password_hash = excluded.password_hash,
+           permissions_json = CASE WHEN admin_accounts.is_super = 1 THEN admin_accounts.permissions_json ELSE excluded.permissions_json END,
+           updated_at = datetime('now')`
+      ).run(adminId, profile.name, profile.username || null, pwHash, JSON.stringify(permissions));
+
+      res.json({ ok: true, items: listAllAdmins() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to add admin' });
+    }
+  });
+
+  app.put('/api/admins/:adminId', requirePermission('admins'), async (req, res) => {
+    try {
+      const adminId = decodeURIComponent(String(req.params.adminId || '')).trim();
+      const existing = db
+        .prepare(`SELECT admin_id, is_super FROM admin_accounts WHERE admin_id = ?`)
+        .get(adminId) as { admin_id: string; is_super: number } | undefined;
+
+      if (!existing) {
+        res.status(404).json({ error: 'Admin not found' });
+        return;
+      }
+
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      const password = String(req.body?.password || '');
+      if (password && password.length < 4) {
+        res.status(400).json({ error: 'Password must be at least 4 characters' });
+        return;
+      }
+
+      const nextPerms = existing.is_super
+        ? buildFullPermissions()
+        : normalizePermissions(req.body?.permissions, false);
+
+      if (adminId === authAdmin.adminId && !nextPerms.admins) {
+        res.status(400).json({ error: 'You cannot remove your own Admin management permission' });
+        return;
+      }
+
+      const profile = await resolveTelegramProfile(adminId);
+
+      if (password) {
+        const pwHash = hashPassword(password);
+        db.prepare(
+          `UPDATE admin_accounts
+           SET name = ?, username = COALESCE(?, username), password_hash = ?, permissions_json = ?, updated_at = datetime('now')
+           WHERE admin_id = ?`
+        ).run(profile.name, profile.username || null, pwHash, JSON.stringify(nextPerms), adminId);
+      } else {
+        db.prepare(
+          `UPDATE admin_accounts
+           SET name = ?, username = COALESCE(?, username), permissions_json = ?, updated_at = datetime('now')
+           WHERE admin_id = ?`
+        ).run(profile.name, profile.username || null, JSON.stringify(nextPerms), adminId);
+      }
+
+      res.json({ ok: true, items: listAllAdmins() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to update admin' });
+    }
+  });
+
+  app.delete('/api/admins/:adminId', requirePermission('admins'), (req, res) => {
+    try {
+      const adminId = decodeURIComponent(String(req.params.adminId || '')).trim();
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      if (adminId === authAdmin.adminId) {
+        res.status(400).json({ error: 'You cannot delete your currently signed-in admin account' });
+        return;
+      }
+
+      const existing = db
+        .prepare(`SELECT is_super FROM admin_accounts WHERE admin_id = ?`)
+        .get(adminId) as { is_super: number } | undefined;
+
+      if (!existing) {
+        res.status(404).json({ error: 'Admin not found' });
+        return;
+      }
+
+      if (existing.is_super) {
+        const superCount = Number(
+          (db.prepare(`SELECT COUNT(*) AS cnt FROM admin_accounts WHERE is_super = 1`).get() || {}).cnt || 0
+        );
+        if (superCount <= 1) {
+          res.status(400).json({ error: 'Cannot delete the primary super admin' });
+          return;
+        }
+      }
+
+      db.prepare(`DELETE FROM admin_accounts WHERE admin_id = ?`).run(adminId);
+      db.prepare(`DELETE FROM admin_sessions WHERE admin_id = ?`).run(adminId);
+      res.json({ ok: true, items: listAllAdmins() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete admin' });
+    }
+  });
+
+  app.get('/api/bot-info', requireAuth, async (_req, res) => {
+    try {
+      const me = await getCachedBotMe();
+      if (!me) {
+        res.json({ id: null, name: 'Telegram Bot', username: '', connected: false });
+        return;
+      }
+      res.json({
+        id: me.id,
+        name: me.name,
+        username: me.username,
+        connected: true
+      });
+    } catch {
+      res.json({ id: null, name: 'Telegram Bot', username: '', connected: false });
+    }
+  });
+
+  app.get('/api/telegram-avatar/:target', requireAuth, async (req, res) => {
+    try {
+      const target = String(req.params.target || '').trim();
+      let resolvedUserId: number | null = null;
+      if (target === 'bot') {
+        const me = await getCachedBotMe();
+        resolvedUserId = me ? me.id : null;
+      } else if (/^\d{4,20}$/.test(target)) {
+        resolvedUserId = Number(target);
+      } else {
+        res.status(400).json({ error: 'Invalid avatar target' });
+        return;
+      }
+
+      if (!resolvedUserId) {
+        res.status(404).json({ error: 'Avatar unavailable' });
+        return;
+      }
+
+      const cacheKey = target === 'bot' ? 'bot' : String(resolvedUserId);
+      const negTs = avatarNegativeCache.get(cacheKey);
+      if (negTs && Date.now() - negTs < 5 * 60 * 1000) {
+        res.status(404).json({ error: 'No profile photo' });
+        return;
+      }
+
+      fs.mkdirSync(avatarCacheDir, { recursive: true });
+      const avatarPath = path.resolve(avatarCacheDir, `${cacheKey}.jpg`);
+      if (!avatarPath.startsWith(avatarCacheDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid cache path' });
+        return;
+      }
+
+      if (fs.existsSync(avatarPath)) {
+        const stat = fs.statSync(avatarPath);
+        if (Date.now() - stat.mtimeMs < 30 * 60 * 1000 && stat.size > 0) {
+          res.setHeader('Cache-Control', 'private, max-age=1800');
+          res.type('image/jpeg').send(fs.readFileSync(avatarPath));
+          return;
+        }
+      }
+
+      const token = String(process.env.BOT_TOKEN || '').trim();
+      if (!token) {
+        if (fs.existsSync(avatarPath)) {
+          res.setHeader('Cache-Control', 'private, max-age=1800');
+          res.type('image/jpeg').send(fs.readFileSync(avatarPath));
+          return;
+        }
+        res.status(404).json({ error: 'Avatar unavailable offline' });
+        return;
+      }
+
+      const photosRes = (await callTelegramApi('getUserProfilePhotos', {
+        user_id: resolvedUserId,
+        limit: 1
+      })) as any;
+
+      const sizes = Array.isArray(photosRes?.photos?.[0]) ? photosRes.photos[0] : [];
+      if (!sizes.length) {
+        avatarNegativeCache.set(cacheKey, Date.now());
+        res.status(404).json({ error: 'No profile photo' });
+        return;
+      }
+
+      const chosen = sizes[sizes.length > 1 ? 1 : 0];
+      const fileInfo = (await callTelegramApi('getFile', { file_id: chosen.file_id })) as any;
+      const filePath = String(fileInfo?.file_path || '');
+      if (!filePath) {
+        avatarNegativeCache.set(cacheKey, Date.now());
+        res.status(404).json({ error: 'No profile photo' });
+        return;
+      }
+
+      const dlRes = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`);
+      if (!dlRes.ok) {
+        res.status(404).json({ error: 'Failed to load profile photo' });
+        return;
+      }
+
+      const buf = Buffer.from(await dlRes.arrayBuffer());
+      fs.writeFileSync(avatarPath, buf);
+      avatarNegativeCache.delete(cacheKey);
+      res.setHeader('Cache-Control', 'private, max-age=1800');
+      res.type('image/jpeg').send(buf);
+    } catch {
+      res.status(404).json({ error: 'Avatar unavailable' });
+    }
+  });
+
+  // Dashboard stats from shared SQLite database
+  app.get('/api/dashboard', requirePermission('dashboard'), (_req, res) => {
+    try {
+      const totalUsers =
+        Number((db.prepare(`SELECT COUNT(*) AS cnt FROM bot_users`).get() || {}).cnt) || 0;
+      const onlineUsers =
+        Number(
+          (
+            db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM bot_users WHERE COALESCE(banned, 0) = 0 AND datetime(last_seen) >= datetime('now', '-5 minutes')`
+              )
+              .get() || {}
+          ).cnt
+        ) || 0;
+      const offlineUsers = Math.max(0, totalUsers - onlineUsers);
+      const forceSubCount =
+        Number((db.prepare(`SELECT COUNT(*) AS cnt FROM force_sub_chats`).get() || {}).cnt) || 0;
+      const postEmojiCount =
+        Number((db.prepare(`SELECT COUNT(*) AS cnt FROM post_emoji_mappings`).get() || {}).cnt) || 0;
+      const botEmojiCount =
+        Number((db.prepare(`SELECT COUNT(*) AS cnt FROM bot_emoji_mappings`).get() || {}).cnt) || 0;
+
+      res.json({
+        totalUsers,
+        onlineUsers,
+        offlineUsers,
+        forceSubCount,
+        postEmojiCount,
+        botEmojiCount,
+        startTime: BOT_START_TIME
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Database error' });
+    }
+  });
+
+  // Force Sub channels
+  app.get('/api/force-sub', requirePermission('force_sub'), (_req, res) => {
+    try {
+      res.json({ items: getForceSubChats() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Database error' });
+    }
+  });
+
+  app.post('/api/force-sub', requirePermission('force_sub'), async (req, res) => {
+    try {
+      const input = String(req.body?.input || '').trim();
+      if (!input) {
+        res.status(400).json({ error: 'Channel @username, ID, or t.me link is required' });
+        return;
+      }
+
+      const parsed = parseTelegramLinkOrId(input);
+      if (!parsed || (!parsed.chatId && !parsed.inviteLink)) {
+        res.status(400).json({ error: 'Invalid channel @username, ID, or t.me link' });
+        return;
+      }
+
+      const bot = getBotInstance();
+      const saved = await registerForceSubEntry(
+        bot ? bot.telegram : null,
+        parsed.chatId,
+        parsed.username,
+        parsed.inviteLink
+      );
+
+      if (!saved.ok) {
+        res.status(400).json({ error: saved.message || 'Could not add channel' });
+        return;
+      }
+
+      res.json({ ok: true, item: saved, items: getForceSubChats() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to add channel' });
+    }
+  });
+
+  app.delete('/api/force-sub/:chatId', requirePermission('force_sub'), (req, res) => {
+    try {
+      const chatId = String(req.params.chatId || '').trim();
+      if (!chatId) {
+        res.status(400).json({ error: 'Missing chatId' });
+        return;
+      }
+
+      const result = db.prepare(`DELETE FROM force_sub_chats WHERE chat_id = ?`).run(chatId);
+      db.prepare(`DELETE FROM join_requests WHERE chat_id = ?`).run(chatId);
+      res.json({ ok: true, deleted: Number(result.changes || 0), items: getForceSubChats() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete channel' });
+    }
+  });
+
+  // Users list & Ban/Unban
+  app.get('/api/users', requirePermission('users'), (_req, res) => {
+    try {
+      const rows = db
+        .prepare(
+          `
+          SELECT
+            u.user_id,
+            u.name,
+            u.username,
+            u.last_seen,
+            COALESCE(u.banned, 0) AS banned,
+            COALESCE(u.uses, 0) AS uses,
+            COALESCE(SUM(CASE WHEN t.chat_type = 'channel' THEN 1 ELSE 0 END), 0) AS channels,
+            COALESCE(SUM(CASE WHEN t.chat_type = 'group' THEN 1 ELSE 0 END), 0) AS groups
+          FROM bot_users u
+          LEFT JOIN user_targets t ON t.user_id = u.user_id
+          GROUP BY u.user_id
+          ORDER BY uses DESC, u.last_seen DESC
+        `
+        )
+        .all();
+
+      const items = rows.map((r: any) => ({
+        id: Number(r.user_id),
+        name: String(r.name || 'User'),
+        username: r.username ? String(r.username) : '',
+        lastSeen: String(r.last_seen || ''),
+        banned: Boolean(r.banned),
+        uses: Number(r.uses || 0),
+        channels: Number(r.channels || 0),
+        groups: Number(r.groups || 0),
+        isAdmin: isEnvAdmin(r.user_id)
+      }));
+
+      scheduleUserProfileSync(items.map((u) => u.id));
+
+      res.json({ items });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Database error' });
+    }
+  });
+
+  app.patch('/api/users/:userId/ban', requirePermission('users'), (req, res) => {
+    try {
+      const userId = Number(req.params.userId);
+      if (!Number.isFinite(userId) || userId <= 0) {
+        res.status(400).json({ error: 'Invalid user ID' });
+        return;
+      }
+
+      if (isEnvAdmin(userId)) {
+        res.status(400).json({ error: 'Cannot ban an admin user' });
+        return;
+      }
+
+      const bannedVal = req.body?.banned ? 1 : 0;
+      const result = db
+        .prepare(`UPDATE bot_users SET banned = ? WHERE user_id = ?`)
+        .run(bannedVal, userId);
+
+      if (!result.changes) {
+        res.status(404).json({ error: 'User not found' });
+        return;
+      }
+
+      res.json({ ok: true, id: userId, banned: Boolean(bannedVal) });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to update user' });
+    }
+  });
+
+  // Bot Emoji Mappings (shared directly with bot_emoji_mappings + in-memory bot cache)
+  app.get('/api/bot-emojis', requirePermission('emoji'), (_req, res) => {
+    try {
+      const items = db
+        .prepare(
+          `SELECT standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at
+           FROM bot_emoji_mappings
+           ORDER BY updated_at DESC`
+        )
+        .all();
+      res.json({ items });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Database error' });
+    }
+  });
+
+  app.post('/api/bot-emojis', requirePermission('emoji'), (req, res) => {
+    try {
+      const standardEmoji = String(req.body?.standard_emoji || '').trim();
+      const customEmojiId = String(req.body?.custom_emoji_id || '').trim();
+
+      if (!standardEmoji) {
+        res.status(400).json({ error: 'Standard emoji is required' });
+        return;
+      }
+      if (!/^\d+$/.test(customEmojiId)) {
+        res.status(400).json({ error: 'Premium emoji ID must be numeric' });
+        return;
+      }
+
+      const key = normKey(standardEmoji) || standardEmoji;
+      db.prepare(
+        `INSERT OR REPLACE INTO bot_emoji_mappings (standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at)
+         VALUES (?, ?, ?, ?, datetime('now'))`
+      ).run(key, standardEmoji, customEmojiId, standardEmoji);
+
+      invalidateEmojiCache();
+      rebuildEmojiMemoryCache();
+
+      const items = db
+        .prepare(
+          `SELECT standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at
+           FROM bot_emoji_mappings
+           ORDER BY updated_at DESC`
+        )
+        .all();
+      res.json({ ok: true, items });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to save emoji mapping' });
+    }
+  });
+
+  app.put('/api/bot-emojis/:key', requirePermission('emoji'), (req, res) => {
+    try {
+      const key = decodeURIComponent(String(req.params.key || ''));
+      const customEmojiId = String(req.body?.custom_emoji_id || '').trim();
+
+      if (!key) {
+        res.status(400).json({ error: 'Emoji key is required' });
+        return;
+      }
+      if (!/^\d+$/.test(customEmojiId)) {
+        res.status(400).json({ error: 'Premium emoji ID must be numeric' });
+        return;
+      }
+
+      const result = db
+        .prepare(
+          `UPDATE bot_emoji_mappings
+           SET custom_emoji_id = ?, updated_at = datetime('now')
+           WHERE standard_emoji_key = ?`
+        )
+        .run(customEmojiId, key);
+
+      if (!result.changes) {
+        res.status(404).json({ error: 'Emoji mapping not found' });
+        return;
+      }
+
+      invalidateEmojiCache();
+      rebuildEmojiMemoryCache();
+
+      const items = db
+        .prepare(
+          `SELECT standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at
+           FROM bot_emoji_mappings
+           ORDER BY updated_at DESC`
+        )
+        .all();
+      res.json({ ok: true, items });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to update emoji mapping' });
+    }
+  });
+
+  app.delete('/api/bot-emojis/:key', requirePermission('emoji'), (req, res) => {
+    try {
+      const key = decodeURIComponent(String(req.params.key || ''));
+      if (!key) {
+        res.status(400).json({ error: 'Emoji key is required' });
+        return;
+      }
+
+      const result = db
+        .prepare(`DELETE FROM bot_emoji_mappings WHERE standard_emoji_key = ?`)
+        .run(key);
+
+      invalidateEmojiCache();
+      rebuildEmojiMemoryCache();
+
+      const items = db
+        .prepare(
+          `SELECT standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at
+           FROM bot_emoji_mappings
+           ORDER BY updated_at DESC`
+        )
+        .all();
+      res.json({ ok: true, deleted: Number(result.changes || 0), items });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete emoji mapping' });
+    }
+  });
+
+  // Message Templates API
+  app.get('/api/templates/messages', requirePermission('templates'), (_req, res) => {
+    try {
+      res.json({ items: listAllMessageTemplates() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load message templates' });
+    }
+  });
+
+  app.put('/api/templates/messages/:key', requirePermission('templates'), (req, res) => {
+    try {
+      const key = decodeURIComponent(String(req.params.key || '')).trim();
+      const text = String(req.body?.text ?? '');
+      if (!key || !text.trim()) {
+        res.status(400).json({ error: 'Message text cannot be empty' });
+        return;
+      }
+      if (text.length > 4096) {
+        res.status(400).json({ error: 'Message text exceeds 4096 character Telegram limit' });
+        return;
+      }
+
+      const result = db
+        .prepare(
+          `UPDATE bot_message_templates
+           SET text = ?, updated_at = datetime('now')
+           WHERE template_key = ?`
+        )
+        .run(text, key);
+
+      if (!result.changes) {
+        res.status(404).json({ error: 'Message template not found' });
+        return;
+      }
+
+      invalidateTemplateCache();
+      res.json({ ok: true, items: listAllMessageTemplates() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to update message template' });
+    }
+  });
+
+  app.post('/api/templates/messages/:key/reset', requirePermission('templates'), (req, res) => {
+    try {
+      const key = decodeURIComponent(String(req.params.key || '')).trim();
+      const result = db
+        .prepare(
+          `UPDATE bot_message_templates
+           SET text = default_text, updated_at = datetime('now')
+           WHERE template_key = ?`
+        )
+        .run(key);
+
+      if (!result.changes) {
+        res.status(404).json({ error: 'Message template not found' });
+        return;
+      }
+
+      invalidateTemplateCache();
+      res.json({ ok: true, items: listAllMessageTemplates() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to reset message template' });
+    }
+  });
+
+  // Button Templates API
+  app.get('/api/templates/buttons', requirePermission('templates'), (_req, res) => {
+    try {
+      res.json({ items: listAllButtonTemplates() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load button templates' });
+    }
+  });
+
+  app.put('/api/templates/buttons/:key', requirePermission('templates'), (req, res) => {
+    try {
+      const key = decodeURIComponent(String(req.params.key || '')).trim();
+      const label = String(req.body?.label ?? '').trim();
+      const emoji = String(req.body?.emoji ?? '').trim();
+      const rawStyle = String(req.body?.style ?? 'primary').toLowerCase().trim();
+      const allowedStyles = new Set(['primary', 'success', 'danger', 'default']);
+
+      if (!key || !label) {
+        res.status(400).json({ error: 'Button name is required' });
+        return;
+      }
+      if (label.length > 64) {
+        res.status(400).json({ error: 'Button name cannot exceed 64 characters' });
+        return;
+      }
+      if (emoji.length > 32) {
+        res.status(400).json({ error: 'Emoji value is too long' });
+        return;
+      }
+      const style = allowedStyles.has(rawStyle) ? rawStyle : 'primary';
+
+      const result = db
+        .prepare(
+          `UPDATE bot_button_templates
+           SET label = ?, emoji = ?, style = ?, updated_at = datetime('now')
+           WHERE button_key = ?`
+        )
+        .run(label, emoji, style, key);
+
+      if (!result.changes) {
+        res.status(404).json({ error: 'Button template not found' });
+        return;
+      }
+
+      invalidateTemplateCache();
+      res.json({ ok: true, items: listAllButtonTemplates() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to update button template' });
+    }
+  });
+
+  app.post('/api/templates/buttons/:key/reset', requirePermission('templates'), (req, res) => {
+    try {
+      const key = decodeURIComponent(String(req.params.key || '')).trim();
+      const result = db
+        .prepare(
+          `UPDATE bot_button_templates
+           SET label = default_label, emoji = default_emoji, style = default_style, updated_at = datetime('now')
+           WHERE button_key = ?`
+        )
+        .run(key);
+
+      if (!result.changes) {
+        res.status(404).json({ error: 'Button template not found' });
+        return;
+      }
+
+      invalidateTemplateCache();
+      res.json({ ok: true, items: listAllButtonTemplates() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to reset button template' });
+    }
+  });
+
+  // Safe server-side preview proxy for Telegram custom/premium emoji thumbnails
+  const emojiCacheDir = path.resolve(__dirname, 'data', 'emoji_cache');
+  app.get('/api/custom-emoji-preview/:customEmojiId', requireAuth, async (req, res) => {
+    try {
+      const customEmojiId = String(req.params.customEmojiId || '').trim();
+      if (!/^\d{5,30}$/.test(customEmojiId)) {
+        res.status(400).json({ error: 'Invalid custom emoji ID' });
+        return;
+      }
+
+      fs.mkdirSync(emojiCacheDir, { recursive: true });
+      const webpCachePath = path.resolve(emojiCacheDir, `${customEmojiId}.webp`);
+      const pngCachePath = path.resolve(emojiCacheDir, `${customEmojiId}.png`);
+
+      if (!webpCachePath.startsWith(emojiCacheDir + path.sep) || !pngCachePath.startsWith(emojiCacheDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid cache path' });
+        return;
+      }
+
+      if (fs.existsSync(webpCachePath)) {
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.type('image/webp').send(fs.readFileSync(webpCachePath));
+        return;
+      }
+      if (fs.existsSync(pngCachePath)) {
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.type('image/png').send(fs.readFileSync(pngCachePath));
+        return;
+      }
+
+      const token = String(process.env.BOT_TOKEN || '').trim();
+      const bot = getBotInstance();
+      if (!token && !bot) {
+        res.status(404).json({ error: 'Preview unavailable offline' });
+        return;
+      }
+
+      const callTelegram = async (method: string, payload: any) => {
+        if (bot) {
+          return await bot.telegram.callApi(method as any, payload);
+        }
+        const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const json: any = await resp.json();
+        if (!json?.ok) throw new Error(json?.description || 'Telegram API error');
+        return json.result;
+      };
+
+      const stickers = (await callTelegram('getCustomEmojiStickers', {
+        custom_emoji_ids: [customEmojiId]
+      })) as any[];
+
+      const st = Array.isArray(stickers) ? stickers[0] : null;
+      if (!st) {
+        res.status(404).json({ error: 'Custom emoji not found' });
+        return;
+      }
+
+      const candidateFileIds = [st.thumbnail?.file_id, !st.is_animated && !st.is_video ? st.file_id : null].filter(
+        Boolean
+      ) as string[];
+
+      for (const fileId of candidateFileIds) {
+        const fileInfo = (await callTelegram('getFile', { file_id: fileId })) as any;
+        const filePath = String(fileInfo?.file_path || '');
+        if (!filePath || filePath.endsWith('.tgs') || filePath.endsWith('.webm')) {
+          continue;
+        }
+        if (!token) continue;
+        const dlRes = await fetch(`https://api.telegram.org/file/bot${token}/${filePath}`);
+        if (!dlRes.ok) continue;
+        const buf = Buffer.from(await dlRes.arrayBuffer());
+        const isPng = filePath.toLowerCase().endsWith('.png');
+        const targetPath = isPng ? pngCachePath : webpCachePath;
+        fs.writeFileSync(targetPath, buf);
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.type(isPng ? 'image/png' : 'image/webp').send(buf);
+        return;
+      }
+
+      res.status(404).json({ error: 'Static preview unavailable' });
+    } catch {
+      res.status(404).json({ error: 'Preview unavailable' });
+    }
+  });
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa'
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  }
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[INFO] Admin Panel server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  // Start Telegram bot in the same process sharing the SQLite database & memory cache
+  startTelegramBot().catch((err) => {
+    console.error('[BOT INIT ERROR]', err?.message || err);
+  });
+
+  const shutdown = (sig: string) => {
+    const bot = getBotInstance();
+    if (bot) {
+      try {
+        bot.stop(sig);
+      } catch (_) {}
+    }
+    server.close(() => {
+      try {
+        db.close();
+      } catch (_) {}
+      try {
+        dlRawCacheDb.close();
+      } catch (_) {}
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+createServer();

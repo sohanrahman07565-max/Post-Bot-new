@@ -1,0 +1,6 @@
+{
+  "name": "Premium Post Bot",
+  "description": "Telegram Premium Post Bot and Admin Panel unified on a shared SQLite database.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

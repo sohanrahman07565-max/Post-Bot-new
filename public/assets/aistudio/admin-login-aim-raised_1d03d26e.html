@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Admin</title>
+<style>
+  :root{
+    --bg:#07070a;
+    --card:rgba(255,255,255,.05);
+    --line:rgba(255,255,255,.12);
+    --text:#f1eeee;
+    --muted:#928b8d;
+    --accent:#ff3b2f;
+    --accent2:#ff7a3d;
+    --danger:#ff6b6b;
+  }
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;background:#000}
+  body{
+    color:var(--text);
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Bengali",sans-serif;
+    overflow:hidden;
+  }
+  .screen{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:20px}
+
+  /* ================= Login backdrop ================= */
+  #login{z-index:2;background:var(--bg);opacity:0;visibility:hidden;transition:opacity .8s ease}
+  #login::before{
+    content:"";position:absolute;inset:0;pointer-events:none;
+    background:
+      radial-gradient(55% 45% at 50% 38%, rgba(255,59,47,.13), transparent 70%),
+      radial-gradient(40% 35% at 85% 95%, rgba(255,122,61,.07), transparent 70%);
+  }
+  #login.in{opacity:1;visibility:visible}
+
+  /* ================= Loading ================= */
+  #loading{z-index:3;background:#000;padding:0;overflow:hidden}
+  #loading.clear{background:transparent}
+  #aura{
+    position:absolute;inset:0;opacity:0;pointer-events:none;
+    background:radial-gradient(50% 40% at 50% 42%, rgba(255,40,20,.22), rgba(255,40,20,.06) 55%, transparent 75%);
+  }
+  #shake{position:relative;height:100vh;height:100dvh;max-height:177.78vw;aspect-ratio:9/16;will-change:transform}
+  .layer{position:absolute;inset:0;will-change:transform,opacity;opacity:0}
+  .layer svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;display:block;will-change:transform}
+  #head{transform-origin:50% 43.75%}
+  #arm{transform-origin:25.9% 66.7%}
+  #vig{
+    position:absolute;inset:0;pointer-events:none;opacity:0;
+    background:radial-gradient(70% 60% at 50% 45%, transparent 40%, rgba(120,0,0,.55) 100%);
+  }
+  #flash{
+    position:absolute;inset:0;pointer-events:none;opacity:0;
+    background:radial-gradient(circle at 52% 91%, #fff 0%, #fff 30%, #ffe9d6 55%, #ffb27a 100%);
+  }
+  .bar{position:absolute;left:50%;bottom:calc(env(safe-area-inset-bottom) + 28px);width:112px;height:2px;margin-left:-56px;border-radius:2px;background:rgba(255,255,255,.08);overflow:hidden;opacity:0;display:none}
+  .bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));box-shadow:0 0 10px var(--accent)}
+
+  /* ================= Login form ================= */
+  .card{
+    position:relative;
+    width:100%;max-width:380px;padding:34px 28px 28px;border-radius:22px;
+    background:var(--card);border:1px solid var(--line);
+    backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+    box-shadow:0 30px 80px rgba(0,0,0,.55), 0 0 60px rgba(255,59,47,.06);
+    opacity:0;transform:translateY(26px) scale(.97);filter:blur(10px);
+    transition:opacity .9s ease .2s, transform 1s cubic-bezier(.2,.8,.2,1) .2s, filter .9s ease .2s;
+  }
+  #login.in .card{opacity:1;transform:none;filter:none}
+  .card-title{
+    text-align:center;margin:0 0 26px;font-size:22px;font-weight:700;letter-spacing:6px;text-transform:uppercase;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));
+    -webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent;
+    text-shadow:none;filter:drop-shadow(0 0 14px rgba(255,59,47,.35));
+  }
+  .field{position:relative;margin-bottom:14px}
+  .field input[type=text],.field input[type=password]{
+    width:100%;height:52px;padding:0 48px 0 16px;border-radius:14px;
+    background:rgba(255,255,255,.06);border:1px solid var(--line);
+    color:var(--text);font-size:16px;outline:none;
+    transition:border-color .2s, box-shadow .2s, background .2s;
+  }
+  .field input::placeholder{color:var(--muted)}
+  .field input:focus{border-color:var(--accent);background:rgba(255,255,255,.08);box-shadow:0 0 0 4px rgba(255,59,47,.18)}
+  .toggle{
+    position:absolute;right:6px;top:6px;width:40px;height:40px;border:0;border-radius:10px;
+    background:transparent;color:var(--muted);cursor:pointer;display:grid;place-items:center;
+  }
+  .toggle:hover{color:var(--text)}
+  .remember{display:flex;align-items:center;gap:10px;margin:6px 2px 20px;cursor:pointer;user-select:none;color:var(--muted);font-size:14px}
+  .remember input{position:absolute;opacity:0;pointer-events:none}
+  .box{
+    width:20px;height:20px;border-radius:6px;border:1.5px solid var(--line);display:grid;place-items:center;
+    transition:background .2s,border-color .2s;
+  }
+  .box svg{width:12px;height:12px;stroke:#fff;stroke-width:3;fill:none;stroke-linecap:round;stroke-linejoin:round;
+    stroke-dasharray:20;stroke-dashoffset:20;transition:stroke-dashoffset .25s ease}
+  .remember input:checked + .box{background:linear-gradient(135deg,var(--accent),var(--accent2));border-color:transparent}
+  .remember input:checked + .box svg{stroke-dashoffset:0}
+  .remember input:focus-visible + .box{box-shadow:0 0 0 4px rgba(255,59,47,.25)}
+  .btn{
+    width:100%;height:52px;border:0;border-radius:14px;cursor:pointer;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;
+    font-size:16px;font-weight:600;letter-spacing:.2px;
+    box-shadow:0 8px 24px rgba(255,59,47,.25);
+    transition:transform .15s, filter .2s, opacity .2s;
+  }
+  .btn:hover{filter:brightness(1.08)}
+  .btn:active{transform:scale(.985)}
+  .btn[disabled]{opacity:.6;cursor:default}
+  .err{min-height:20px;margin-top:12px;text-align:center;font-size:13.5px;color:var(--danger);opacity:0;transition:opacity .2s}
+  .err.show{opacity:1}
+  .shake{animation:shake .4s}
+  @keyframes shake{20%{transform:translateX(-7px)}40%{transform:translateX(6px)}60%{transform:translateX(-4px)}80%{transform:translateX(3px)}}
+
+  /* ================= Placeholder after login (replace with your panel) ================= */
+  #app{z-index:2;flex-direction:column;gap:18px;text-align:center;background:var(--bg);opacity:0;visibility:hidden;transition:opacity .7s ease}
+  #app.in{opacity:1;visibility:visible}
+  #app .btn{width:auto;padding:0 28px}
+</style>
+</head>
+<body>
+
+<!-- Shared defs (filters + gradients) -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <!-- fuzzy fur look: rough edge + fine speckle -->
+    <filter id="fur" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="4" result="n"/>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="9" xChannelSelector="R" yChannelSelector="G" result="d"/>
+      <feTurbulence type="fractalNoise" baseFrequency="2.4 1.7" numOctaves="1" seed="9" result="n2"/>
+      <feColorMatrix in="n2" type="matrix" values="0 0 0 0 .88  0 0 0 0 .88  0 0 0 0 .9  0 0 0 4 -2.3" result="sp"/>
+      <feComposite in="sp" in2="d" operator="in" result="spc"/>
+      <feComponentTransfer in="spc" result="spc2"><feFuncA type="linear" slope=".32"/></feComponentTransfer>
+      <feMerge><feMergeNode in="d"/><feMergeNode in="spc2"/></feMerge>
+    </filter>
+    <filter id="soft6" x="-10%" y="-10%" width="120%" height="120%"><feGaussianBlur stdDeviation="6"/></filter>
+    <filter id="soft2" x="-10%" y="-10%" width="120%" height="120%"><feGaussianBlur stdDeviation="2"/></filter>
+    <filter id="soft9" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="9"/></filter>
+    <filter id="eyeGlow" x="-60%" y="-160%" width="220%" height="420%"><feGaussianBlur stdDeviation="11"/></filter>
+
+    <radialGradient id="hoodG" cx=".45" cy=".16" r=".85">
+      <stop offset="0" stop-color="#7b7b80"/><stop offset=".3" stop-color="#55565b"/>
+      <stop offset=".65" stop-color="#2e2e33"/><stop offset="1" stop-color="#121214"/>
+    </radialGradient>
+    <linearGradient id="bodyG" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26262a"/><stop offset=".55" stop-color="#0e0e11"/><stop offset="1" stop-color="#000"/>
+    </linearGradient>
+    <linearGradient id="bodyRim" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#fff" stop-opacity=".2"/><stop offset=".22" stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".78" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff" stop-opacity=".12"/>
+    </linearGradient>
+    <linearGradient id="sleeveG" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#b4b4b7"/><stop offset=".55" stop-color="#6a6a6d"/><stop offset="1" stop-color="#2d2d30"/>
+    </linearGradient>
+    <linearGradient id="skinG" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f6d9c6"/><stop offset=".6" stop-color="#d9a891"/><stop offset="1" stop-color="#9c6650"/>
+    </linearGradient>
+    <linearGradient id="gunX" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4b4d51"/><stop offset=".14" stop-color="#8d8f93"/><stop offset=".42" stop-color="#c4c5c8"/>
+      <stop offset=".72" stop-color="#a1a3a7"/><stop offset=".9" stop-color="#6a6c70"/><stop offset="1" stop-color="#3b3c40"/>
+    </linearGradient>
+    <linearGradient id="gunHaze" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#000" stop-opacity=".55"/><stop offset=".45" stop-color="#000" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="gunRed" cx=".5" cy=".1" r=".5">
+      <stop offset="0" stop-color="#ff3a20" stop-opacity=".28"/><stop offset="1" stop-color="#ff3a20" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="muzzleG" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#000"/><stop offset=".7" stop-color="#050506"/><stop offset="1" stop-color="#2a2b2e"/>
+    </radialGradient>
+
+    <!-- eyes -->
+    <radialGradient id="scl" cx=".5" cy=".5" r=".62">
+      <stop offset="0" stop-color="#ffffff"/><stop offset=".6" stop-color="#ffe8e2"/><stop offset="1" stop-color="#ff6a4a"/>
+    </radialGradient>
+    <radialGradient id="irisG" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#150000"/><stop offset=".4" stop-color="#2a0300"/>
+      <stop offset=".56" stop-color="#ff2a0e"/><stop offset=".74" stop-color="#ff5a24"/>
+      <stop offset=".92" stop-color="#c81500"/><stop offset="1" stop-color="#7a0a00"/>
+    </radialGradient>
+    <linearGradient id="lidShade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#000" stop-opacity=".9"/><stop offset=".5" stop-color="#000" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="lensClip"><path id="lensPath" d=""/></clipPath>
+  </defs>
+</svg>
+
+<!-- ============ LOADING ============ -->
+<section class="screen" id="loading" aria-hidden="true">
+  <div id="aura"></div>
+
+  <div id="shake">
+    <!-- torso -->
+    <div class="layer" id="body">
+      <svg viewBox="0 0 540 960">
+        <g filter="url(#fur)">
+          <path d="M122 600C98 720 80 850 64 960L476 960C460 850 442 720 418 600Z" fill="url(#bodyG)"/>
+        </g>
+        <path d="M122 600C98 720 80 850 64 960L476 960C460 850 442 720 418 600Z" fill="url(#bodyRim)" opacity=".55"/>
+        <g fill="none" stroke="#fff" stroke-linecap="round">
+          <path d="M226 640C224 700 226 760 230 800" stroke-opacity=".14" stroke-width="4"/>
+          <path d="M306 640C308 700 306 765 302 805" stroke-opacity=".14" stroke-width="4"/>
+          <path d="M160 700C150 780 144 860 140 940" stroke-opacity=".05" stroke-width="10"/>
+          <path d="M385 700C392 780 396 860 400 940" stroke-opacity=".05" stroke-width="10"/>
+        </g>
+      </svg>
+    </div>
+
+    <!-- head (hood + eyes) -->
+    <div class="layer" id="head">
+      <svg id="hoodSvg" viewBox="0 0 540 960">
+        <g filter="url(#fur)">
+          <path d="M46 470C18 230 118 54 276 50C424 46 514 205 500 446C495 540 470 604 428 636C392 612 336 650 268 652C204 652 152 610 112 632C72 596 50 540 46 470Z" fill="url(#hoodG)"/>
+        </g>
+        <path d="M90 250C130 120 220 70 300 68" fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="12" stroke-linecap="round" filter="url(#soft9)"/>
+        <path d="M70 430C66 270 150 190 272 188C396 186 482 280 476 430C472 520 430 590 330 612C290 620 250 620 215 610C120 586 74 520 70 430Z" fill="#000" filter="url(#soft6)"/>
+        <path d="M46 470C18 230 118 54 276 50C424 46 514 205 500 446" fill="none" stroke="#fff" stroke-opacity=".1" stroke-width="2" filter="url(#soft2)"/>
+      </svg>
+      <svg id="eyes" viewBox="0 0 540 960">
+        <g id="eyeL">
+          <path class="halo" fill="#ff2a10" stroke="#ff2a10" stroke-width="6" filter="url(#eyeGlow)"/>
+          <g clip-path="url(#lensClip)">
+            <rect x="-70" y="-50" width="140" height="100" fill="url(#scl)"/>
+            <g class="ir">
+              <circle r="28" fill="url(#irisG)"/>
+              <circle r="11" fill="#000"/>
+              <circle cx="-9" cy="-10" r="3.5" fill="#fff" opacity=".55"/>
+            </g>
+            <rect x="-70" y="-50" width="140" height="62" fill="url(#lidShade)"/>
+          </g>
+        </g>
+        <g id="eyeR">
+          <path class="halo" fill="#ff2a10" stroke="#ff2a10" stroke-width="6" filter="url(#eyeGlow)"/>
+          <g clip-path="url(#lensClip)">
+            <rect x="-70" y="-50" width="140" height="100" fill="url(#scl)"/>
+            <g class="ir">
+              <circle r="28" fill="url(#irisG)"/>
+              <circle r="11" fill="#000"/>
+              <circle cx="-9" cy="-10" r="3.5" fill="#fff" opacity=".55"/>
+            </g>
+            <rect x="-70" y="-50" width="140" height="62" fill="url(#lidShade)"/>
+          </g>
+        </g>
+      </svg>
+    </div>
+
+    <!-- arm + pistol -->
+    <div class="layer" id="arm">
+      <svg viewBox="0 0 540 960">
+        <!-- sleeve -->
+        <g filter="url(#fur)">
+          <path d="M58 710C50 610 90 540 160 522C212 510 252 540 238 598C228 642 216 692 192 744C150 796 88 796 58 710Z" fill="url(#sleeveG)"/>
+        </g>
+        <path d="M92 748C130 786 190 784 214 732" fill="none" stroke="#1d1d20" stroke-width="16" stroke-linecap="round" opacity=".7" filter="url(#soft2)"/>
+        <!-- thumb (far side) -->
+        <path d="M330 744C320 700 326 662 342 650C362 650 366 700 356 750C350 762 334 760 330 744Z" fill="url(#skinG)"/>
+        <!-- pistol -->
+        <g id="gun" transform="translate(0 650) scale(1 .82) translate(0 -650)">
+          <path d="M243 488L296 488L306 612L372 930L204 930L234 612Z" fill="url(#gunX)"/>
+          <path d="M243 488L296 488L306 612L372 930L204 930L234 612Z" fill="url(#gunHaze)"/>
+          <path d="M243 488L296 488L306 612L372 930L204 930L234 612Z" fill="url(#gunRed)"/>
+          <path d="M243 488L234 612L204 930" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="1.5"/>
+          <path d="M234 612L306 612" stroke="#000" stroke-opacity=".35" stroke-width="2"/>
+          <g stroke="#000" stroke-opacity=".28" stroke-width="2.2">
+            <path d="M239 556L301 556"/><path d="M237 570L303 570"/><path d="M236 584L304 584"/><path d="M235 598L305 598"/>
+          </g>
+          <ellipse cx="270" cy="522" rx="20" ry="7" fill="#fff" opacity=".14"/>
+          <!-- rear sight -->
+          <path d="M246 477H292V500H276L272 490H266L262 500H246Z" fill="#1a1a1c" stroke="#9c9ea2" stroke-width="1.2"/>
+          <!-- front sight -->
+          <rect x="268" y="778" width="24" height="22" fill="#18181a" stroke="#a4a6aa" stroke-width="1.4"/>
+          <rect x="276" y="786" width="8" height="8" fill="#0a0a0b"/>
+          <!-- muzzle -->
+          <ellipse cx="288" cy="930" rx="68" ry="30" fill="url(#muzzleG)" stroke="#6d6f73" stroke-width="3"/>
+          <ellipse cx="288" cy="932" rx="38" ry="15" fill="#000" stroke="#2c2d30" stroke-width="2"/>
+        </g>
+        <!-- fingers (near side) -->
+        <path d="M150 764C122 732 118 690 140 650C156 628 196 626 216 652C224 702 228 762 210 802C192 814 168 802 150 764Z" fill="url(#skinG)"/>
+        <g fill="none" stroke="#6b3d2c" stroke-opacity=".4" stroke-width="2" stroke-linecap="round">
+          <path d="M152 690C172 696 196 696 216 688"/><path d="M148 722C172 730 198 730 222 720"/><path d="M152 752C174 760 198 760 220 750"/>
+        </g>
+      </svg>
+    </div>
+    <div id="vig"></div>
+  </div>
+
+  <div id="flash"></div>
+  <div class="bar"><i id="barFill"></i></div>
+</section>
+
+<!-- ============ LOGIN ============ -->
+<section class="screen" id="login">
+  <form class="card" id="form" autocomplete="on" novalidate>
+    <h1 class="card-title">Dark Team</h1>
+    <div class="field">
+      <input type="text" id="adminId" name="username" placeholder="Admin ID" aria-label="Admin ID" autocomplete="username" autocapitalize="off" spellcheck="false">
+    </div>
+    <div class="field">
+      <input type="password" id="adminPass" name="password" placeholder="Admin Password" aria-label="Admin Password" autocomplete="current-password">
+      <button type="button" class="toggle" id="toggle" aria-label="Show password">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/><path id="slash" d="M3 3l18 18" style="display:none"/></svg>
+      </button>
+    </div>
+    <label class="remember">
+      <input type="checkbox" id="remember">
+      <span class="box"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+      <span>Remember me</span>
+    </label>
+    <button class="btn" id="submit" type="submit">Login</button>
+    <div class="err" id="err" role="alert"></div>
+  </form>
+</section>
+
+<!-- Placeholder after login: replace with redirect / your admin panel -->
+<section class="screen" id="app">
+  <div style="font-size:20px;font-weight:600">Admin</div>
+  <button class="btn" id="logout" type="button">Logout</button>
+</section>
+
+<script>
+/* ================= CONFIG ================= */
+const CONFIG = {
+  // ব্যাকএন্ড লগইন এন্ডপয়েন্ট: POST {adminId, password} -> { ok:true, token:"..." }
+  // খালি থাকলে DEMO মোড: যেকোনো ID/Password দিলেই ঢুকবে (শুধু টেস্টের জন্য)
+  API_URL: "",
+  REDIRECT_URL: "",                  // লগইনের পর যেখানে যাবে (খালি থাকলে নিচের প্লেসহোল্ডার)
+  REMEMBER_MS: 24 * 60 * 60 * 1000,  // Remember me = ২৪ ঘণ্টা
+  STORAGE_KEY: "admin_session"
+};
+
+/* ================= Session ================= */
+const Session = {
+  save(token, remember){
+    const data = { token, exp: remember ? Date.now() + CONFIG.REMEMBER_MS : null };
+    try{
+      (remember ? localStorage : sessionStorage).setItem(CONFIG.STORAGE_KEY, JSON.stringify(data));
+      (remember ? sessionStorage : localStorage).removeItem(CONFIG.STORAGE_KEY);
+    }catch(e){}
+  },
+  read(){
+    for (const st of [localStorage, sessionStorage]){
+      try{
+        const raw = st.getItem(CONFIG.STORAGE_KEY);
+        if(!raw) continue;
+        const d = JSON.parse(raw);
+        if (d.exp && Date.now() > d.exp){ st.removeItem(CONFIG.STORAGE_KEY); continue; }
+        return d;
+      }catch(e){}
+    }
+    return null;
+  },
+  clear(){ try{ localStorage.removeItem(CONFIG.STORAGE_KEY); sessionStorage.removeItem(CONFIG.STORAGE_KEY);}catch(e){} }
+};
+
+/* ================= Auth ================= */
+async function authenticate(adminId, password){
+  if(!CONFIG.API_URL){ // DEMO
+    await new Promise(r=>setTimeout(r,700));
+    return { ok:true, token:"demo-"+Date.now() };
+  }
+  const res = await fetch(CONFIG.API_URL,{
+    method:"POST",
+    headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({ adminId, password })
+  });
+  if(!res.ok) return { ok:false };
+  return await res.json();
+}
+
+/* ================= Loading animation ================= */
+const $ = id => document.getElementById(id);
+const el = {
+  loading:$("loading"), shake:$("shake"), aura:$("aura"), vig:$("vig"), flash:$("flash"),
+  body:$("body"), head:$("head"), arm:$("arm"), bar:$("barFill"), barWrap:document.querySelector(".bar"),
+  lens:$("lensPath"), eyeL:$("eyeL"), eyeR:$("eyeR")
+};
+const halos = [...document.querySelectorAll(".halo")];
+const irises = [...document.querySelectorAll(".ir")];
+
+const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x));
+const seg=(ms,a,b)=>clamp((ms-a)/(b-a));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const eo3=t=>1-Math.pow(1-t,3);
+const eio=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
+const bump=(ms,a,b,c)=> ms<a||ms>c ? 0 : ms<b ? (ms-a)/(b-a) : 1-(ms-b)/(c-b);
+
+// timeline (ms)
+const T_SHOT = 3300, T_SWITCH = 3380, T_END = 4450;
+const AIM_UP = 5;   // বন্দুক কতটা উপরে ধরবে (% এ) — বাড়ালে আরও উপরে, কমালে নিচে
+
+function lensD(ot, ob){
+  const W=59, sl=15;                      // half width, angry slant
+  return `M${-W},${-sl}Q-6,${-ot*54} ${W},${sl}Q6,${ob*58} ${-W},${-sl}Z`;
+}
+
+function render(ms){
+  /* --- fade-ins --- */
+  const ign   = eio(seg(ms,200,1350));              // eyes ignite
+  const hoodA = eo3(seg(ms,350,1600));
+  const bodyA = eo3(seg(ms,700,1900))*.9;
+  el.head.style.opacity = hoodA;
+  el.body.style.opacity = bodyA;
+
+  /* --- eyelids: heavy slow open → angry → narrow lock-on --- */
+  let ot = lerp(0,.42,ign), ob = lerp(0,.40,ign);
+  const ang = eio(seg(ms,1350,1950));
+  ot = lerp(ot,.64,ang); ob = lerp(ob,.58,ang);
+  const lock = eio(seg(ms,2500,3200));
+  ot = lerp(ot,.46,lock); ob = lerp(ob,.48,lock);
+  const blink = bump(ms,2260,2330,2420);              // one quick blink
+  ot *= 1-blink*.92; ob *= 1-blink*.7;
+  const d = lensD(ot,ob);
+  el.lens.setAttribute("d", d);
+  halos.forEach(h=>h.setAttribute("d", d));
+
+  /* --- glow --- */
+  const charge = eio(seg(ms,2700,T_SHOT));
+  const glow = ign*(1+.1*Math.sin(ms/85)) * (1+.5*charge);
+  halos.forEach(h=>h.style.opacity = clamp(glow*.75,0,1));
+  el.aura.style.opacity = clamp(ign*.8 + charge*.7,0,1);
+  el.vig.style.opacity  = charge*.9;
+
+  /* --- gaze --- */
+  const gz = eio(seg(ms,1500,2400));
+  const gx = lerp(0,6,gz), gy = lerp(2,9,gz);
+  irises.forEach(i=>i.setAttribute("transform",`translate(${gx.toFixed(2)},${gy.toFixed(2)})`));
+
+  /* --- head pose --- */
+  const pose = eio(seg(ms,1700,2650));
+  const breath = Math.sin(ms/650)*.25;
+  const tx = lerp(0,-3.5,pose), ty = lerp(0,2,pose)+breath;
+  const rot = lerp(0,-13,pose), sc = lerp(1,.86,pose);
+  el.head.style.transform = `translate(${tx}%,${ty}%) rotate(${rot}deg) scale(${sc})`;
+
+  /* --- eye placement (separation narrows, near eye grows as head turns) --- */
+  const sep = lerp(95,76,pose);
+  const sL = lerp(1,.9,pose), sR = lerp(1,1.12,pose);
+  el.eyeL.setAttribute("transform",`translate(${270-sep},400) scale(${sL})`);
+  el.eyeR.setAttribute("transform",`translate(${270+sep},${400-lerp(0,2,pose)}) scale(${-sR},${sR})`);
+
+  /* --- arm raises, pistol extends toward the viewer --- */
+  const ap = eo3(seg(ms,1350,2850));
+  const aOp = eo3(seg(ms,1350,1750));
+  const rec = bump(ms,T_SHOT,T_SHOT+35,T_SHOT+330);   // recoil
+  const trem = ms>2850&&ms<T_SHOT ? Math.sin(ms/28)*.06 : 0;
+  const ax = lerp(-8,0,ap)+trem, ay = lerp(42,-AIM_UP,ap)-rec*1.6;
+  const as = lerp(.5,1,ap)*(1+.08*rec), ar = lerp(14,0,ap)-rec*3;
+  el.arm.style.opacity = aOp;
+  el.arm.style.transform = `translate(${ax}%,${ay}%) rotate(${ar}deg) scale(${as})`;
+
+  /* --- shot flash + screen shake --- */
+  let fl = 0;
+  if(ms>=T_SHOT) fl = ms<T_SHOT+70 ? (ms-T_SHOT)/70 : 1-eo3(seg(ms,T_SHOT+70,T_END));
+  el.flash.style.opacity = fl;
+  const sh = ms>=T_SHOT ? Math.pow(1-seg(ms,T_SHOT,T_SHOT+520),2)*16 : 0;
+  el.shake.style.transform = sh ? `translate(${(Math.sin(ms*.9)*sh).toFixed(1)}px,${(Math.cos(ms*1.3)*sh).toFixed(1)}px)` : "";
+
+  /* --- loading bar --- */
+  el.barWrap.style.opacity = ms<T_SHOT-150 ? eo3(seg(ms,500,900)) : 0;
+  el.bar.style.width = (seg(ms,300,T_SHOT-200)*100)+"%";
+}
+
+/* ================= Screen flow ================= */
+const loginEl=$("login"), appEl=$("app");
+let switched=false;
+function onSwitch(){                       // runs while the flash is at full white
+  if(switched) return; switched=true;
+  el.loading.classList.add("clear");
+  el.shake.style.visibility="hidden";
+  el.aura.style.display="none";
+  el.barWrap.style.display="none";
+  if(Session.read()){ appEl.classList.add("in"); }
+  else{
+    loginEl.classList.add("in");
+    setTimeout(()=>$("adminId").focus({preventScroll:true}), 900);
+  }
+}
+function finish(){ el.loading.style.display="none"; }
+
+function showApp(){
+  if(CONFIG.REDIRECT_URL){ location.href = CONFIG.REDIRECT_URL; return; }
+  loginEl.classList.remove("in");
+  appEl.classList.add("in");
+}
+
+let t0=null, paused=false;
+function tick(now){
+  if(paused) return;
+  if(t0===null) t0=now;
+  const ms=now-t0;
+  render(ms);
+  if(ms>=T_SWITCH) onSwitch();
+  if(ms<T_END) requestAnimationFrame(tick); else finish();
+}
+window.__seek = ms => { paused=true; render(ms); };   // preview helper
+
+render(0);
+if(matchMedia("(prefers-reduced-motion: reduce)").matches){
+  render(2900); el.flash.style.opacity=0;
+  setTimeout(()=>{ onSwitch(); finish(); }, 800);
+}else{
+  requestAnimationFrame(tick);
+}
+
+/* ================= Form ================= */
+$("toggle").addEventListener("click",()=>{
+  const p=$("adminPass"), show=p.type==="password";
+  p.type = show ? "text" : "password";
+  $("slash").style.display = show ? "block" : "none";
+  $("toggle").setAttribute("aria-label", show ? "Hide password" : "Show password");
+});
+
+function showErr(msg){
+  const e=$("err"); e.textContent=msg; e.classList.add("show");
+  const c=$("form"); c.classList.remove("shake"); void c.offsetWidth; c.classList.add("shake");
+}
+
+$("form").addEventListener("submit", async ev=>{
+  ev.preventDefault();
+  const id=$("adminId").value.trim(), pw=$("adminPass").value;
+  $("err").classList.remove("show");
+  if(!id || !pw){ showErr("Enter Admin ID and Password"); return; }
+
+  const btn=$("submit"); btn.disabled=true;
+  try{
+    const r = await authenticate(id,pw);
+    if(r && r.ok){
+      Session.save(r.token, $("remember").checked);
+      showApp();
+    }else{
+      showErr("Invalid Admin ID or Password");
+    }
+  }catch(e){
+    showErr("Connection error");
+  }finally{
+    btn.disabled=false;
+  }
+});
+
+$("logout").addEventListener("click",()=>{ Session.clear(); location.reload(); });
+</script>
+</body>
+</html>

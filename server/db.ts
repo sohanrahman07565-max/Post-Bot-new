@@ -1,0 +1,431 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+
+export const BOT_START_TIME = Date.now();
+export const DB_PATH = path.resolve(process.env.DB_PATH || './data/postmaker.db');
+
+export const ADMIN_IDS = new Set<number>(
+  String(process.env.ADMIN_IDS || process.env.ADMIN_ID || '')
+    .split(/[\s,]+/)
+    .map((v) => v.trim())
+    .filter((v) => /^\d+$/.test(v))
+    .map((v) => Number(v))
+);
+
+export function isEnvAdmin(userId: number | string | null | undefined): boolean {
+  if (!userId || ADMIN_IDS.size === 0) return false;
+  return ADMIN_IDS.has(Number(userId));
+}
+
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+export const rawDb = new DatabaseSync(DB_PATH);
+rawDb.exec(
+  'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -32000;'
+);
+
+type SqlParam = string | number | bigint | Uint8Array | null;
+type NamedParams = Record<string, SqlParam>;
+
+function normalizeArgs(args: unknown[]): unknown[] {
+  if (args.length === 1 && args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])) {
+    const out: NamedParams = {};
+    for (const [k, v] of Object.entries(args[0] as Record<string, SqlParam>)) {
+      out['@' + k] = v;
+    }
+    return [out];
+  }
+  return args;
+}
+
+export const db = {
+  exec: (sql: string) => rawDb.exec(sql),
+  close: () => rawDb.close(),
+  prepare: (sql: string) => {
+    const stmt = rawDb.prepare(sql);
+    return {
+      run: (...a: unknown[]) => stmt.run(...(normalizeArgs(a) as any[])),
+      get: (...a: unknown[]) => stmt.get(...(normalizeArgs(a) as any[])) as any,
+      all: (...a: unknown[]) => stmt.all(...(normalizeArgs(a) as any[])) as any[]
+    };
+  }
+};
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS premium_emojis (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    custom_emoji_id TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    fallback_emoji TEXT NOT NULL DEFAULT '✨',
+    category_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS post_emoji_mappings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    standard_emoji TEXT NOT NULL,
+    custom_emoji_id TEXT NOT NULL,
+    fallback_emoji TEXT NOT NULL DEFAULT '✨',
+    priority INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(standard_emoji, custom_emoji_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS bot_emoji_mappings (
+    standard_emoji_key TEXT PRIMARY KEY,
+    standard_emoji TEXT NOT NULL,
+    custom_emoji_id TEXT NOT NULL,
+    fallback_emoji TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS bot_users (
+    user_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    username TEXT,
+    last_seen TEXT NOT NULL DEFAULT (datetime('now')),
+    banned INTEGER NOT NULL DEFAULT 0,
+    uses INTEGER NOT NULL DEFAULT 0
+  );
+
+  CREATE TABLE IF NOT EXISTS post_drafts (
+    admin_id INTEGER PRIMARY KEY,
+    step TEXT NOT NULL DEFAULT 'idle',
+    media_type TEXT NOT NULL DEFAULT 'none',
+    media_file_id TEXT,
+    raw_text TEXT NOT NULL DEFAULT '',
+    raw_entities_json TEXT NOT NULL DEFAULT '[]',
+    rendered_text TEXT NOT NULL DEFAULT '',
+    rendered_entities_json TEXT NOT NULL DEFAULT '[]',
+    used_combinations_json TEXT NOT NULL DEFAULT '[]',
+    custom_buttons_json TEXT NOT NULL DEFAULT '[]',
+    btn_draft_json TEXT NOT NULL DEFAULT '{}',
+    pending_bot_emoji TEXT,
+    panel_chat_id INTEGER,
+    panel_message_id INTEGER,
+    panel_is_media INTEGER NOT NULL DEFAULT 0,
+    preview_message_id INTEGER,
+    posted_chat_id TEXT,
+    posted_message_id INTEGER,
+    posted_target_title TEXT,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS user_targets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    chat_id TEXT NOT NULL,
+    chat_type TEXT NOT NULL DEFAULT 'channel',
+    title TEXT NOT NULL,
+    username TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(user_id, chat_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS force_sub_chats (
+    chat_id TEXT PRIMARY KEY,
+    username TEXT,
+    title TEXT NOT NULL,
+    invite_link TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS join_requests (
+    chat_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (chat_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS admin_accounts (
+    admin_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    username TEXT,
+    password_hash TEXT NOT NULL,
+    permissions_json TEXT NOT NULL DEFAULT '{}',
+    is_super INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash TEXT PRIMARY KEY,
+    admin_id TEXT NOT NULL,
+    remember INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+`);
+
+for (const col of [
+  'ALTER TABLE post_drafts ADD COLUMN pending_bot_emoji TEXT',
+  'ALTER TABLE post_drafts ADD COLUMN panel_chat_id INTEGER',
+  'ALTER TABLE post_drafts ADD COLUMN panel_message_id INTEGER',
+  'ALTER TABLE post_drafts ADD COLUMN panel_is_media INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE post_drafts ADD COLUMN preview_message_id INTEGER',
+  'ALTER TABLE post_drafts ADD COLUMN posted_chat_id TEXT',
+  'ALTER TABLE post_drafts ADD COLUMN posted_message_id INTEGER',
+  'ALTER TABLE post_drafts ADD COLUMN posted_target_title TEXT',
+  "ALTER TABLE post_drafts ADD COLUMN custom_buttons_json TEXT NOT NULL DEFAULT '[]'",
+  "ALTER TABLE post_drafts ADD COLUMN btn_draft_json TEXT NOT NULL DEFAULT '{}'",
+  'ALTER TABLE bot_users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE bot_users ADD COLUMN uses INTEGER NOT NULL DEFAULT 0'
+]) {
+  try {
+    db.exec(col);
+  } catch (_) {}
+}
+
+db.prepare(`INSERT OR IGNORE INTO categories (name) VALUES (?)`).run('General');
+
+export const getDefaultCategory = () =>
+  db.prepare(`SELECT * FROM categories ORDER BY id ASC LIMIT 1`).get() as { id: number; name: string };
+
+export function normKey(e: string | null | undefined): string {
+  return String(e || '').replace(/[\uFE0E\uFE0F]/g, '');
+}
+
+// Shared emoji memory cache for the bot + admin panel
+export interface EmojiCandidate {
+  custom_emoji_id: string;
+  fallback_emoji: string;
+}
+
+export interface BotEmojiRow {
+  standard_emoji_key: string;
+  standard_emoji: string;
+  custom_emoji_id: string;
+  fallback_emoji: string;
+  updated_at?: string;
+}
+
+let emojiCacheDirty = true;
+export const exactPostMapIndex = new Map<string, EmojiCandidate[]>();
+export const exactVaultIndex = new Map<string, EmojiCandidate[]>();
+export const allCandidatePool: EmojiCandidate[] = [];
+export const candidateLookupCache = new Map<string, EmojiCandidate[]>();
+export const botEmojiMemoryMap = new Map<string, BotEmojiRow>();
+
+export function invalidateEmojiCache(): void {
+  emojiCacheDirty = true;
+  candidateLookupCache.clear();
+}
+
+export function rebuildEmojiMemoryCache(): void {
+  exactPostMapIndex.clear();
+  exactVaultIndex.clear();
+  allCandidatePool.length = 0;
+  candidateLookupCache.clear();
+  botEmojiMemoryMap.clear();
+
+  const seenGlobal = new Set<string>();
+
+  const pushToMap = (map: Map<string, EmojiCandidate[]>, key: string, item: EmojiCandidate) => {
+    let arr = map.get(key);
+    if (!arr) {
+      arr = [];
+      map.set(key, arr);
+    }
+    if (!arr.some((x) => x.custom_emoji_id === item.custom_emoji_id)) {
+      arr.push(item);
+    }
+  };
+
+  const postMaps = db
+    .prepare(`SELECT standard_emoji, custom_emoji_id, fallback_emoji FROM post_emoji_mappings ORDER BY priority DESC, id ASC`)
+    .all() as Array<{ standard_emoji: string; custom_emoji_id: string; fallback_emoji: string }>;
+
+  for (const m of postMaps) {
+    if (!m.custom_emoji_id) continue;
+    const idStr = String(m.custom_emoji_id);
+    const item: EmojiCandidate = {
+      custom_emoji_id: idStr,
+      fallback_emoji: m.fallback_emoji || m.standard_emoji || '✨'
+    };
+    const k1 = normKey(m.standard_emoji);
+    const k2 = normKey(m.fallback_emoji);
+    if (k1) pushToMap(exactPostMapIndex, k1, item);
+    if (k2 && k2 !== k1) pushToMap(exactPostMapIndex, k2, item);
+
+    if (!seenGlobal.has(idStr)) {
+      seenGlobal.add(idStr);
+      allCandidatePool.push(item);
+    }
+  }
+
+  const vault = db
+    .prepare(`SELECT custom_emoji_id, fallback_emoji FROM premium_emojis ORDER BY id ASC`)
+    .all() as Array<{ custom_emoji_id: string; fallback_emoji: string }>;
+
+  for (const v of vault) {
+    if (!v.custom_emoji_id) continue;
+    const idStr = String(v.custom_emoji_id);
+    const item: EmojiCandidate = {
+      custom_emoji_id: idStr,
+      fallback_emoji: v.fallback_emoji || '✨'
+    };
+    const kv = normKey(v.fallback_emoji);
+    if (kv) pushToMap(exactVaultIndex, kv, item);
+
+    if (!seenGlobal.has(idStr)) {
+      seenGlobal.add(idStr);
+      allCandidatePool.push(item);
+    }
+  }
+
+  const botMaps = db
+    .prepare(`SELECT standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji FROM bot_emoji_mappings`)
+    .all() as BotEmojiRow[];
+
+  for (const bm of botMaps) {
+    if (bm.standard_emoji_key) {
+      botEmojiMemoryMap.set(String(bm.standard_emoji_key), bm);
+    }
+  }
+
+  emojiCacheDirty = false;
+}
+
+export function ensureEmojiCacheReady(): void {
+  if (emojiCacheDirty) {
+    rebuildEmojiMemoryCache();
+  }
+}
+
+export function getForceSubChats() {
+  return db
+    .prepare(`SELECT chat_id, username, title, invite_link, created_at FROM force_sub_chats ORDER BY rowid ASC`)
+    .all() as Array<{
+    chat_id: string;
+    username: string | null;
+    title: string;
+    invite_link: string | null;
+    created_at: string;
+  }>;
+}
+
+export function parseTelegramLinkOrId(input: string) {
+  const raw = String(input || '').trim();
+  if (!raw) return null;
+
+  if (/^-?\d+$/.test(raw)) {
+    return { chatId: String(raw), username: null, inviteLink: null };
+  }
+
+  const privMatch = raw.match(/(?:https?:\/\/)?t\.me\/c\/(\d+)(?:\/\d+)?/i);
+  if (privMatch && privMatch[1]) {
+    return { chatId: `-100${privMatch[1]}`, username: null, inviteLink: null };
+  }
+
+  const invMatch = raw.match(/(?:https?:\/\/)?t\.me\/(\+[^\s/?#]+|joinchat\/[^\s/?#]+)/i);
+  if (invMatch && invMatch[0]) {
+    const fullUrl = invMatch[0].startsWith('http') ? invMatch[0] : `https://${invMatch[0]}`;
+    return { chatId: null, username: null, inviteLink: fullUrl };
+  }
+
+  const pubUrlMatch = raw.match(/(?:https?:\/\/)?t\.me\/([A-Za-z0-9_]{3,})(?:\/\d+)?/i);
+  if (pubUrlMatch && pubUrlMatch[1] && pubUrlMatch[1].toLowerCase() !== 'c') {
+    const uname = `@${pubUrlMatch[1]}`;
+    return { chatId: uname, username: uname, inviteLink: `https://t.me/${pubUrlMatch[1]}` };
+  }
+
+  const cleanAt = raw.startsWith('@') ? raw : `@${raw}`;
+  if (/^@[A-Za-z0-9_]{3,}$/.test(cleanAt)) {
+    return { chatId: cleanAt, username: cleanAt, inviteLink: `https://t.me/${cleanAt.slice(1)}` };
+  }
+
+  return null;
+}
+
+export function isUserBanned(userId: number | string | null | undefined): boolean {
+  if (!userId || isEnvAdmin(userId)) return false;
+  const row = db.prepare(`SELECT banned FROM bot_users WHERE user_id = ?`).get(Number(userId)) as
+    | { banned: number }
+    | undefined;
+  return Boolean(row && row.banned);
+}
+
+export function incrementUserUses(userId: number | string | null | undefined): void {
+  if (!userId) return;
+  db.prepare(`UPDATE bot_users SET uses = COALESCE(uses, 0) + 1, last_seen = datetime('now') WHERE user_id = ?`).run(
+    Number(userId)
+  );
+}
+
+export const ALL_PERMISSION_KEYS = [
+  'dashboard',
+  'force_sub',
+  'users',
+  'emoji',
+  'templates',
+  'admins'
+] as const;
+
+export type AdminPermissionKey = (typeof ALL_PERMISSION_KEYS)[number];
+export type AdminPermissions = Record<AdminPermissionKey, boolean>;
+
+export function buildFullPermissions(): AdminPermissions {
+  return {
+    dashboard: true,
+    force_sub: true,
+    users: true,
+    emoji: true,
+    templates: true,
+    admins: true
+  };
+}
+
+export function normalizePermissions(input: unknown, fallbackAll = false): AdminPermissions {
+  const src = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const out = {} as AdminPermissions;
+  for (const key of ALL_PERMISSION_KEYS) {
+    out[key] = typeof src[key] === 'boolean' ? Boolean(src[key]) : fallbackAll;
+  }
+  return out;
+}
+
+export function parsePermissionsJson(raw: string | null | undefined, isSuper = false): AdminPermissions {
+  if (isSuper) return buildFullPermissions();
+  try {
+    return normalizePermissions(JSON.parse(String(raw || '{}')), false);
+  } catch {
+    return normalizePermissions({}, false);
+  }
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = String(storedHash || '').split(':');
+  if (parts.length !== 2) return false;
+  const [salt, hexKey] = parts;
+  if (!salt || !hexKey) return false;
+  try {
+    const keyBuf = Buffer.from(hexKey, 'hex');
+    const derived = crypto.scryptSync(password, salt, keyBuf.length);
+    if (derived.length !== keyBuf.length) return false;
+    return crypto.timingSafeEqual(derived, keyBuf);
+  } catch {
+    return false;
+  }
+}
+
+export function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex');
+}
+
