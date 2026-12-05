@@ -6494,11 +6494,112 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return { ok: false, error: `Unknown tool: ${name}` };
   }
 
+  function normalizeTelegramAudioMime(rawMime: any, fileUrlOrPath: string, isVoiceNote: boolean): string {
+    const clean = String(rawMime || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    if (clean === 'audio/x-wav') return 'audio/wav';
+    if (clean === 'audio/x-m4a' || clean === 'audio/m4a') return 'audio/mp4';
+    if (clean === 'application/ogg') return 'audio/ogg';
+    if (clean.startsWith('audio/')) return clean;
+
+    const lowerPath = String(fileUrlOrPath || '').toLowerCase();
+    if (lowerPath.endsWith('.oga') || lowerPath.endsWith('.ogg')) return 'audio/ogg';
+    if (lowerPath.endsWith('.mp3')) return 'audio/mp3';
+    if (lowerPath.endsWith('.m4a') || lowerPath.endsWith('.mp4')) return 'audio/mp4';
+    if (lowerPath.endsWith('.wav')) return 'audio/wav';
+    if (lowerPath.endsWith('.webm')) return 'audio/webm';
+    if (lowerPath.endsWith('.aac')) return 'audio/aac';
+    if (lowerPath.endsWith('.flac')) return 'audio/flac';
+    return isVoiceNote ? 'audio/ogg' : 'audio/mpeg';
+  }
+
+  async function downloadTelegramAudioInlineData(
+    ctx: any,
+    mediaObj: any,
+    isVoiceNote: boolean
+  ): Promise<{ ok: true; mimeType: string; data: string } | { ok: false; error: string }> {
+    try {
+      if (!mediaObj || !mediaObj.file_id) {
+        return { ok: false, error: '⚠️ অডিও ফাইল পাওয়া যায়নি।' };
+      }
+      const maxBytes = 18 * 1024 * 1024;
+      if (mediaObj.file_size && Number(mediaObj.file_size) > maxBytes) {
+        return { ok: false, error: '⚠️ অডিও ফাইলটি অনেক বড় (সর্বোচ্চ ১৮ MB পাঠানো যাবে)।' };
+      }
+
+      let fileUrl = '';
+      try {
+        const link = await withTimeout(ctx.telegram.getFileLink(mediaObj.file_id), 8000);
+        fileUrl = link ? String(link) : '';
+      } catch {
+        fileUrl = '';
+      }
+
+      if (!fileUrl) {
+        const fileInfo: any = await withTimeout(ctx.telegram.getFile(mediaObj.file_id), 8000);
+        const token = String(process.env.BOT_TOKEN || '').trim();
+        if (fileInfo && fileInfo.file_path && token) {
+          fileUrl = `https://api.telegram.org/file/bot${token}/${String(fileInfo.file_path).replace(/^\/+/, '')}`;
+        }
+      }
+
+      if (!fileUrl) {
+        return { ok: false, error: '⚠️ টেলিগ্রাম থেকে অডিও ফাইলটি ডাউনলোড করা যায়নি।' };
+      }
+
+      const resp = await axios.get(fileUrl, {
+        responseType: 'arraybuffer',
+        timeout: 15000,
+        maxContentLength: 20 * 1024 * 1024
+      });
+      const buf = Buffer.from(resp.data);
+      if (!buf.length) {
+        return { ok: false, error: '⚠️ অডিও ফাইলটি খালি পাওয়া গেছে।' };
+      }
+
+      const mimeType = normalizeTelegramAudioMime(
+        mediaObj.mime_type,
+        String(mediaObj.file_name || fileUrl),
+        isVoiceNote
+      );
+      return {
+        ok: true,
+        mimeType,
+        data: buf.toString('base64')
+      };
+    } catch (err: any) {
+      const msg = String(err?.message || err || 'Download failed').slice(0, 120);
+      return { ok: false, error: `⚠️ ভয়েস/অডিও প্রসেস করা যায়নি: ${msg}` };
+    }
+  }
+
+  function buildGeminiAudioTextParts(
+    textPrompt: string,
+    audioInput?: { mimeType: string; data: string } | null
+  ): any[] {
+    const parts: any[] = [];
+    if (audioInput && audioInput.data) {
+      parts.push({
+        inlineData: {
+          mimeType: audioInput.mimeType || 'audio/ogg',
+          data: audioInput.data
+        }
+      });
+    }
+    if (textPrompt) {
+      parts.push({ text: textPrompt });
+    }
+    return parts;
+  }
+
   async function runAdminAiAgentTurn(
     ctx: any,
     userId: number,
     userPrompt: string,
-    session: { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> }
+    session: { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> },
+    audioInput: { mimeType: string; data: string } | null = null
   ): Promise<{ text: string; exited: boolean }> {
     const ai = getGeminiAiClient();
     if (!ai) {
@@ -6516,19 +6617,27 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '2. NEVER execute state-changing or destructive actions (banning/unbanning, modifying /ap, toggling Inbox AI, editing AI instructions, adding/removing Force Sub or channels/groups, deleting emoji mappings, or overwriting drafts) unless the admin explicitly asked for that action. Never alter or break anything on your own.',
       '3. Always call the real tools to query database/bot state before answering questions about users, stats, channels/groups, Force Sub, /ap, emojis, or AI settings. NEVER fabricate counts, usernames, IDs, or tool results.',
       '4. Always ask for confirmation before overwriting an existing non-empty post draft or doing irreversible deletions.',
-      '5. If the admin asks to exit, cancel, stop, end, or close AI Mode / this chat (in Bangla, Banglish, or English), call exit_ai_agent and confirm briefly.',
+      '5. If the admin asks (by text or voice) to exit, cancel, stop, end, or close AI Mode / this chat (e.g., "exit", "cancel", "stop", "chat cancel koro", "বন্ধ করো", "এক্সিট করো"), call exit_ai_agent and confirm briefly.',
       '6. Match the admin language (Bangla, Banglish, or English) naturally and keep replies concise, clear, and well-structured.',
       '',
       '=== SAVED AI INSTRUCTION ===',
       cfg.instructions
     ].join('\n');
 
+    const cleanPrompt = String(userPrompt || '').trim();
+    const effectiveText =
+      cleanPrompt ||
+      (audioInput
+        ? 'Listen carefully to this voice/audio message from the admin (it may be in Bangla, Banglish, or English). Understand what they said, execute any requested admin tool action or query, call exit_ai_agent if they asked to exit/cancel/stop AI Mode, and reply concisely in their language.'
+        : '');
+    const currentParts = buildGeminiAudioTextParts(effectiveText, audioInput);
+
     const contents: any[] = [
       ...session.history.slice(-10).map((turn) => ({
         role: turn.role,
         parts: [{ text: turn.text }]
       })),
-      { role: 'user', parts: [{ text: userPrompt }] }
+      { role: 'user', parts: currentParts }
     ];
 
     try {
@@ -6590,9 +6699,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       const trimmedReply = finalReply.length > 3800 ? `${finalReply.slice(0, 3797)}...` : finalReply;
+      const historyUserEntry = audioInput
+        ? cleanPrompt
+          ? `[Voice + caption]: ${cleanPrompt}`
+          : '[Admin sent a voice/audio message]'
+        : cleanPrompt;
       session.history = [
         ...session.history,
-        { role: 'user' as const, text: userPrompt },
+        { role: 'user' as const, text: historyUserEntry },
         { role: 'model' as const, text: trimmedReply }
       ].slice(-12);
       return { text: trimmedReply, exited: false };
@@ -6606,6 +6720,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   async function generateAiInboxReply(params: {
     senderName: string;
     messageText: string;
+    audioInput?: { mimeType: string; data: string } | null;
     history: Array<{ role: 'user' | 'assistant'; text: string }>;
     instructions: string;
     fallbackMessage: string;
@@ -6622,11 +6737,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           .join('\n')
       : '(none)';
 
+    const cleanMsg = String(params.messageText || '').trim();
+    const hasAudio = Boolean(params.audioInput && params.audioInput.data);
+    const incomingDescription = hasAudio
+      ? cleanMsg
+        ? `New incoming voice/audio message from ${params.senderName} (caption: ${cleanMsg}). Listen to the attached audio carefully and respond naturally to what they said:`
+        : `New incoming voice/audio message from ${params.senderName}. Listen carefully to the attached audio (it may be in Bangla, Banglish, or English) and understand what they said:`
+      : `New incoming message from ${params.senderName}:\n${cleanMsg}`;
+
     const promptText = [
       `Recent chat context:\n${historyBlock}`,
-      `New incoming message from ${params.senderName}:\n${params.messageText}`,
+      incomingDescription,
       'Write a natural, helpful reply directly as the inbox owner strictly following the Saved AI Instruction:'
     ].join('\n\n');
+
+    const userParts = buildGeminiAudioTextParts(promptText, params.audioInput || null);
 
     const strictSystemInstruction = [
       'Strictly follow the Saved AI Instruction below as your persona, language, style, and rule set when replying to this Telegram inbox message.',
@@ -6641,7 +6766,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       try {
         const response = await ai.models.generateContent({
           model: 'gemini-4-hydrogen',
-          contents: promptText,
+          contents: [{ role: 'user', parts: userParts }],
           config: {
             systemInstruction: strictSystemInstruction,
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
@@ -6801,15 +6926,17 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     const rawText = String(bMsg.text || bMsg.caption || '').trim();
-    if (!rawText) return true;
+    const voiceOrAudio = bMsg.voice || bMsg.audio || null;
+    if (!rawText && !voiceOrAudio) return true;
 
+    const dedupSig = rawText || (voiceOrAudio ? `audio:${voiceOrAudio.file_unique_id || voiceOrAudio.file_id}` : '');
     const dedupKey = `${businessConnectionId}:${chatId}:${bMsg.message_id || '0'}`;
     if (businessMsgDedup.has(dedupKey)) {
-      if (!isEdited || businessMsgDedup.get(dedupKey) === rawText) {
+      if (!isEdited || businessMsgDedup.get(dedupKey) === dedupSig) {
         return true;
       }
     }
-    businessMsgDedup.set(dedupKey, rawText);
+    businessMsgDedup.set(dedupKey, dedupSig);
     if (businessMsgDedup.size > 500) {
       const firstKey = businessMsgDedup.keys().next().value;
       if (firstKey) businessMsgDedup.delete(firstKey);
@@ -6825,7 +6952,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         const latestCfg = readAiInboxConfig();
         if (!latestCfg.enabled) return;
 
-        await ctx.telegram
+        ctx.telegram
           .callApi('sendChatAction', {
             chat_id: chatId,
             action: 'typing',
@@ -6833,14 +6960,32 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           })
           .catch(() => {});
 
+        let audioInput: { mimeType: string; data: string } | null = null;
+        if (voiceOrAudio) {
+          const dl = await downloadTelegramAudioInlineData(
+            ctx,
+            voiceOrAudio,
+            Boolean(bMsg.voice)
+          );
+          if (dl.ok) {
+            audioInput = { mimeType: dl.mimeType, data: dl.data };
+          } else {
+            console.warn('[AI INBOX] Audio download failed:', dl.error);
+          }
+        }
+
         const history = aiInboxHistory.get(convKey) || [];
-        const generated = await generateAiInboxReply({
-          senderName,
-          messageText: rawText,
-          history,
-          instructions: latestCfg.instructions,
-          fallbackMessage: latestCfg.fallbackMessage
-        });
+        const generated =
+          voiceOrAudio && !audioInput && !rawText
+            ? { text: latestCfg.fallbackMessage, usedFallback: true }
+            : await generateAiInboxReply({
+                senderName,
+                messageText: rawText,
+                audioInput,
+                history,
+                instructions: latestCfg.instructions,
+                fallbackMessage: latestCfg.fallbackMessage
+              });
 
         const replyText = generated.text || latestCfg.fallbackMessage;
         try {
@@ -6858,9 +7003,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           });
         }
 
+        const historyUserText = audioInput
+          ? rawText
+            ? `[Voice + caption]: ${rawText}`
+            : '[Sent a voice/audio message]'
+          : rawText;
+
         const nextHist = [
           ...history,
-          { role: 'user' as const, text: rawText },
+          { role: 'user' as const, text: historyUserText },
           { role: 'assistant' as const, text: replyText }
         ].slice(-10);
         aiInboxHistory.set(convKey, nextHist);
@@ -8271,7 +8422,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         aiAgentSessions.delete(Number(userId));
       } else {
         const rawAgentText = (msg.text || msg.caption || '').trim();
-        if (isNaturalAiCancelIntent(rawAgentText)) {
+        const voiceOrAudio = msg.voice || msg.audio || null;
+        if (rawAgentText && isNaturalAiCancelIntent(rawAgentText)) {
           aiAgentSessions.delete(Number(userId));
           const res = await sendApSetupMessage(
             ctx,
@@ -8282,18 +8434,45 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           deleteMsgBackground(ctx, chatId, msg.message_id);
           return res;
         }
-        if (!rawAgentText) {
+        if (!rawAgentText && !voiceOrAudio) {
           const res = await sendApSetupMessage(
             ctx,
             chatId,
-            '⚠️ অনুগ্রহ করে আপনার নির্দেশনা টেক্সটে লিখুন, অথবা বন্ধ করতে "বন্ধ করো" লিখুন।',
+            '⚠️ অনুগ্রহ করে আপনার নির্দেশনা টেক্সট বা ভয়েস মেসেজে পাঠান, অথবা বন্ধ করতে "বন্ধ করো" লিখুন।',
             buildMainKeyboard()
           );
           deleteMsgBackground(ctx, chatId, msg.message_id);
           return res;
         }
         ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
-        const agentRes = await runAdminAiAgentTurn(ctx, userId, rawAgentText, aiAgentSession);
+
+        let audioInput: { mimeType: string; data: string } | null = null;
+        if (voiceOrAudio) {
+          const dl = await downloadTelegramAudioInlineData(
+            ctx,
+            voiceOrAudio,
+            Boolean(msg.voice)
+          );
+          if (!dl.ok) {
+            const errRes = await sendApSetupMessage(
+              ctx,
+              chatId,
+              dl.error,
+              buildMainKeyboard()
+            );
+            deleteMsgBackground(ctx, chatId, msg.message_id);
+            return errRes;
+          }
+          audioInput = { mimeType: dl.mimeType, data: dl.data };
+        }
+
+        const agentRes = await runAdminAiAgentTurn(
+          ctx,
+          userId,
+          rawAgentText,
+          aiAgentSession,
+          audioInput
+        );
         const res = await sendApSetupMessage(
           ctx,
           chatId,
