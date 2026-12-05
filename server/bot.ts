@@ -8042,7 +8042,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     history: Array<{ role: 'user' | 'assistant'; text: string }>;
     instructions: string;
     fallbackMessage: string;
-  }): Promise<{ text: string; silentSkip: boolean; providerUsed: string | null }> {
+  }): Promise<{
+    text: string;
+    reactionEmoji: string | null;
+    silentSkip: boolean;
+    providerUsed: string | null;
+  }> {
     const res = await runMultiProviderInboxReply({
       senderName: params.senderName,
       messageText: params.messageText,
@@ -8052,6 +8057,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     });
     return {
       text: res.text,
+      reactionEmoji: res.reactionEmoji,
       silentSkip: res.silentSkip,
       providerUsed: res.providerUsed
     };
@@ -8308,6 +8314,29 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
 
         const replyText = generated.text;
+        const reactionEmoji = generated.reactionEmoji;
+
+        if (reactionEmoji && bMsg.message_id) {
+          runInBackground(() => {
+            return ctx.telegram
+              .callApi('setMessageReaction', {
+                chat_id: chatId,
+                message_id: bMsg.message_id,
+                reaction: [{ type: 'emoji', emoji: reactionEmoji }],
+                business_connection_id: businessConnectionId
+              })
+              .catch(() =>
+                ctx.telegram
+                  .callApi('setMessageReaction', {
+                    chat_id: chatId,
+                    message_id: bMsg.message_id,
+                    reaction: [{ type: 'emoji', emoji: reactionEmoji }]
+                  })
+                  .catch(() => {})
+              );
+          });
+        }
+
         try {
           await ctx.telegram.callApi('sendMessage', {
             chat_id: chatId,
@@ -8348,7 +8377,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             targetType: 'business_chat',
             targetId: String(chatId),
             targetName: senderName,
-            details: `Replied to ${senderName} via ${generated.providerUsed || 'AI'}${audioInput ? ' (voice)' : ''}`
+            details: `Replied to ${senderName} via ${generated.providerUsed || 'AI'}${audioInput ? ' (voice)' : ''}${reactionEmoji ? ` · reacted ${reactionEmoji}` : ''}`
           });
         });
       })
