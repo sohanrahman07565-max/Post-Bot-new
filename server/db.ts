@@ -201,6 +201,64 @@ export const XKIRO_FREE_MODEL_CHAIN = [
   'qwen/qwen3.5-omni-flash:free'
 ] as const;
 
+export interface AiProviderCatalogEntry {
+  provider: AiProviderKind;
+  name: string;
+  badge: string;
+  defaultModel: string;
+  models: string[];
+  supportsMultiModelFallback: boolean;
+  description: string;
+}
+
+export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
+  {
+    provider: 'xkiro',
+    name: 'xKiro Gateway (xkiro.com)',
+    badge: 'xKiro',
+    defaultModel: XKIRO_FREE_MODEL_CHAIN[0],
+    models: [...XKIRO_FREE_MODEL_CHAIN],
+    supportsMultiModelFallback: true,
+    description: 'Single API key with automatic multi-model fallback across free Qwen models'
+  },
+  {
+    provider: 'gemini',
+    name: 'Google Gemini',
+    badge: 'Gemini',
+    defaultModel: 'gemini-2.5-flash',
+    models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-4-hydrogen'],
+    supportsMultiModelFallback: false,
+    description: 'Fast multimodal native audio, tool calling, and replies'
+  },
+  {
+    provider: 'openai',
+    name: 'OpenAI / ChatGPT',
+    badge: 'OpenAI',
+    defaultModel: 'gpt-4o-mini',
+    models: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'],
+    supportsMultiModelFallback: false,
+    description: 'GPT models with Whisper audio transcription fallback'
+  },
+  {
+    provider: 'anthropic',
+    name: 'Anthropic / Claude',
+    badge: 'Claude',
+    defaultModel: 'claude-3-5-haiku-latest',
+    models: ['claude-3-5-haiku-latest', 'claude-3-7-sonnet-latest', 'claude-sonnet-4-20250514'],
+    supportsMultiModelFallback: false,
+    description: 'Claude Haiku & Sonnet models for replies and admin tasks'
+  },
+  {
+    provider: 'xai',
+    name: 'xAI / Grok',
+    badge: 'Grok',
+    defaultModel: 'grok-3-mini-fast',
+    models: ['grok-3-mini-fast', 'grok-3-latest', 'grok-2-latest'],
+    supportsMultiModelFallback: false,
+    description: 'xAI Grok models via OpenAI-compatible API'
+  }
+];
+
 export interface AiProviderRecord {
   id: string;
   provider: AiProviderKind;
@@ -1111,6 +1169,37 @@ export function reorderAiProvidersConfig(orderedIds: string[]): AiInboxConfig {
   return saveAiInboxConfig({
     providers: next.map((p, idx) => ({ ...p, priority: idx }))
   });
+}
+
+export function setAiProviderAsPrimary(id: string): {
+  config: AiInboxConfig;
+  provider: SafeAiProviderView | null;
+} {
+  const cur = readAiInboxConfig();
+  const cleanId = String(id || '').trim();
+  const idx = cur.providers.findIndex((p) => p.id === cleanId);
+  if (idx < 0) {
+    return { config: cur, provider: null };
+  }
+  const list = cur.providers.slice();
+  const [target] = list.splice(idx, 1);
+  const promoted: AiProviderRecord = {
+    ...target,
+    enabled: true,
+    quotaCooldownUntil: null,
+    lastError: null,
+    updatedAt: new Date().toISOString()
+  };
+  list.unshift(promoted);
+  if (promoted.provider === 'xkiro') {
+    clearXkiroModelCooldowns();
+  }
+  const config = saveAiInboxConfig({
+    providers: list.map((p, pIdx) => ({ ...p, priority: pIdx })),
+    allQuotaPausedUntil: null
+  });
+  const view = getSafeAiProviders().find((v) => v.id === cleanId) || null;
+  return { config, provider: view };
 }
 
 export function clearAllAiCooldowns(): AiInboxConfig {

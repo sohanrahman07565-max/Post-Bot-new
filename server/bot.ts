@@ -58,6 +58,13 @@ import {
   setOwnerPresenceConfig,
   getAiQuotaPauseState,
   getSafeAiProviders,
+  AI_PROVIDER_CATALOG,
+  getEnvAiFallbackAvailability,
+  upsertAiProviderConfig,
+  deleteAiProviderConfig,
+  setAiProviderAsPrimary,
+  clearAllAiCooldowns,
+  sanitizeAiProviderKind,
   logActivityEvent,
   searchActivityLogs,
   listBotSettings,
@@ -68,6 +75,7 @@ import {
   type ApButtonStyle,
   type ApOpenMode,
   type AiInstructionItem,
+  type AiProviderKind,
   type EmojiCandidate
 } from './db.ts';
 import {
@@ -5567,6 +5575,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     number,
     'aiinbox' | 'aiinbox_add' | 'admin_ai_manage' | 'admin_ai_manage_add'
   >();
+  const aiSubInputSessions = new Map<
+    number,
+    {
+      mode: 'set_key' | 'set_model' | 'edit_rule';
+      provider?: AiProviderKind;
+      pendingModel?: string;
+      ruleId?: string;
+    }
+  >();
+  function clearAllAiSetupInputs(userId: number): boolean {
+    const hadInstr = aiInstructionEditOrigin.delete(Number(userId));
+    const hadSub = aiSubInputSessions.delete(Number(userId));
+    return hadInstr || hadSub;
+  }
+
   const aiAgentSessions = new Map<
     number,
     { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> }
@@ -5621,7 +5644,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (canAiManage) {
       menuRows.push([
         applyMappedEmojiToButton({
-          text: toDarkBold('🤖 AI Manage'),
+          text: toDarkBold('🤖 AI Management'),
           callback_data: 'admin:ai_manage',
           style: 'primary'
         })
@@ -5655,6 +5678,313 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return joined.length > maxLen ? `${joined.slice(0, maxLen - 3)}...` : joined;
   }
 
+  // Sub-function 1 inside AI Management: All AI API (Providers, Keys & Models)
+  async function openAdminAllAiApiMenu(ctx: any, userId: number, forceNew = false) {
+    if (!isAuthorizedAdmin(userId, 'admins')) return;
+    const providers = getSafeAiProviders();
+    const envMap = getEnvAiFallbackAvailability();
+    const quota = getAiQuotaPauseState();
+    const providerSummary = buildProviderSafeStatusSummary();
+
+    const lines = [
+      '🔑 All AI API (AI Management)',
+      '',
+      `• সক্রিয় Primary ইঞ্জিন: ${providerSummary.hasAnyKey ? providerSummary.primaryLabel : '⚠️ সেট করা নেই'}`,
+      `• মোট সক্রিয়: ${providerSummary.availableCount} / ${providerSummary.totalConfiguredCount}`,
+      ...(quota.paused
+        ? [`• ⏸️ Quota Pause চালু (~${Math.max(1, Math.ceil(quota.remainingSeconds / 60))}m বাকি)`]
+        : []),
+      '',
+      '📋 সমর্থিত AI Providers ও Models:'
+    ];
+
+    for (const cat of AI_PROVIDER_CATALOG) {
+      const savedList = providers.filter((p) => p.provider === cat.provider);
+      const first = savedList[0];
+      const hasEnv = envMap[cat.provider];
+      let statusBadge = '⚪ Not Set';
+      if (first) {
+        if (!first.enabled) statusBadge = '🔴 Disabled';
+        else if (first.inCooldown) statusBadge = '⏸️ Cooldown';
+        else if (first.priority === 0) statusBadge = '⭐ Primary';
+        else statusBadge = '🟢 Ready';
+      } else if (hasEnv) {
+        statusBadge = '🔑 .env Ready';
+      }
+      const activeModel = first?.model || cat.defaultModel;
+      const keyNote = first?.hasCustomKey
+        ? `Key: ${first.maskedKey}`
+        : hasEnv
+          ? 'Key: .env'
+          : 'কোনো Key নেই';
+      lines.push(`• ${cat.badge}: ${statusBadge} | ${activeModel} (${keyNote})`);
+    }
+
+    lines.push('', 'যেকোনো Provider বেছে নিয়ে Key ও Model সেট/পরিবর্তন করুন 👇');
+
+    const rows: any[][] = [];
+    const btnConfigs: Array<{ kind: AiProviderKind; icon: string }> = [
+      { kind: 'xkiro', icon: '⚡' },
+      { kind: 'gemini', icon: '💎' },
+      { kind: 'openai', icon: '🟢' },
+      { kind: 'anthropic', icon: '🟠' },
+      { kind: 'xai', icon: '🚀' }
+    ];
+    for (let i = 0; i < btnConfigs.length; i += 2) {
+      const pair = btnConfigs.slice(i, i + 2).map((b) => {
+        const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === b.kind)!;
+        const saved = providers.find((p) => p.provider === b.kind);
+        const isPrimary = Boolean(saved && saved.enabled && saved.priority === 0);
+        return applyMappedEmojiToButton({
+          text: toDarkBold(`${b.icon} ${cat.badge}${isPrimary ? ' ★' : ''}`),
+          callback_data: `admin:ai_prov:${b.kind}`,
+          style: isPrimary ? 'success' : 'primary'
+        });
+      });
+      rows.push(pair);
+    }
+
+    if (quota.paused || providers.some((p) => p.inCooldown)) {
+      rows.push([
+        applyMappedEmojiToButton({
+          text: toDarkBold('🔄 Reset Cooldowns'),
+          callback_data: 'admin:ai_reset_cooldowns',
+          style: 'primary'
+        })
+      ]);
+    }
+
+    const kb = {
+      inline_keyboard: attachBackCancelRow(rows, 'admin:ai_manage', 'post:cancel')
+    };
+    return sendPanelMessage(ctx, userId, lines.join('\n'), { reply_markup: kb }, { forceNew });
+  }
+
+  async function openAdminAiProviderDetailMenu(
+    ctx: any,
+    userId: number,
+    providerKind: AiProviderKind,
+    forceNew = false
+  ) {
+    if (!isAuthorizedAdmin(userId, 'admins')) return;
+    const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === providerKind) || AI_PROVIDER_CATALOG[0];
+    const providers = getSafeAiProviders();
+    const saved = providers.find((p) => p.provider === cat.provider) || null;
+    const hasEnv = getEnvAiFallbackAvailability()[cat.provider];
+    const activeModel = saved?.model || cat.defaultModel;
+
+    const statusLine = saved
+      ? !saved.enabled
+        ? '🔴 Disabled'
+        : saved.inCooldown
+          ? '⏸️ Cooldown (Rate/Quota Limit)'
+          : saved.priority === 0
+            ? '⭐ Primary (#1)'
+            : `🟢 Active (#${saved.priority + 1})`
+      : hasEnv
+        ? '🔑 .env Fallback Ready'
+        : '⚪ Not Configured';
+
+    const lines = [
+      `🔧 ${cat.name}`,
+      cat.description,
+      '',
+      `• অবস্থা: ${statusLine}`,
+      `• নির্বাচিত Model: ${activeModel}`,
+      `• API Key: ${
+        saved?.hasCustomKey
+          ? saved.maskedKey
+          : hasEnv
+            ? 'Using .env key'
+            : '⚠️ সেট করা নেই'
+      }`,
+      ...(cat.supportsMultiModelFallback
+        ? [`• Auto Fallback Models: ${cat.models.length}টি ফ্রি মডেল (একই Key-তে)`]
+        : []),
+      ...(saved?.lastError ? [`• শেষ ত্রুটি: ${saved.lastError}`] : []),
+      '',
+      'নিচ থেকে Model নির্বাচন করুন অথবা API Key আপডেট করুন:'
+    ];
+
+    const rows: any[][] = [];
+    cat.models.forEach((modelName, idx) => {
+      const isSelected = activeModel === modelName;
+      const shortModel = modelName.replace(/^qwen\//, '');
+      rows.push([
+        applyMappedEmojiToButton({
+          text: toDarkBold(`${isSelected ? '✅' : '▫️'} ${shortModel}`),
+          callback_data: `admin:ai_prov_model:${cat.provider}:${idx}`,
+          style: isSelected ? 'success' : 'primary'
+        })
+      ]);
+    });
+
+    rows.push([
+      applyMappedEmojiToButton({
+        text: toDarkBold(saved?.hasCustomKey ? '🔑 Update API Key' : '🔑 Set API Key'),
+        callback_data: `admin:ai_prov_setkey:${cat.provider}`,
+        style: 'success'
+      }),
+      applyMappedEmojiToButton({
+        text: toDarkBold('✏️ Custom Model'),
+        callback_data: `admin:ai_prov_custommodel:${cat.provider}`,
+        style: 'primary'
+      })
+    ]);
+
+    if (saved || hasEnv) {
+      const actionRow: any[] = [];
+      if (!saved || saved.priority !== 0 || !saved.enabled) {
+        actionRow.push(
+          applyMappedEmojiToButton({
+            text: toDarkBold('⭐ Make #1 Primary'),
+            callback_data: `admin:ai_prov_primary:${cat.provider}`,
+            style: 'success'
+          })
+        );
+      }
+      if (saved) {
+        actionRow.push(
+          applyMappedEmojiToButton({
+            text: toDarkBold(saved.enabled ? '🔴 Disable' : '🟢 Enable'),
+            callback_data: `admin:ai_prov_toggle:${cat.provider}`,
+            style: saved.enabled ? 'danger' : 'success'
+          })
+        );
+      }
+      if (actionRow.length > 0) rows.push(actionRow);
+    }
+
+    if (saved) {
+      rows.push([
+        applyMappedEmojiToButton({
+          text: toDarkBold('🗑️ Remove Saved Provider'),
+          callback_data: `admin:ai_prov_delete:${cat.provider}`,
+          style: 'danger'
+        })
+      ]);
+    }
+
+    const kb = {
+      inline_keyboard: attachBackCancelRow(rows, 'admin:ai_all_api', 'post:cancel')
+    };
+    return sendPanelMessage(ctx, userId, lines.join('\n'), { reply_markup: kb }, { forceNew });
+  }
+
+  // Sub-function 2 inside AI Management: Instructions / AI Prompt
+  async function openAdminAiInstructionsMenu(ctx: any, userId: number, forceNew = false) {
+    if (!isAuthorizedAdmin(userId, 'admins')) return;
+    const cfg = readAiInboxConfig();
+    const items = cfg.instructionItems || [];
+    const activeCount = items.filter((it) => it && it.enabled).length;
+    const instructionText = formatAiRulesListPreview(items, 1200);
+
+    const lines = [
+      '📝 Instructions / AI Prompt (AI Management)',
+      '',
+      `• মোট সংরক্ষিত রুলস: ${activeCount}টি সক্রিয় / ${items.length}টি মোট`,
+      '• Business Inbox রিপ্লাই ও /ai Admin Agent উভয় জায়গায় স্বয়ংক্রিয়ভাবে প্রযোজ্য',
+      '',
+      '📌 সংরক্ষিত রুলস:',
+      instructionText
+    ];
+
+    const rows: any[][] = [
+      [
+        applyMappedEmojiToButton({
+          text: toDarkBold('➕ Add Rule'),
+          callback_data: 'admin:ai_add_instruction',
+          style: 'success'
+        }),
+        applyMappedEmojiToButton({
+          text: toDarkBold('✏️ Replace All'),
+          callback_data: 'admin:ai_edit_instruction',
+          style: 'primary'
+        })
+      ]
+    ];
+
+    const ruleBtns = items.slice(0, 10).map((it, idx) =>
+      applyMappedEmojiToButton({
+        text: toDarkBold(`#${idx + 1} ${it.enabled ? '✅' : '⏸️'} Manage`),
+        callback_data: `admin:ai_rule_menu:${it.id.slice(0, 32)}`,
+        style: it.enabled ? 'primary' : 'default'
+      })
+    );
+    for (let i = 0; i < ruleBtns.length; i += 2) {
+      rows.push(ruleBtns.slice(i, i + 2));
+    }
+
+    rows.push([
+      applyMappedEmojiToButton({
+        text: toDarkBold('🗑️ Clear Rules'),
+        callback_data: 'admin:ai_clear_instruction',
+        style: 'danger'
+      }),
+      applyMappedEmojiToButton({
+        text: toDarkBold('🔄 Reset Default'),
+        callback_data: 'admin:ai_reset_instruction',
+        style: 'primary'
+      })
+    ]);
+
+    const kb = {
+      inline_keyboard: attachBackCancelRow(rows, 'admin:ai_manage', 'post:cancel')
+    };
+    return sendPanelMessage(ctx, userId, lines.join('\n'), { reply_markup: kb }, { forceNew });
+  }
+
+  async function openAdminAiRuleDetailMenu(
+    ctx: any,
+    userId: number,
+    ruleRef: string,
+    forceNew = false
+  ) {
+    if (!isAuthorizedAdmin(userId, 'admins')) return;
+    const cfg = readAiInboxConfig();
+    const items = cfg.instructionItems || [];
+    const idx = items.findIndex((it) => it.id === ruleRef || it.id.startsWith(ruleRef));
+    if (idx < 0) {
+      return openAdminAiInstructionsMenu(ctx, userId, forceNew);
+    }
+    const rule = items[idx];
+    const lines = [
+      `📝 Rule #${idx + 1}`,
+      `• অবস্থা: ${rule.enabled ? '✅ Active' : '⏸️ Paused'}`,
+      '',
+      rule.text
+    ];
+    const shortId = rule.id.slice(0, 32);
+    const kb = {
+      inline_keyboard: attachBackCancelRow(
+        [
+          [
+            applyMappedEmojiToButton({
+              text: toDarkBold(rule.enabled ? '⏸️ Pause Rule' : '✅ Enable Rule'),
+              callback_data: `admin:ai_rule_toggle:${shortId}`,
+              style: rule.enabled ? 'primary' : 'success'
+            }),
+            applyMappedEmojiToButton({
+              text: toDarkBold('✏️ Edit Rule'),
+              callback_data: `admin:ai_rule_edit:${shortId}`,
+              style: 'primary'
+            })
+          ],
+          [
+            applyMappedEmojiToButton({
+              text: toDarkBold('🗑️ Delete Rule'),
+              callback_data: `admin:ai_rule_delete:${shortId}`,
+              style: 'danger'
+            })
+          ]
+        ],
+        'admin:ai_instructions',
+        'post:cancel'
+      )
+    };
+    return sendPanelMessage(ctx, userId, lines.join('\n'), { reply_markup: kb }, { forceNew });
+  }
+
   async function openAdminAiManageMenu(ctx: any, userId: number, forceNew = false) {
     if (!isAuthorizedAdmin(userId, 'admins')) return;
     const cfg = readAiInboxConfig();
@@ -5667,7 +5997,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const agentActive = aiAgentSessions.has(Number(userId));
     const items = cfg.instructionItems || [];
     const activeCount = items.filter((it) => it && it.enabled).length;
-    const instructionText = formatAiRulesListPreview(items, 1100);
 
     const engineStatus = !providerSummary.hasAnyKey
       ? '⚠️ কোনো AI API Key সেট করা নেই'
@@ -5676,17 +6005,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         : `✅ ${providerSummary.primaryLabel} (${providerSummary.availableCount}/${providerSummary.totalConfiguredCount} ready)`;
 
     const lines = [
-      '🤖 AI Manage (Unified AI System)',
+      '🤖 AI Management',
       '',
       `• Inbox AI Auto-Reply: ${cfg.enabled ? '🟢 চালু (ON)' : '🔴 বন্ধ (OFF)'}`,
       `• Owner Presence: ${formatOwnerPauseLabel(pause)}`,
       `• সংযুক্ত Business ইনবক্স: ${activeConns.length}টি`,
       `• /ai Admin Agent: ${agentActive ? '🟢 সক্রিয়' : '⚪ বন্ধ'}`,
-      `• AI ইঞ্জিন: ${engineStatus}`,
-      `• সংরক্ষিত রুলস: ${activeCount}টি সক্রিয় / ${items.length}টি মোট`,
+      `• All AI API: ${engineStatus}`,
+      `• Instructions / AI Prompt: ${activeCount}টি সক্রিয় / ${items.length}টি মোট`,
       '',
-      '📌 সংরক্ষিত AI Instructions:',
-      instructionText
+      'নিচের যেকোনো সেকশন খুলুন:'
     ];
 
     const kb = {
@@ -5710,25 +6038,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           ],
           [
             applyMappedEmojiToButton({
-              text: toDarkBold('➕ Add Rule'),
-              callback_data: 'admin:ai_add_instruction',
-              style: 'success'
-            }),
-            applyMappedEmojiToButton({
-              text: toDarkBold('✏️ Replace All'),
-              callback_data: 'admin:ai_edit_instruction',
+              text: toDarkBold('🔑 All AI API'),
+              callback_data: 'admin:ai_all_api',
               style: 'primary'
-            })
-          ],
-          [
-            applyMappedEmojiToButton({
-              text: toDarkBold('🗑️ Clear Rules'),
-              callback_data: 'admin:ai_clear_instruction',
-              style: 'danger'
             }),
             applyMappedEmojiToButton({
-              text: toDarkBold('🔄 Reset Default'),
-              callback_data: 'admin:ai_reset_instruction',
+              text: toDarkBold('📝 Instructions / AI Prompt'),
+              callback_data: 'admin:ai_instructions',
               style: 'primary'
             })
           ],
@@ -8448,7 +8764,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     apSetupSessions.delete(Number(userId));
-    aiInstructionEditOrigin.delete(Number(userId));
+    clearAllAiSetupInputs(userId);
     aiAgentSessions.delete(Number(userId));
     downloaderModeUsers.delete(userId);
 
@@ -8547,7 +8863,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     apSetupSessions.delete(Number(userId));
-    aiInstructionEditOrigin.delete(Number(userId));
+    clearAllAiSetupInputs(userId);
     downloaderModeUsers.delete(userId);
 
     const rawArgs = String(ctx.message?.text || '')
@@ -8614,12 +8930,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const hadAgent = aiAgentSessions.delete(Number(userId));
     const hadInstr = aiInstructionEditOrigin.delete(Number(userId));
+    const hadSubInput = aiSubInputSessions.delete(Number(userId));
     const hadAp = apSetupSessions.delete(Number(userId));
     downloaderModeUsers.delete(userId);
 
     const exitText = hadAgent
       ? AI_MODE_CLOSED_TEXT
-      : hadInstr || hadAp
+      : hadInstr || hadSubInput || hadAp
         ? '✅ সেটআপ সেশন বন্ধ করা হয়েছে।'
         : 'ℹ️ কোনো সক্রিয় AI Mode চালু নেই।';
     const sent = await sendApSetupMessage(ctx, chatId, exitText, buildMainKeyboard());
@@ -8644,7 +8961,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     downloaderModeUsers.delete(userId);
-    aiInstructionEditOrigin.delete(Number(userId));
+    clearAllAiSetupInputs(userId);
     aiAgentSessions.delete(Number(userId));
     const existingAp = readApConfig();
     apSetupSessions.set(Number(userId), {
@@ -8730,7 +9047,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (!isAuthorizedAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
     apSetupSessions.delete(Number(userId));
-    aiInstructionEditOrigin.delete(Number(userId));
+    clearAllAiSetupInputs(userId);
     aiAgentSessions.delete(Number(userId));
     saveDraft(userId, { step: 'idle', pending_bot_emoji: null, btn_draft: {} });
     const res = await openAdminDashboard(ctx, userId, true);
@@ -8748,7 +9065,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return denied;
     }
     apSetupSessions.delete(Number(userId));
-    aiInstructionEditOrigin.delete(Number(userId));
+    clearAllAiSetupInputs(userId);
     aiAgentSessions.delete(Number(userId));
 
     saveDraft(userId, {
@@ -8933,7 +9250,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const userId = ctx.from.id;
     const chatId = ctx.chat && ctx.chat.id;
     apSetupSessions.delete(Number(userId));
-    aiInstructionEditOrigin.delete(Number(userId));
+    clearAllAiSetupInputs(userId);
     aiAgentSessions.delete(Number(userId));
     downloaderModeUsers.delete(userId);
 
@@ -8968,7 +9285,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return denied;
     }
     apSetupSessions.delete(Number(userId));
-    aiInstructionEditOrigin.delete(Number(userId));
+    clearAllAiSetupInputs(userId);
     aiAgentSessions.delete(Number(userId));
     saveDraft(userId, { step: 'adding_emojis', pending_bot_emoji: null });
     const res = await sendPanelMessage(
@@ -8990,7 +9307,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const userId = ctx.from.id;
     const chatId = ctx.chat && ctx.chat.id;
     const hadApSession = apSetupSessions.delete(Number(userId));
-    const hadAiInboxPrompt = aiInstructionEditOrigin.delete(Number(userId));
+    const hadAiInboxPrompt = clearAllAiSetupInputs(userId);
     const hadAiAgent = aiAgentSessions.delete(Number(userId));
     downloaderModeUsers.delete(userId);
 
@@ -9026,7 +9343,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (!userId) return;
     const chatId = ctx.chat && ctx.chat.id;
     apSetupSessions.delete(Number(userId));
-    aiInstructionEditOrigin.delete(Number(userId));
+    clearAllAiSetupInputs(userId);
     aiAgentSessions.delete(Number(userId));
     const res = await enterDownloaderMode(ctx, userId);
     deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
@@ -9046,7 +9363,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const cbMsgId = ctx.callbackQuery?.message?.message_id;
 
       if (data === 'aiinbox:close') {
-        aiInstructionEditOrigin.delete(Number(userId));
+        clearAllAiSetupInputs(userId);
         const sent = await sendApSetupMessage(
           ctx,
           cbChatId,
@@ -9058,7 +9375,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       if (data === 'aiinbox:toggle') {
-        aiInstructionEditOrigin.delete(Number(userId));
+        clearAllAiSetupInputs(userId);
         const cur = readAiInboxConfig();
         saveAiInboxConfig({ enabled: !cur.enabled });
         logActivityEvent({
@@ -9074,7 +9391,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       if (data === 'aiinbox:owner_mode') {
-        aiInstructionEditOrigin.delete(Number(userId));
+        clearAllAiSetupInputs(userId);
         const curPause = getOwnerPauseState();
         const nextStatus = curPause.manualStatus === 'online' ? 'auto' : 'online';
         setOwnerPresenceConfig({ manualStatus: nextStatus });
@@ -9091,20 +9408,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       if (data === 'aiinbox:reset_prompt') {
-        aiInstructionEditOrigin.delete(Number(userId));
+        clearAllAiSetupInputs(userId);
         resetAiInstructionItems();
         const panel = buildAiInboxPanelData();
         return sendApSetupMessage(ctx, cbChatId, panel.text, panel.keyboard);
       }
 
       if (data === 'aiinbox:clear_prompt') {
-        aiInstructionEditOrigin.delete(Number(userId));
+        clearAllAiSetupInputs(userId);
         clearAiInstructionItems();
         const panel = buildAiInboxPanelData();
         return sendApSetupMessage(ctx, cbChatId, panel.text, panel.keyboard);
       }
 
       if (data === 'aiinbox:add_prompt') {
+        clearAllAiSetupInputs(userId);
         aiInstructionEditOrigin.set(Number(userId), 'aiinbox_add');
         return sendApSetupMessage(
           ctx,
@@ -9119,6 +9437,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       if (data === 'aiinbox:set_prompt') {
+        clearAllAiSetupInputs(userId);
         aiInstructionEditOrigin.set(Number(userId), 'aiinbox');
         return sendApSetupMessage(
           ctx,
@@ -9133,7 +9452,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       if (data === 'aiinbox:panel') {
-        aiInstructionEditOrigin.delete(Number(userId));
+        clearAllAiSetupInputs(userId);
         const panel = buildAiInboxPanelData();
         return sendApSetupMessage(ctx, cbChatId, panel.text, panel.keyboard);
       }
@@ -9276,7 +9595,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (data === 'admin:dash') {
       if (!isAuthorizedAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       saveDraft(userId, { step: 'idle', pending_bot_emoji: null });
       return openAdminDashboard(ctx, userId);
     }
@@ -9284,21 +9603,317 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (data === 'admin:more') {
       if (!isAuthorizedAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       return openAdminMoreMenu(ctx, userId);
     }
 
     if (data === 'admin:ai_manage') {
       if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       return openAdminAiManageMenu(ctx, userId);
+    }
+
+    if (data === 'admin:ai_all_api') {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      return openAdminAllAiApiMenu(ctx, userId);
+    }
+
+    if (data === 'admin:ai_instructions') {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      return openAdminAiInstructionsMenu(ctx, userId);
+    }
+
+    if (data === 'admin:ai_reset_cooldowns') {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiCooldowns();
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'ai_provider_updated',
+        targetType: 'ai_provider',
+        details: 'Cleared AI provider cooldowns from Telegram AI Management'
+      });
+      return openAdminAllAiApiMenu(ctx, userId);
+    }
+
+    if (data.startsWith('admin:ai_prov:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      const kind = sanitizeAiProviderKind(data.replace('admin:ai_prov:', ''));
+      return openAdminAiProviderDetailMenu(ctx, userId, kind);
+    }
+
+    if (data.startsWith('admin:ai_prov_model:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      const rest = data.replace('admin:ai_prov_model:', '').split(':');
+      const kind = sanitizeAiProviderKind(rest[0]);
+      const idx = Number(rest[1] || 0);
+      const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === kind) || AI_PROVIDER_CATALOG[0];
+      const chosenModel = cat.models[idx] || cat.defaultModel;
+      const saved = getSafeAiProviders().find((p) => p.provider === kind);
+      const hasEnv = getEnvAiFallbackAvailability()[kind];
+
+      if (!saved && !hasEnv) {
+        aiSubInputSessions.set(Number(userId), {
+          mode: 'set_key',
+          provider: kind,
+          pendingModel: chosenModel
+        });
+        return sendPanelMessage(
+          ctx,
+          userId,
+          `🔑 ${cat.name}-এর জন্য নির্বাচিত মডেল (${chosenModel}) চালু করতে আগে API Key পাঠান (পাঠানোর পর সিকিউরিটির জন্য আপনার মেসেজটি মুছে ফেলা হবে) 👇`,
+          {
+            reply_markup: {
+              inline_keyboard: attachBackCancelRow([], `admin:ai_prov:${kind}`, 'post:cancel')
+            }
+          }
+        );
+      }
+
+      upsertAiProviderConfig({
+        ...(saved ? { id: saved.id } : {}),
+        provider: kind,
+        label: saved?.label || `${cat.badge} Primary`,
+        model: chosenModel,
+        enabled: true
+      });
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'ai_provider_updated',
+        targetType: 'ai_provider',
+        targetName: cat.badge,
+        details: `Selected ${cat.badge} model ${chosenModel} from Telegram AI Management`
+      });
+      return openAdminAiProviderDetailMenu(ctx, userId, kind);
+    }
+
+    if (data.startsWith('admin:ai_prov_setkey:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      aiAgentSessions.delete(Number(userId));
+      aiInstructionEditOrigin.delete(Number(userId));
+      const kind = sanitizeAiProviderKind(data.replace('admin:ai_prov_setkey:', ''));
+      const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === kind) || AI_PROVIDER_CATALOG[0];
+      aiSubInputSessions.set(Number(userId), { mode: 'set_key', provider: kind });
+      return sendPanelMessage(
+        ctx,
+        userId,
+        `🔑 ${cat.name}-এর API Key লিখে পাঠান (সিকিউরিটির জন্য সেভ হওয়ার সাথে সাথেই আপনার মেসেজ ডিলিট করা হবে) 👇`,
+        {
+          reply_markup: {
+            inline_keyboard: attachBackCancelRow([], `admin:ai_prov:${kind}`, 'post:cancel')
+          }
+        }
+      );
+    }
+
+    if (data.startsWith('admin:ai_prov_custommodel:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      aiAgentSessions.delete(Number(userId));
+      aiInstructionEditOrigin.delete(Number(userId));
+      const kind = sanitizeAiProviderKind(data.replace('admin:ai_prov_custommodel:', ''));
+      const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === kind) || AI_PROVIDER_CATALOG[0];
+      aiSubInputSessions.set(Number(userId), { mode: 'set_model', provider: kind });
+      return sendPanelMessage(
+        ctx,
+        userId,
+        `✏️ ${cat.name}-এর জন্য কাস্টম Model ID লিখে পাঠান (উদাহরণ: ${cat.defaultModel}) 👇`,
+        {
+          reply_markup: {
+            inline_keyboard: attachBackCancelRow([], `admin:ai_prov:${kind}`, 'post:cancel')
+          }
+        }
+      );
+    }
+
+    if (data.startsWith('admin:ai_prov_primary:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      const kind = sanitizeAiProviderKind(data.replace('admin:ai_prov_primary:', ''));
+      const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === kind) || AI_PROVIDER_CATALOG[0];
+      let saved = getSafeAiProviders().find((p) => p.provider === kind);
+      const hasEnv = getEnvAiFallbackAvailability()[kind];
+
+      if (!saved) {
+        if (!hasEnv) {
+          aiSubInputSessions.set(Number(userId), { mode: 'set_key', provider: kind });
+          return sendPanelMessage(
+            ctx,
+            userId,
+            `🔑 ${cat.name} Primary করতে আগে API Key লিখে পাঠান 👇`,
+            {
+              reply_markup: {
+                inline_keyboard: attachBackCancelRow([], `admin:ai_prov:${kind}`, 'post:cancel')
+              }
+            }
+          );
+        }
+        saved = upsertAiProviderConfig({
+          provider: kind,
+          label: `${cat.badge} Primary`,
+          model: cat.defaultModel,
+          enabled: true
+        }).provider;
+      }
+
+      setAiProviderAsPrimary(saved.id);
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'ai_provider_updated',
+        targetType: 'ai_provider',
+        targetId: saved.id,
+        targetName: saved.label,
+        details: `Set ${saved.label} (${kind}) as #1 Primary from Telegram AI Management`
+      });
+      return openAdminAiProviderDetailMenu(ctx, userId, kind);
+    }
+
+    if (data.startsWith('admin:ai_prov_toggle:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      const kind = sanitizeAiProviderKind(data.replace('admin:ai_prov_toggle:', ''));
+      const saved = getSafeAiProviders().find((p) => p.provider === kind);
+      if (saved) {
+        upsertAiProviderConfig({ id: saved.id, provider: kind, enabled: !saved.enabled });
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'ai_provider_updated',
+          targetType: 'ai_provider',
+          targetId: saved.id,
+          targetName: saved.label,
+          details: `${!saved.enabled ? 'Enabled' : 'Disabled'} ${saved.label} from Telegram AI Management`
+        });
+      }
+      return openAdminAiProviderDetailMenu(ctx, userId, kind);
+    }
+
+    if (data.startsWith('admin:ai_prov_delete:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      const kind = sanitizeAiProviderKind(data.replace('admin:ai_prov_delete:', ''));
+      const saved = getSafeAiProviders().find((p) => p.provider === kind);
+      if (saved) {
+        deleteAiProviderConfig(saved.id);
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'ai_provider_removed',
+          targetType: 'ai_provider',
+          targetId: saved.id,
+          targetName: saved.label,
+          details: `Removed ${saved.label} (${kind}) from Telegram AI Management`
+        });
+      }
+      return openAdminAllAiApiMenu(ctx, userId);
+    }
+
+    if (data.startsWith('admin:ai_rule_menu:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      const ruleRef = data.replace('admin:ai_rule_menu:', '');
+      return openAdminAiRuleDetailMenu(ctx, userId, ruleRef);
+    }
+
+    if (data.startsWith('admin:ai_rule_toggle:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      const ruleRef = data.replace('admin:ai_rule_toggle:', '');
+      const items = readAiInboxConfig().instructionItems || [];
+      const found = items.find((it) => it.id === ruleRef || it.id.startsWith(ruleRef));
+      if (found) {
+        updateAiInstructionItem(found.id, { enabled: !found.enabled });
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'ai_instruction_updated',
+          targetType: 'ai_config',
+          targetId: found.id,
+          details: `${!found.enabled ? 'Enabled' : 'Paused'} instruction rule from Telegram AI Management`
+        });
+        return openAdminAiRuleDetailMenu(ctx, userId, found.id);
+      }
+      return openAdminAiInstructionsMenu(ctx, userId);
+    }
+
+    if (data.startsWith('admin:ai_rule_edit:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      aiAgentSessions.delete(Number(userId));
+      aiInstructionEditOrigin.delete(Number(userId));
+      const ruleRef = data.replace('admin:ai_rule_edit:', '');
+      const items = readAiInboxConfig().instructionItems || [];
+      const found = items.find((it) => it.id === ruleRef || it.id.startsWith(ruleRef));
+      if (!found) {
+        return openAdminAiInstructionsMenu(ctx, userId);
+      }
+      aiSubInputSessions.set(Number(userId), { mode: 'edit_rule', ruleId: found.id });
+      return sendPanelMessage(
+        ctx,
+        userId,
+        `✏️ Rule-এর নতুন টেক্সট লিখে পাঠান:\n\nবর্তমান টেক্সট:\n${found.text}`,
+        {
+          reply_markup: {
+            inline_keyboard: attachBackCancelRow(
+              [],
+              `admin:ai_rule_menu:${found.id.slice(0, 32)}`,
+              'post:cancel'
+            )
+          }
+        }
+      );
+    }
+
+    if (data.startsWith('admin:ai_rule_delete:')) {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      clearAllAiSetupInputs(userId);
+      const ruleRef = data.replace('admin:ai_rule_delete:', '');
+      const items = readAiInboxConfig().instructionItems || [];
+      const found = items.find((it) => it.id === ruleRef || it.id.startsWith(ruleRef));
+      if (found) {
+        deleteAiInstructionItem(found.id);
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'ai_instruction_updated',
+          targetType: 'ai_config',
+          targetId: found.id,
+          details: `Deleted instruction rule from Telegram AI Management`
+        });
+      }
+      return openAdminAiInstructionsMenu(ctx, userId);
     }
 
     if (data === 'admin:ai_toggle') {
       if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       const cur = readAiInboxConfig();
       saveAiInboxConfig({ enabled: !cur.enabled });
       logActivityEvent({
@@ -9315,7 +9930,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (data === 'admin:ai_owner_mode') {
       if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       const curPause = getOwnerPauseState();
       const nextStatus = curPause.manualStatus === 'online' ? 'auto' : 'online';
       setOwnerPresenceConfig({ manualStatus: nextStatus });
@@ -9334,6 +9949,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiAgentSessions.delete(Number(userId));
+      aiSubInputSessions.delete(Number(userId));
       aiInstructionEditOrigin.set(Number(userId), 'admin_ai_manage_add');
       const cur = readAiInboxConfig();
       const count = (cur.instructionItems || []).length;
@@ -9348,7 +9964,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         ].join('\n'),
         {
           reply_markup: {
-            inline_keyboard: attachBackCancelRow([], 'admin:ai_manage', 'post:cancel')
+            inline_keyboard: attachBackCancelRow([], 'admin:ai_instructions', 'post:cancel')
           }
         }
       );
@@ -9358,6 +9974,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiAgentSessions.delete(Number(userId));
+      aiSubInputSessions.delete(Number(userId));
       aiInstructionEditOrigin.set(Number(userId), 'admin_ai_manage');
       const cur = readAiInboxConfig();
       const preview = formatAiRulesListPreview(cur.instructionItems || [], 600);
@@ -9373,7 +9990,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         ].join('\n'),
         {
           reply_markup: {
-            inline_keyboard: attachBackCancelRow([], 'admin:ai_manage', 'post:cancel')
+            inline_keyboard: attachBackCancelRow([], 'admin:ai_instructions', 'post:cancel')
           }
         }
       );
@@ -9382,21 +9999,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (data === 'admin:ai_clear_instruction') {
       if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       clearAiInstructionItems();
-      return openAdminAiManageMenu(ctx, userId);
+      return openAdminAiInstructionsMenu(ctx, userId);
     }
 
     if (data === 'admin:ai_reset_instruction') {
       if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       const cur = readAiInboxConfig();
       if (
         (cur.instructionItems || []).length === 1 &&
         cur.instructionItems[0].text === DEFAULT_AI_INBOX_INSTRUCTIONS
       ) {
-        return openAdminAiManageMenu(ctx, userId);
+        return openAdminAiInstructionsMenu(ctx, userId);
       }
       return sendPanelMessage(
         ctx,
@@ -9414,7 +10031,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
                   })
                 ]
               ],
-              'admin:ai_manage',
+              'admin:ai_instructions',
               'post:cancel'
             )
           }
@@ -9425,15 +10042,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (data === 'admin:ai_reset_confirm') {
       if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       resetAiInstructionItems();
-      return openAdminAiManageMenu(ctx, userId);
+      return openAdminAiInstructionsMenu(ctx, userId);
     }
 
     if (data === 'admin:ai_start_agent') {
       if (!isAuthorizedAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       apSetupSessions.delete(Number(userId));
       const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
       const cbMsgId = ctx.callbackQuery?.message?.message_id;
@@ -9868,7 +10485,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const snap = snapshotAndResetDraft(ctx, userId);
       const cbMsgId = ctx.callbackQuery?.message?.message_id;
       downloaderModeUsers.delete(userId);
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       const sent = await sendPanelMessage(
         ctx,
@@ -9924,7 +10541,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (isBackToPremiumBotBtn) {
       apSetupSessions.delete(Number(userId));
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       const res = await exitDownloaderMode(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
@@ -9933,7 +10550,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (isVideoDownloaderBtn) {
       apSetupSessions.delete(Number(userId));
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       const res = await enterDownloaderMode(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
@@ -9942,7 +10559,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (isCreatePostBtn) {
       apSetupSessions.delete(Number(userId));
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
       const res = await startCreatePostFlow(ctx, userId);
@@ -9952,7 +10569,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (isMyAccountBtn) {
       apSetupSessions.delete(Number(userId));
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
       const res = await openMyAccountView(ctx, userId);
@@ -9962,7 +10579,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (isMyChannelBtn) {
       apSetupSessions.delete(Number(userId));
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
       if (draft.step !== 'idle' && draft.step !== 'preview' && draft.step !== 'posted' && draft.step !== 'deleted') {
@@ -9975,7 +10592,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (isHelpGuideBtn) {
       apSetupSessions.delete(Number(userId));
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
       const res = await openHelpAndGuide(ctx, userId);
@@ -9985,7 +10602,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (msg.chat_shared) {
       apSetupSessions.delete(Number(userId));
-      aiInstructionEditOrigin.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       const shared = msg.chat_shared;
       const pickedChatId = String(shared.chat_id);
@@ -10042,6 +10659,136 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return res;
     }
 
+    const subInput = aiSubInputSessions.get(Number(userId));
+    if (subInput) {
+      if (!isAuthorizedAdmin(userId, 'admins')) {
+        aiSubInputSessions.delete(Number(userId));
+      } else {
+        const rawInput = (msg.text || msg.caption || '').trim();
+        if (/^(?:\/cancel|cancel)$/i.test(rawInput)) {
+          aiSubInputSessions.delete(Number(userId));
+          const res = await sendApSetupMessage(
+            ctx,
+            chatId,
+            '❌ বাতিল করা হয়েছে।',
+            buildMainKeyboard()
+          );
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        }
+        if (!rawInput) {
+          const backTarget =
+            subInput.mode === 'edit_rule'
+              ? `admin:ai_rule_menu:${String(subInput.ruleId || '').slice(0, 32)}`
+              : `admin:ai_prov:${subInput.provider || 'xkiro'}`;
+          const res = await sendPanelMessage(
+            ctx,
+            userId,
+            '⚠️ খালি ইনপুট দেওয়া যাবে না। অনুগ্রহ করে আবার লিখুন 👇',
+            {
+              reply_markup: {
+                inline_keyboard: attachBackCancelRow([], backTarget, 'post:cancel')
+              }
+            }
+          );
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        }
+
+        if (subInput.mode === 'set_key' && subInput.provider) {
+          const kind = subInput.provider;
+          const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === kind) || AI_PROVIDER_CATALOG[0];
+          const existing = getSafeAiProviders().find((p) => p.provider === kind);
+          const saved = upsertAiProviderConfig({
+            ...(existing ? { id: existing.id } : {}),
+            provider: kind,
+            label: existing?.label || `${cat.badge} Primary`,
+            model: subInput.pendingModel || existing?.model || cat.defaultModel,
+            apiKey: rawInput,
+            enabled: true
+          }).provider;
+          logActivityEvent({
+            actorRole: 'admin',
+            actorId: String(userId),
+            actorName: getUserDisplayName(ctx.from),
+            actionType: 'ai_provider_updated',
+            targetType: 'ai_provider',
+            targetId: saved.id,
+            targetName: saved.label,
+            details: `Saved API key for ${cat.badge} from Telegram AI Management`
+          });
+          aiSubInputSessions.delete(Number(userId));
+          const res = await openAdminAiProviderDetailMenu(ctx, userId, kind, true);
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        }
+
+        if (subInput.mode === 'set_model' && subInput.provider) {
+          const kind = subInput.provider;
+          const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === kind) || AI_PROVIDER_CATALOG[0];
+          const existing = getSafeAiProviders().find((p) => p.provider === kind);
+          const hasEnv = getEnvAiFallbackAvailability()[kind];
+          const cleanModel = rawInput.slice(0, 80);
+          if (!existing && !hasEnv) {
+            aiSubInputSessions.set(Number(userId), {
+              mode: 'set_key',
+              provider: kind,
+              pendingModel: cleanModel
+            });
+            const res = await sendPanelMessage(
+              ctx,
+              userId,
+              `🔑 মডেল "${cleanModel}" সংরক্ষিত হয়েছে। এখন ${cat.name}-এর API Key লিখে পাঠান 👇`,
+              {
+                reply_markup: {
+                  inline_keyboard: attachBackCancelRow([], `admin:ai_prov:${kind}`, 'post:cancel')
+                }
+              }
+            );
+            deleteMsgBackground(ctx, chatId, msg.message_id);
+            return res;
+          }
+          upsertAiProviderConfig({
+            ...(existing ? { id: existing.id } : {}),
+            provider: kind,
+            label: existing?.label || `${cat.badge} Primary`,
+            model: cleanModel,
+            enabled: true
+          });
+          logActivityEvent({
+            actorRole: 'admin',
+            actorId: String(userId),
+            actorName: getUserDisplayName(ctx.from),
+            actionType: 'ai_provider_updated',
+            targetType: 'ai_provider',
+            targetName: cat.badge,
+            details: `Set custom model ${cleanModel} for ${cat.badge} from Telegram AI Management`
+          });
+          aiSubInputSessions.delete(Number(userId));
+          const res = await openAdminAiProviderDetailMenu(ctx, userId, kind, true);
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        }
+
+        if (subInput.mode === 'edit_rule' && subInput.ruleId) {
+          updateAiInstructionItem(subInput.ruleId, { text: rawInput.slice(0, 2000) });
+          logActivityEvent({
+            actorRole: 'admin',
+            actorId: String(userId),
+            actorName: getUserDisplayName(ctx.from),
+            actionType: 'ai_instruction_updated',
+            targetType: 'ai_config',
+            targetId: subInput.ruleId,
+            details: `Edited AI instruction rule from Telegram AI Management`
+          });
+          aiSubInputSessions.delete(Number(userId));
+          const res = await openAdminAiInstructionsMenu(ctx, userId, true);
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        }
+      }
+    }
+
     const editOrigin = aiInstructionEditOrigin.get(Number(userId));
     if (editOrigin) {
       if (!isAuthorizedAdmin(userId, 'admins')) {
@@ -10063,7 +10810,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
               editOrigin === 'admin_ai_manage_add' || editOrigin === 'aiinbox_add';
             const backData =
               editOrigin === 'admin_ai_manage' || editOrigin === 'admin_ai_manage_add'
-                ? 'admin:ai_manage'
+                ? 'admin:ai_instructions'
                 : 'aiinbox:panel';
             const cancelData =
               editOrigin === 'admin_ai_manage' || editOrigin === 'admin_ai_manage_add'
@@ -10090,7 +10837,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             }
             aiInstructionEditOrigin.delete(Number(userId));
             if (editOrigin === 'admin_ai_manage' || editOrigin === 'admin_ai_manage_add') {
-              const res = await openAdminAiManageMenu(ctx, userId, true);
+              const res = await openAdminAiInstructionsMenu(ctx, userId, true);
               deleteMsgBackground(ctx, chatId, msg.message_id);
               return res;
             }

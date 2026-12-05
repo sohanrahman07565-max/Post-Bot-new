@@ -42,6 +42,8 @@ import {
   deleteAiProviderConfig,
   reorderAiProvidersConfig,
   clearAllAiCooldowns,
+  setAiProviderAsPrimary,
+  AI_PROVIDER_CATALOG,
   getEnvAiFallbackAvailability,
   getOwnerPauseState,
   setOwnerPresenceConfig,
@@ -1480,6 +1482,7 @@ async function createServer() {
       ownerPresence,
       quotaPause,
       providers,
+      providerCatalog: AI_PROVIDER_CATALOG,
       envFallbacks,
       xkiroModels: XKIRO_FREE_MODEL_CHAIN,
       engineSummary: providerSummary,
@@ -1713,6 +1716,31 @@ async function createServer() {
       res.json({ ok: true, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to delete AI provider' });
+    }
+  });
+
+  app.post('/api/ai-manage/providers/:id/primary', requirePermission('admins'), (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const { provider } = setAiProviderAsPrimary(id);
+      if (!provider) {
+        res.status(404).json({ error: 'AI provider not found' });
+        return;
+      }
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'ai_provider_updated',
+        targetType: 'ai_provider',
+        targetId: provider.id,
+        targetName: provider.label,
+        details: `Set ${provider.label} (${provider.provider}${provider.model ? ` · ${provider.model}` : ''}) as #1 Primary AI`
+      });
+      res.json({ ok: true, provider, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to set primary AI provider' });
     }
   });
 
