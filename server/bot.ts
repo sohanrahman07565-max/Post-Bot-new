@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Telegraf, Input } from 'telegraf';
-import { GoogleGenAI, ThinkingLevel, Type, FunctionDeclaration } from '@google/genai';
+import { Type, FunctionDeclaration } from '@google/genai';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fsPromises from 'node:fs/promises';
@@ -18,7 +18,10 @@ import {
   db,
   BOT_START_TIME,
   DB_PATH,
-  isEnvAdmin,
+  ADMIN_IDS,
+  getAdminAccess,
+  getAdminPermissions,
+  isAuthorizedAdmin,
   getDefaultCategory,
   normKey,
   exactPostMapIndex,
@@ -50,15 +53,35 @@ import {
   resetAiInstructionItems,
   upsertBusinessConnection,
   removeBusinessConnection,
+  recordOwnerBusinessActivity,
+  getOwnerPauseState,
+  setOwnerPresenceConfig,
+  getAiQuotaPauseState,
+  getSafeAiProviders,
+  logActivityEvent,
+  searchActivityLogs,
+  listBotSettings,
+  getBotSetting,
+  setBotSetting,
+  deleteBotSetting,
+  type AdminPermissionKey,
   type ApButtonStyle,
   type ApOpenMode,
   type AiInstructionItem,
   type EmojiCandidate
 } from './db.ts';
 import {
+  runMultiProviderInboxReply,
+  runMultiProviderAgentTurn,
+  buildProviderSafeStatusSummary
+} from './ai.ts';
+import {
   formatMessageTemplate,
   getButtonTemplate,
-  getButtonCombinedText
+  getButtonCombinedText,
+  invalidateTemplateCache,
+  listAllMessageTemplates,
+  listAllButtonTemplates
 } from './templates.ts';
 
 const require = createRequire(import.meta.url);
@@ -195,6 +218,9 @@ function recordBotUser(from: any): void {
   const name = getUserDisplayName(from);
   const username = from.username ? `@${String(from.username).replace(/^@/, '')}` : null;
   runInBackground(() => {
+    const existed = Boolean(
+      db.prepare(`SELECT 1 AS found FROM bot_users WHERE user_id = ?`).get(uid)
+    );
     db.prepare(`
       INSERT INTO bot_users (user_id, name, username, last_seen)
       VALUES (?, ?, ?, datetime('now'))
@@ -203,6 +229,18 @@ function recordBotUser(from: any): void {
         username = excluded.username,
         last_seen = datetime('now')
     `).run(uid, name, username);
+    if (!existed) {
+      logActivityEvent({
+        actorRole: 'user',
+        actorId: String(uid),
+        actorName: username ? `${name} (${username})` : name,
+        actionType: 'user_joined',
+        targetType: 'user',
+        targetId: String(uid),
+        targetName: username ? `${name} (${username})` : name,
+        details: `New user joined the bot: ${name}${username ? ` (${username})` : ''}`
+      });
+    }
   });
 }
 
@@ -977,7 +1015,7 @@ async function checkSingleForceSubChannel(ctx: any, userId: number, ch: any): Pr
 }
 
 async function getMissingForceSubChannels(ctx: any, userId: number) {
-  if (isEnvAdmin(userId)) {
+  if (isAuthorizedAdmin(userId)) {
     return [];
   }
 
@@ -1112,7 +1150,7 @@ function attachBackCancelRow(
 }
 
 async function sendForceSubPrompt(ctx: any, userId: number, alertFirst = false, targetChats: any[] | null = null) {
-  if (isEnvAdmin(userId)) {
+  if (isAuthorizedAdmin(userId)) {
     return;
   }
 
@@ -2018,6 +2056,23 @@ async function forwardBotPostToTarget(ctx: any, userId: number, target: any) {
     posted_target_title: String(target.title || target.chat_id)
   });
 
+  logActivityEvent({
+    actorRole: isAuthorizedAdmin(userId) ? 'admin' : 'user',
+    actorId: String(userId),
+    actorName: getUserDisplayName(ctx?.from),
+    actionType: 'post_published',
+    targetType: String(target.chat_type || 'channel'),
+    targetId: String(target.chat_id),
+    targetName: String(target.title || target.chat_id),
+    details: `Post published to ${target.title || target.chat_id} (msg #${sentToTarget.message_id})`,
+    metadata: {
+      messageId: Number(sentToTarget.message_id),
+      mediaType: draft.media_type,
+      buttonsCount: Array.isArray(draft.custom_buttons) ? draft.custom_buttons.length : 0,
+      textPreview: String(draft.rendered_text || draft.raw_text || '').slice(0, 120)
+    }
+  });
+
   return sendPanelMessage(
     ctx,
     userId,
@@ -2032,6 +2087,8 @@ async function forwardBotPostToTarget(ctx: any, userId: number, target: any) {
 async function deleteSentPostFromTarget(ctx: any, userId: number) {
   const draft = getOrCreateDraft(userId);
   const targetTitle = draft.posted_target_title || draft.posted_chat_id || 'Channel';
+  const prevPostedChatId = draft.posted_chat_id;
+  const prevPostedMsgId = draft.posted_message_id;
 
   if (draft.posted_chat_id && draft.posted_message_id) {
     try {
@@ -2049,6 +2106,17 @@ async function deleteSentPostFromTarget(ctx: any, userId: number) {
     step: 'deleted',
     posted_chat_id: null,
     posted_message_id: null
+  });
+
+  logActivityEvent({
+    actorRole: isAuthorizedAdmin(userId) ? 'admin' : 'user',
+    actorId: String(userId),
+    actorName: getUserDisplayName(ctx?.from),
+    actionType: 'post_deleted',
+    targetType: 'post',
+    targetId: prevPostedChatId ? String(prevPostedChatId) : undefined,
+    targetName: String(targetTitle),
+    details: `Deleted published post from ${targetTitle}${prevPostedMsgId ? ` (msg #${prevPostedMsgId})` : ''}`
   });
 
   await ctx.answerCbQuery().catch(() => {});
@@ -2359,6 +2427,9 @@ async function openHelpAndGuide(ctx: any, userId: number) {
 }
 
 async function openAdminDashboard(ctx: any, userId: number, forceNew = false) {
+  const access = getAdminAccess(userId);
+  if (!access.isAdmin) return;
+
   const postEmojiCount =
     (db.prepare(`SELECT COUNT(*) AS cnt FROM post_emoji_mappings`).get() || {}).cnt || 0;
   const botEmojiCount =
@@ -2376,37 +2447,49 @@ async function openAdminDashboard(ctx: any, userId: number, forceNew = false) {
     `• Runtime: ${uptimeStr}`
   ].join('\n');
 
+  const permittedButtons: any[] = [];
+  if (access.isSuper || access.permissions.force_sub) {
+    permittedButtons.push(
+      applyMappedEmojiToButton({
+        text: toDarkBold('🔒 Force Sub'),
+        callback_data: 'admin:fsub',
+        style: 'primary'
+      })
+    );
+  }
+  if (access.isSuper || access.permissions.users) {
+    permittedButtons.push(
+      applyMappedEmojiToButton({
+        text: toDarkBold('👥 All Users'),
+        callback_data: 'admin:users',
+        style: 'primary'
+      })
+    );
+  }
+  if (access.isSuper || access.permissions.emoji) {
+    permittedButtons.push(
+      applyMappedEmojiToButton({
+        text: toDarkBold('✨ Edit Bot Emoji'),
+        callback_data: 'admin:edit_bot_emoji',
+        style: 'success'
+      })
+    );
+  }
+  permittedButtons.push(
+    applyMappedEmojiToButton({
+      text: toDarkBold('➕ More'),
+      callback_data: 'admin:more',
+      style: 'primary'
+    })
+  );
+
+  const actionRows: any[][] = [];
+  for (let i = 0; i < permittedButtons.length; i += 2) {
+    actionRows.push(permittedButtons.slice(i, i + 2));
+  }
+
   const kb = {
-    inline_keyboard: attachBackCancelRow(
-      [
-        [
-          applyMappedEmojiToButton({
-            text: toDarkBold('🔒 Force Sub'),
-            callback_data: 'admin:fsub',
-            style: 'primary'
-          }),
-          applyMappedEmojiToButton({
-            text: toDarkBold('👥 All Users'),
-            callback_data: 'admin:users',
-            style: 'primary'
-          })
-        ],
-        [
-          applyMappedEmojiToButton({
-            text: toDarkBold('✨ Edit Bot Emoji'),
-            callback_data: 'admin:edit_bot_emoji',
-            style: 'success'
-          }),
-          applyMappedEmojiToButton({
-            text: toDarkBold('➕ More'),
-            callback_data: 'admin:more',
-            style: 'primary'
-          })
-        ]
-      ],
-      'post:cancel',
-      'post:cancel'
-    )
+    inline_keyboard: attachBackCancelRow(actionRows, 'post:cancel', 'post:cancel')
   };
 
   return sendPanelMessage(ctx, userId, dashText, { reply_markup: kb }, { forceNew });
@@ -2492,7 +2575,8 @@ async function openUserProfileView(ctx: any, adminUserId: number, targetUserId: 
 
   const chCount = getUserTargets(row.user_id, 'channel').length;
   const grpCount = getUserTargets(row.user_id, 'group').length;
-  const roleLabel = isEnvAdmin(row.user_id) ? 'Admin' : 'User';
+  const targetAccess = getAdminAccess(row.user_id);
+  const roleLabel = targetAccess.isSuper ? 'Super Admin' : targetAccess.isAdmin ? 'Admin' : 'User';
   const usernameDisplay = row.username ? row.username : 'None';
 
   const profileText = [
@@ -2654,6 +2738,15 @@ export async function registerForceSubEntry(
     INSERT OR REPLACE INTO force_sub_chats (chat_id, username, title, invite_link)
     VALUES (?, ?, ?, ?)
   `).run(finalChatId, finalUsername, finalTitle, finalInviteLink);
+
+  logActivityEvent({
+    actorRole: 'admin',
+    actionType: 'force_sub_added',
+    targetType: 'force_sub',
+    targetId: finalChatId,
+    targetName: finalTitle,
+    details: `Force Sub channel/group added or updated: ${finalTitle} (${finalChatId})`
+  });
 
   return {
     ok: true as const,
@@ -5364,11 +5457,109 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const upd = ctx.chatMember;
     if (!upd || !upd.chat || !upd.new_chat_member || !upd.new_chat_member.user) return;
     const chatId = String(upd.chat.id);
-    const uid = Number(upd.new_chat_member.user.id);
-    const status = upd.new_chat_member.status;
+    const chatTitle = String(upd.chat.title || upd.chat.username || chatId);
+    const memberUser = upd.new_chat_member.user;
+    const uid = Number(memberUser.id);
+    const status = String(upd.new_chat_member.status || '');
+    const oldStatus = String(upd.old_chat_member?.status || '');
 
     if (['member', 'administrator', 'creator', 'left', 'kicked'].includes(status)) {
       clearPendingJoinRequest(chatId, uid);
+    }
+
+    if (status !== oldStatus) {
+      const displayName = getUserDisplayName(memberUser);
+      const uname = memberUser.username ? `@${String(memberUser.username).replace(/^@/, '')}` : '';
+      const actorLabel = uname ? `${displayName} (${uname})` : displayName;
+      if (['member', 'administrator', 'creator'].includes(status) && ['left', 'kicked', 'restricted', ''].includes(oldStatus)) {
+        logActivityEvent({
+          actorRole: 'user',
+          actorId: String(uid),
+          actorName: actorLabel,
+          actionType: 'member_joined_chat',
+          targetType: String(upd.chat.type || 'chat'),
+          targetId: chatId,
+          targetName: chatTitle,
+          details: `${actorLabel} joined ${chatTitle} (${chatId})`
+        });
+      } else if (status === 'left' || status === 'kicked') {
+        logActivityEvent({
+          actorRole: 'user',
+          actorId: String(uid),
+          actorName: actorLabel,
+          actionType: 'member_left_chat',
+          targetType: String(upd.chat.type || 'chat'),
+          targetId: chatId,
+          targetName: chatTitle,
+          details: `${actorLabel} ${status === 'kicked' ? 'was removed/banned from' : 'left'} ${chatTitle} (${chatId})`
+        });
+      }
+    }
+  });
+
+  bot.on('my_chat_member', async (ctx: any) => {
+    const upd = ctx.myChatMember;
+    if (!upd || !upd.chat || !upd.new_chat_member) return;
+    const chatId = String(upd.chat.id);
+    const chatType = String(upd.chat.type || 'private');
+    const newStatus = String(upd.new_chat_member.status || '');
+    const oldStatus = String(upd.old_chat_member?.status || '');
+    const fromUser = upd.from || (chatType === 'private' ? upd.chat : null);
+    const actorId = fromUser?.id ? String(fromUser.id) : chatId;
+    const displayName = getUserDisplayName(fromUser || upd.chat);
+    const uname = fromUser?.username ? `@${String(fromUser.username).replace(/^@/, '')}` : '';
+    const actorLabel = uname ? `${displayName} (${uname})` : displayName;
+
+    if (chatType === 'private') {
+      if (newStatus === 'kicked' && oldStatus !== 'kicked') {
+        logActivityEvent({
+          actorRole: 'user',
+          actorId,
+          actorName: actorLabel,
+          actionType: 'user_blocked_bot',
+          targetType: 'user',
+          targetId: actorId,
+          targetName: actorLabel,
+          details: `User blocked or stopped the bot: ${actorLabel}`
+        });
+      } else if (oldStatus === 'kicked' && newStatus === 'member') {
+        logActivityEvent({
+          actorRole: 'user',
+          actorId,
+          actorName: actorLabel,
+          actionType: 'user_unblocked_bot',
+          targetType: 'user',
+          targetId: actorId,
+          targetName: actorLabel,
+          details: `User unblocked/restarted the bot: ${actorLabel}`
+        });
+      }
+      return;
+    }
+
+    const chatTitle = String(upd.chat.title || upd.chat.username || chatId);
+    if (['member', 'administrator', 'creator'].includes(newStatus) && ['left', 'kicked', ''].includes(oldStatus)) {
+      logActivityEvent({
+        actorRole: isAuthorizedAdmin(actorId) ? 'admin' : 'user',
+        actorId,
+        actorName: actorLabel,
+        actionType: 'bot_chat_added',
+        targetType: chatType,
+        targetId: chatId,
+        targetName: chatTitle,
+        details: `Bot added to ${chatType} "${chatTitle}" (${chatId}) as ${newStatus}`
+      });
+    } else if (newStatus === 'left' || newStatus === 'kicked') {
+      logActivityEvent({
+        actorRole: isAuthorizedAdmin(actorId) ? 'admin' : 'user',
+        actorId,
+        actorName: actorLabel,
+        actionType: 'bot_chat_removed',
+        targetType: chatType,
+        targetId: chatId,
+        targetName: chatTitle,
+        details: `Bot removed from ${chatType} "${chatTitle}" (${chatId})`
+      });
     }
   });
 
@@ -5383,66 +5574,69 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   const aiInboxHistory = new Map<string, Array<{ role: 'user' | 'assistant'; text: string }>>();
   const businessMsgDedup = new Map<string, string>();
   const businessReplyQueues = new Map<string, Promise<unknown>>();
-  let cachedGeminiClient: GoogleGenAI | null = null;
-  let cachedGeminiKey = '';
-
-  function getGeminiAiClient(): GoogleGenAI | null {
-    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-    if (cachedGeminiClient && cachedGeminiKey === apiKey) {
-      return cachedGeminiClient;
-    }
-    cachedGeminiKey = apiKey;
-    cachedGeminiClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build'
-        }
-      }
-    });
-    return cachedGeminiClient;
-  }
 
   function hasValidGeminiKey(): boolean {
-    const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-    return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+    return buildProviderSafeStatusSummary().hasAnyKey;
+  }
+
+  function formatOwnerPauseLabel(pause: ReturnType<typeof getOwnerPauseState>): string {
+    if (pause.manualStatus === 'online') return '⏸️ Owner Online (Manual Pause)';
+    if (pause.manualStatus === 'offline') return '🟢 Owner Offline (AI Active)';
+    if (pause.paused) {
+      const mins = Math.max(1, Math.ceil(pause.remainingSeconds / 60));
+      return `⏸️ Owner Active (Auto-paused ~${mins}m left)`;
+    }
+    return `🟢 Auto (${pause.pauseTimeoutMinutes}m idle detect)`;
   }
 
   async function openAdminMoreMenu(ctx: any, userId: number, forceNew = false) {
-    if (!isEnvAdmin(userId)) return;
+    if (!isAuthorizedAdmin(userId)) return;
+    const canAiManage = isAuthorizedAdmin(userId, 'admins');
     const cfg = readAiInboxConfig();
+    const pause = getOwnerPauseState();
+    const quota = getAiQuotaPauseState();
     const agentActive = aiAgentSessions.has(Number(userId));
     const lines = [
       '⚙️ অ্যাডমিন More মেনু',
       '',
-      `• Inbox AI Auto-Reply: ${cfg.enabled ? '🟢 চালু (ON)' : '🔴 বন্ধ (OFF)'}`,
+      ...(canAiManage
+        ? [
+            `• Inbox AI Auto-Reply: ${
+              !cfg.enabled
+                ? '🔴 বন্ধ (OFF)'
+                : pause.paused
+                  ? '⏸️ Owner Online (Paused)'
+                  : quota.paused
+                    ? '⏸️ Quota Exhausted (Paused)'
+                    : '🟢 চালু (ON)'
+            }`
+          ]
+        : []),
       `• /ai Admin Agent: ${agentActive ? '🟢 সক্রিয়' : '⚪ বন্ধ'}`,
       '',
       'নিচ থেকে অপশন বেছে নিন:'
     ];
 
+    const menuRows: any[][] = [];
+    if (canAiManage) {
+      menuRows.push([
+        applyMappedEmojiToButton({
+          text: toDarkBold('🤖 AI Manage'),
+          callback_data: 'admin:ai_manage',
+          style: 'primary'
+        })
+      ]);
+    }
+    menuRows.push([
+      applyMappedEmojiToButton({
+        text: toDarkBold('⚡ Open /ai Agent'),
+        callback_data: 'admin:ai_start_agent',
+        style: 'success'
+      })
+    ]);
+
     const kb = {
-      inline_keyboard: attachBackCancelRow(
-        [
-          [
-            applyMappedEmojiToButton({
-              text: toDarkBold('🤖 AI Manage'),
-              callback_data: 'admin:ai_manage',
-              style: 'primary'
-            })
-          ],
-          [
-            applyMappedEmojiToButton({
-              text: toDarkBold('⚡ Open /ai Agent'),
-              callback_data: 'admin:ai_start_agent',
-              style: 'success'
-            })
-          ]
-        ],
-        'admin:dash',
-        'post:cancel'
-      )
+      inline_keyboard: attachBackCancelRow(menuRows, 'admin:dash', 'post:cancel')
     };
 
     return sendPanelMessage(ctx, userId, lines.join('\n'), { reply_markup: kb }, { forceNew });
@@ -5462,24 +5656,33 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   }
 
   async function openAdminAiManageMenu(ctx: any, userId: number, forceNew = false) {
-    if (!isEnvAdmin(userId)) return;
+    if (!isAuthorizedAdmin(userId, 'admins')) return;
     const cfg = readAiInboxConfig();
+    const pause = getOwnerPauseState();
+    const quota = getAiQuotaPauseState();
+    const providerSummary = buildProviderSafeStatusSummary();
     const activeConns = Object.values(cfg.connections || {}).filter(
-      (c) => c && c.isEnabled && isEnvAdmin(c.userId)
+      (c) => c && c.isEnabled && isAuthorizedAdmin(c.userId, 'admins')
     );
-    const hasKey = hasValidGeminiKey();
     const agentActive = aiAgentSessions.has(Number(userId));
     const items = cfg.instructionItems || [];
     const activeCount = items.filter((it) => it && it.enabled).length;
     const instructionText = formatAiRulesListPreview(items, 1100);
 
+    const engineStatus = !providerSummary.hasAnyKey
+      ? '⚠️ কোনো AI API Key সেট করা নেই'
+      : quota.paused
+        ? `⏸️ সব Provider Quota শেষ (${Math.max(1, Math.ceil(quota.remainingSeconds / 60))}m)`
+        : `✅ ${providerSummary.primaryLabel} (${providerSummary.availableCount}/${providerSummary.totalConfiguredCount} ready)`;
+
     const lines = [
       '🤖 AI Manage (Unified AI System)',
       '',
       `• Inbox AI Auto-Reply: ${cfg.enabled ? '🟢 চালু (ON)' : '🔴 বন্ধ (OFF)'}`,
+      `• Owner Presence: ${formatOwnerPauseLabel(pause)}`,
       `• সংযুক্ত Business ইনবক্স: ${activeConns.length}টি`,
       `• /ai Admin Agent: ${agentActive ? '🟢 সক্রিয়' : '⚪ বন্ধ'}`,
-      `• AI ইঞ্জিন: ${hasKey ? '✅ Gemini Active (gemini-4-hydrogen)' : '⚠️ GEMINI_API_KEY সেট করা নেই'}`,
+      `• AI ইঞ্জিন: ${engineStatus}`,
       `• সংরক্ষিত রুলস: ${activeCount}টি সক্রিয় / ${items.length}টি মোট`,
       '',
       '📌 সংরক্ষিত AI Instructions:',
@@ -5494,6 +5697,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
               text: toDarkBold(cfg.enabled ? '🔴 Turn Off Inbox AI' : '🟢 Turn On Inbox AI'),
               callback_data: 'admin:ai_toggle',
               style: cfg.enabled ? 'danger' : 'success'
+            })
+          ],
+          [
+            applyMappedEmojiToButton({
+              text: toDarkBold(
+                pause.manualStatus === 'online' ? '🟢 Set Auto Presence' : '⏸️ Pause (Owner Online)'
+              ),
+              callback_data: 'admin:ai_owner_mode',
+              style: pause.manualStatus === 'online' ? 'success' : 'primary'
             })
           ],
           [
@@ -5538,6 +5750,22 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   const AI_MODE_STARTED_TEXT = '🤖 AI Mode চালু';
   const AI_MODE_CLOSED_TEXT = '❌ AI Mode বন্ধ করা হয়েছে।';
+
+  function isAuthorizedAiAdmin(
+    ctx: any,
+    explicitUserId?: number | string | null,
+    requiredPermission?: AdminPermissionKey | AdminPermissionKey[]
+  ): boolean {
+    if (ctx?.from?.is_bot) return false;
+    const fromId = ctx?.from?.id !== undefined ? Number(ctx.from.id) : 0;
+    const targetId =
+      explicitUserId !== undefined && explicitUserId !== null
+        ? Number(explicitUserId)
+        : fromId;
+    if (!Number.isSafeInteger(targetId) || targetId <= 0) return false;
+    if (fromId > 0 && fromId !== targetId) return false;
+    return isAuthorizedAdmin(targetId, requiredPermission);
+  }
 
   const aiAgentToolDeclarations: FunctionDeclaration[] = [
     {
@@ -5970,6 +6198,253 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           }
         }
       }
+    },
+    {
+      name: 'get_bot_settings',
+      description:
+        'Read general stored bot configuration/data/settings entries (from bot_settings) by exact key or category, or list all stored entries.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          key: {
+            type: Type.STRING,
+            description: 'Optional exact setting key to read.'
+          },
+          category: {
+            type: Type.STRING,
+            description: 'Optional category filter (e.g. "general", "links", "rules", "config").'
+          },
+          limit: {
+            type: Type.INTEGER,
+            description: 'Max entries to return when listing (default 50, max 100).'
+          }
+        }
+      }
+    },
+    {
+      name: 'set_bot_setting',
+      description:
+        'Create or update a persistent bot setting, custom rule, saved link, or configuration value in bot_settings. ONLY call when explicitly instructed by admin.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          key: {
+            type: Type.STRING,
+            description: 'Unique setting/item key name (1-120 chars).'
+          },
+          value: {
+            type: Type.STRING,
+            description: 'Setting value, text, URL, or JSON string to store.'
+          },
+          category: {
+            type: Type.STRING,
+            description: 'Optional category name (default "general").'
+          }
+        },
+        required: ['key', 'value']
+      }
+    },
+    {
+      name: 'delete_bot_setting',
+      description:
+        'Delete a stored setting/data entry from bot_settings by exact key. ONLY call when explicitly instructed by admin.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          key: {
+            type: Type.STRING,
+            description: 'Exact setting key to delete.'
+          },
+          confirm: {
+            type: Type.BOOLEAN,
+            description: 'Must be true.'
+          }
+        },
+        required: ['key', 'confirm']
+      }
+    },
+    {
+      name: 'list_bot_templates',
+      description:
+        'List or search saved bot message templates (welcome, cancelled, fsub_prompt, etc.) and keyboard/inline button templates (label, emoji, color style).',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          type: {
+            type: Type.STRING,
+            description: '"all" (default), "messages", or "buttons".'
+          },
+          query: {
+            type: Type.STRING,
+            description: 'Optional search term filtering template key, label, or text.'
+          }
+        }
+      }
+    },
+    {
+      name: 'update_bot_template',
+      description:
+        'Update or reset a bot message template text or a keyboard/inline button template (label, emoji, color style). Immediately updates live bot menus and persistent keyboard. ONLY call when explicitly instructed by admin.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          templateType: {
+            type: Type.STRING,
+            description: 'Either "message" or "button".'
+          },
+          key: {
+            type: Type.STRING,
+            description: 'Exact template_key or button_key from list_bot_templates.'
+          },
+          text: {
+            type: Type.STRING,
+            description: 'New message text when templateType="message".'
+          },
+          label: {
+            type: Type.STRING,
+            description: 'New button label when templateType="button".'
+          },
+          emoji: {
+            type: Type.STRING,
+            description: 'New button emoji when templateType="button" (empty string removes emoji).'
+          },
+          style: {
+            type: Type.STRING,
+            description: 'New button color style when templateType="button": "primary" (blue), "success" (green), "danger" (red), or "default".'
+          },
+          resetToDefault: {
+            type: Type.BOOLEAN,
+            description: 'Set true to restore default template text/label/emoji/style.'
+          }
+        },
+        required: ['templateType', 'key']
+      }
+    },
+    {
+      name: 'upsert_bot_emoji_mapping',
+      description:
+        'Add or update a Bot Emoji Mapping linking a standard emoji to a Telegram custom/premium emoji ID. ONLY call when explicitly instructed by admin.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          standardEmoji: {
+            type: Type.STRING,
+            description: 'Standard emoji character (e.g. "🔥").'
+          },
+          customEmojiId: {
+            type: Type.STRING,
+            description: 'Numeric Telegram custom_emoji_id (5-30 digits).'
+          },
+          fallbackEmoji: {
+            type: Type.STRING,
+            description: 'Optional fallback standard emoji (defaults to standardEmoji).'
+          }
+        },
+        required: ['standardEmoji', 'customEmojiId']
+      }
+    },
+    {
+      name: 'manage_post_emoji_mapping',
+      description:
+        'Add or delete a Post Emoji Mapping used when formatting posts. ONLY call when explicitly instructed by admin.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          mode: {
+            type: Type.STRING,
+            description: '"add" or "delete".'
+          },
+          standardEmoji: {
+            type: Type.STRING,
+            description: 'Standard emoji character.'
+          },
+          customEmojiId: {
+            type: Type.STRING,
+            description: 'Numeric Telegram custom_emoji_id (5-30 digits, required for add; optional filter for delete).'
+          },
+          fallbackEmoji: {
+            type: Type.STRING,
+            description: 'Optional fallback standard emoji for add.'
+          },
+          priority: {
+            type: Type.INTEGER,
+            description: 'Optional priority integer for add (default 0).'
+          }
+        },
+        required: ['mode', 'standardEmoji']
+      }
+    },
+    {
+      name: 'send_bot_message',
+      description:
+        'Send a Telegram message from the bot to a specific user ID or connected channel/group chat ID. ONLY call when the admin explicitly instructs sending a message to a specific target.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          chatId: {
+            type: Type.STRING,
+            description: 'Target numeric user/chat ID (e.g. "123456789" or "-100...") or @username.'
+          },
+          text: {
+            type: Type.STRING,
+            description: 'Message text to send.'
+          }
+        },
+        required: ['chatId', 'text']
+      }
+    },
+    {
+      name: 'search_activity_logs',
+      description:
+        'Search and inspect the 7-day rolling persistent audit & activity log database (user joins, user blocks/leaves, bans/unbans, post creations/deletions, /ap & config/template/emoji/force-sub/admin updates, owner online/offline pauses, AI quota pauses, and AI actions). Always call this to verify what happened in the last 7 days.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          query: {
+            type: Type.STRING,
+            description: 'Optional keyword, user ID, username, chat ID, or detail text to search.'
+          },
+          actionType: {
+            type: Type.STRING,
+            description:
+              'Optional filter like "user_joined", "user_blocked_bot", "member_joined_chat", "member_left_chat", "user_banned", "post_published", "post_deleted", "force_sub_added", "ap_config_updated", "admin_updated", "owner_online_paused", "ai_quota_paused".'
+          },
+          actorRole: {
+            type: Type.STRING,
+            description: 'Optional actor role filter: "owner", "admin", "ai", "user", or "system".'
+          },
+          hoursBack: {
+            type: Type.INTEGER,
+            description: 'Optional window in hours (1 to 168).'
+          },
+          daysBack: {
+            type: Type.INTEGER,
+            description: 'Optional window in days (1 to 7).'
+          },
+          limit: {
+            type: Type.INTEGER,
+            description: 'Max matching log entries to return (1 to 100, default 30).'
+          }
+        }
+      }
+    },
+    {
+      name: 'set_owner_presence',
+      description:
+        'Update Business Inbox Owner Online/Offline Auto-Pause mode or inactivity timeout minutes. ONLY call when the admin explicitly instructs changing presence mode or timeout.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          manualStatus: {
+            type: Type.STRING,
+            description: '"auto" (detect owner messages & resume after idle), "online" (force pause AI), or "offline" (force AI active).'
+          },
+          pauseTimeoutMinutes: {
+            type: Type.INTEGER,
+            description: 'Optional auto-resume inactivity timeout in minutes (1 to 120).'
+          }
+        }
+      }
     }
   ];
 
@@ -6024,8 +6499,48 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   }
 
   async function executeAdminAiTool(ctx: any, userId: number, name: string, args: any): Promise<any> {
-    if (!isEnvAdmin(userId)) {
-      return { ok: false, error: 'Unauthorized: admin access required.' };
+    if (!isAuthorizedAiAdmin(ctx, userId)) {
+      aiAgentSessions.delete(Number(userId));
+      return { ok: false, error: 'Unauthorized: strictly restricted to authorized bot admins.' };
+    }
+
+    const TOOL_PERMISSION_MAP: Record<string, AdminPermissionKey | AdminPermissionKey[]> = {
+      get_bot_status: ['dashboard', 'admins'],
+      list_users: 'users',
+      get_user_details: 'users',
+      set_user_ban: 'users',
+      send_bot_message: 'users',
+      search_activity_logs: ['dashboard', 'users', 'admins'],
+      get_ap_config: ['templates', 'admins'],
+      set_ap_config: ['templates', 'admins'],
+      clear_ap_config: ['templates', 'admins'],
+      get_bot_settings: ['templates', 'admins'],
+      set_bot_setting: ['templates', 'admins'],
+      delete_bot_setting: ['templates', 'admins'],
+      list_bot_templates: ['templates', 'admins'],
+      update_bot_template: ['templates', 'admins'],
+      get_ai_config: 'admins',
+      set_inbox_ai_enabled: 'admins',
+      set_owner_presence: 'admins',
+      update_ai_instruction: 'admins',
+      list_force_sub_chats: 'force_sub',
+      add_force_sub_chat: 'force_sub',
+      remove_force_sub_chat: 'force_sub',
+      list_emoji_mappings: 'emoji',
+      delete_bot_emoji_mapping: 'emoji',
+      upsert_bot_emoji_mapping: 'emoji',
+      manage_post_emoji_mapping: 'emoji'
+    };
+
+    const requiredToolPerm = TOOL_PERMISSION_MAP[name];
+    if (requiredToolPerm && !isAuthorizedAiAdmin(ctx, userId, requiredToolPerm)) {
+      const permLabel = Array.isArray(requiredToolPerm)
+        ? requiredToolPerm.join(' or ')
+        : requiredToolPerm;
+      return {
+        ok: false,
+        error: `Permission denied: your admin account does not have "${permLabel}" permission for "${name}".`
+      };
     }
 
     if (name === 'get_bot_status') {
@@ -6037,6 +6552,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         (db.prepare(`SELECT COUNT(*) AS cnt FROM categories`).get() || {}).cnt || 0;
       const premiumEmojisCount =
         (db.prepare(`SELECT COUNT(*) AS cnt FROM premium_emojis`).get() || {}).cnt || 0;
+      const customSettingsCount =
+        (db.prepare(`SELECT COUNT(*) AS cnt FROM bot_settings`).get() || {}).cnt || 0;
+      const messageTemplatesCount =
+        (db.prepare(`SELECT COUNT(*) AS cnt FROM bot_message_templates`).get() || {}).cnt || 0;
+      const buttonTemplatesCount =
+        (db.prepare(`SELECT COUNT(*) AS cnt FROM bot_button_templates`).get() || {}).cnt || 0;
       const userStats =
         (db
           .prepare(
@@ -6052,15 +6573,25 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         (db.prepare(`SELECT COUNT(*) AS cnt FROM force_sub_chats`).get() || {}).cnt || 0;
       const totalTargetsCount =
         (db.prepare(`SELECT COUNT(*) AS cnt FROM user_targets`).get() || {}).cnt || 0;
+      const adminIdSet = new Set<string>(Array.from(ADMIN_IDS).map((id) => String(id)));
+      const adminAccountRows = db
+        .prepare(`SELECT admin_id FROM admin_accounts`)
+        .all() as Array<{ admin_id: string }>;
+      for (const acc of adminAccountRows) {
+        if (isAuthorizedAdmin(acc.admin_id)) {
+          adminIdSet.add(String(acc.admin_id));
+        }
+      }
       const aiCfg = readAiInboxConfig();
       const activeConns = Object.values(aiCfg.connections || {}).filter(
-        (c) => c && c.isEnabled && isEnvAdmin(c.userId)
+        (c) => c && c.isEnabled && isAuthorizedAdmin(c.userId, 'admins')
       );
       const apCfg = readApConfig();
       const targets = getUserTargets(userId);
       return {
         ok: true,
         uptime: formatUptime(Date.now() - BOT_START_TIME),
+        adminIdsCount: adminIdSet.size,
         totalUsersCount: Number(userStats.totalUsersCount || 0),
         bannedUsersCount: Number(userStats.bannedUsersCount || 0),
         activeUsers24h: Number(userStats.activeUsers24h || 0),
@@ -6071,10 +6602,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         botEmojiCount,
         categoriesCount,
         premiumEmojisCount,
+        customSettingsCount,
+        messageTemplatesCount,
+        buttonTemplatesCount,
         inboxAiEnabled: aiCfg.enabled,
         connectedBusinessAccounts: activeConns.length,
         apConfigured: Boolean(apCfg),
         apButtonText: apCfg ? apCfg.buttonText : null,
+        apButtonStyle: apCfg ? apCfg.buttonStyle : null,
+        apOpenMode: apCfg ? apCfg.openMode : null,
         adminTargetsCount: targets.length,
         ...(args && args.includeTargets
           ? {
@@ -6134,7 +6670,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         .all(...params) as any[];
 
       const filteredRows =
-        filter === 'admins' ? allRows.filter((r) => isEnvAdmin(r.user_id)) : allRows;
+        filter === 'admins' ? allRows.filter((r) => isAuthorizedAdmin(r.user_id)) : allRows;
       const sliced = filteredRows.slice(offset, offset + limit);
 
       const summary =
@@ -6160,7 +6696,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           channels: Number(r.channels || 0),
           groups: Number(r.groups || 0),
           lastSeen: String(r.last_seen || ''),
-          isAdmin: isEnvAdmin(r.user_id)
+          isAdmin: isAuthorizedAdmin(r.user_id)
         }))
       };
     }
@@ -6192,7 +6728,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         banned: Boolean(row.banned),
         uses: Number(row.uses || 0),
         lastSeen: String(row.last_seen || ''),
-        isAdmin: isEnvAdmin(row.user_id),
+        isAdmin: isAuthorizedAdmin(row.user_id),
         targets: targets.map((t: any) => ({
           id: t.id,
           chatId: t.chat_id,
@@ -6227,11 +6763,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return { ok: false, error: 'User not found in database.' };
       }
       const targetUid = Number(targetRow.user_id);
-      if (banned && isEnvAdmin(targetUid)) {
+      if (banned && isAuthorizedAdmin(targetUid)) {
         return { ok: false, error: 'Cannot ban an admin user.' };
       }
 
       db.prepare(`UPDATE bot_users SET banned = ? WHERE user_id = ?`).run(banned ? 1 : 0, targetUid);
+      logActivityEvent({
+        actorRole: 'ai',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx?.from),
+        actionType: banned ? 'user_banned' : 'user_unbanned',
+        targetType: 'user',
+        targetId: String(targetUid),
+        targetName: String(targetRow.name || 'User'),
+        details: `${banned ? 'Banned' : 'Unbanned'} user ${targetRow.name || targetUid} via /ai Agent`
+      });
       return {
         ok: true,
         userId: targetUid,
@@ -6319,6 +6865,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         openMode: nextOpenMode,
         updatedBy: userId
       });
+      logActivityEvent({
+        actorRole: 'ai',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx?.from),
+        actionType: 'ap_config_updated',
+        targetType: 'ap_config',
+        targetName: saved.buttonText,
+        details: `/ap config updated via /ai Agent (${saved.openMode}, style: ${saved.buttonStyle})`,
+        metadata: { url: saved.url, buttonStyle: saved.buttonStyle, openMode: saved.openMode }
+      });
       return {
         ok: true,
         updatedExisting: Boolean(existing),
@@ -6337,20 +6893,44 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const existed = fs.existsSync(AP_CONFIG_PATH);
       if (existed) {
         fs.unlinkSync(AP_CONFIG_PATH);
+        logActivityEvent({
+          actorRole: 'ai',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx?.from),
+          actionType: 'ap_config_cleared',
+          targetType: 'ap_config',
+          details: `/ap link configuration cleared via /ai Agent`
+        });
       }
       return { ok: true, cleared: existed };
     }
 
     if (name === 'get_ai_config') {
       const cfg = readAiInboxConfig();
+      const pause = getOwnerPauseState();
+      const quota = getAiQuotaPauseState();
+      const safeProviders = getSafeAiProviders();
       const activeConns = Object.values(cfg.connections || {}).filter(
-        (c) => c && c.isEnabled && isEnvAdmin(c.userId)
+        (c) => c && c.isEnabled && isAuthorizedAdmin(c.userId, 'admins')
       );
       const items = cfg.instructionItems || [];
       return {
         ok: true,
         inboxAiEnabled: cfg.enabled,
-        hasGeminiKey: hasValidGeminiKey(),
+        hasAnyAiKey: hasValidGeminiKey(),
+        ownerPresence: pause,
+        quotaPaused: quota.paused,
+        quotaRemainingSeconds: quota.remainingSeconds,
+        configuredProviders: safeProviders.map((p) => ({
+          id: p.id,
+          provider: p.provider,
+          label: p.label,
+          model: p.model,
+          enabled: p.enabled,
+          priority: p.priority,
+          maskedKey: p.maskedKey,
+          inCooldown: p.inCooldown
+        })),
         connectedBusinessAccounts: activeConns.length,
         activeInstructionCount: items.filter((it) => it && it.enabled).length,
         totalInstructionCount: items.length,
@@ -6373,13 +6953,47 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (name === 'set_inbox_ai_enabled') {
       const enabled = Boolean(args && args.enabled);
       const saved = saveAiInboxConfig({ enabled });
+      logActivityEvent({
+        actorRole: 'ai',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx?.from),
+        actionType: 'ai_config_updated',
+        targetType: 'business_inbox',
+        details: `Inbox AI Auto-Reply turned ${enabled ? 'ON' : 'OFF'} via /ai Agent`
+      });
       return { ok: true, inboxAiEnabled: saved.enabled };
+    }
+
+    if (name === 'set_owner_presence') {
+      const manualStatus =
+        args && typeof args.manualStatus === 'string'
+          ? (args.manualStatus.toLowerCase() as 'auto' | 'online' | 'offline')
+          : undefined;
+      const pauseTimeoutMinutes =
+        args && args.pauseTimeoutMinutes !== undefined ? Number(args.pauseTimeoutMinutes) : undefined;
+      const next = setOwnerPresenceConfig({ manualStatus, pauseTimeoutMinutes });
+      logActivityEvent({
+        actorRole: 'ai',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx?.from),
+        actionType: next.paused ? 'owner_online_paused' : 'owner_presence_updated',
+        targetType: 'business_inbox',
+        details: `Owner presence set to ${next.manualStatus} (${next.pauseTimeoutMinutes}m timeout) via /ai Agent`
+      });
+      return { ok: true, ownerPresence: next };
     }
 
     if (name === 'update_ai_instruction') {
       const modeRaw = String((args && args.mode) || '').trim().toLowerCase();
       if ((args && args.resetToDefault === true) || modeRaw === 'reset') {
         const saved = resetAiInstructionItems();
+        logActivityEvent({
+          actionType: 'ai_instruction_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetType: 'ai_config',
+          details: 'AI instructions reset to default via /ai Agent'
+        });
         return {
           ok: true,
           resetToDefault: true,
@@ -6395,6 +7009,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       if (modeRaw === 'clear') {
         const saved = clearAiInstructionItems();
+        logActivityEvent({
+          actionType: 'ai_instruction_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetType: 'ai_config',
+          details: 'All custom AI instructions cleared via /ai Agent'
+        });
         return {
           ok: true,
           cleared: true,
@@ -6422,6 +7043,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           return { ok: false, error: 'Provide a valid ruleNumber or ruleId to delete.' };
         }
         const res = deleteAiInstructionItem(id);
+        if (res.deleted) {
+          logActivityEvent({
+            actionType: 'ai_instruction_updated',
+            actorId: userId,
+            actorRole: 'ai',
+            targetId: id,
+            targetType: 'ai_config',
+            details: `Deleted AI instruction rule ${id} via /ai Agent`
+          });
+        }
         return {
           ok: res.deleted,
           deleted: res.deleted,
@@ -6443,6 +7074,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         const nextEnabled =
           args && typeof args.enabled === 'boolean' ? args.enabled : !found.enabled;
         const res = updateAiInstructionItem(id, { enabled: nextEnabled });
+        if (res.item) {
+          logActivityEvent({
+            actionType: 'ai_instruction_updated',
+            actorId: userId,
+            actorRole: 'ai',
+            targetId: id,
+            targetType: 'ai_config',
+            details: `${nextEnabled ? 'Enabled' : 'Paused'} AI instruction rule ${id} via /ai Agent`
+          });
+        }
         return {
           ok: Boolean(res.item),
           item: res.item,
@@ -6463,6 +7104,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         if (!res.item) {
           return { ok: false, error: 'Instruction rule not found.' };
         }
+        logActivityEvent({
+          actionType: 'ai_instruction_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetId: id,
+          targetType: 'ai_config',
+          details: `Edited AI instruction rule ${id} via /ai Agent`
+        });
         return {
           ok: true,
           item: res.item,
@@ -6485,6 +7134,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           instructions: instrText,
           ...(fb ? { fallbackMessage: fb } : {})
         });
+        logActivityEvent({
+          actionType: 'ai_instruction_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetType: 'ai_config',
+          details: 'Replaced AI instructions via /ai Agent'
+        });
         return {
           ok: true,
           mode: 'replace',
@@ -6500,6 +7156,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           args && typeof args.enabled === 'boolean' ? args.enabled : true
         );
         const finalCfg = fb ? saveAiInboxConfig({ fallbackMessage: fb }) : config;
+        logActivityEvent({
+          actionType: 'ai_instruction_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetId: item.id,
+          targetType: 'ai_config',
+          details: `Added AI instruction rule via /ai Agent: ${instrText.slice(0, 80)}`
+        });
         return {
           ok: true,
           mode: 'add',
@@ -6512,6 +7176,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       if (fb) {
         const saved = saveAiInboxConfig({ fallbackMessage: fb });
+        logActivityEvent({
+          actionType: 'ai_instruction_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetType: 'ai_config',
+          details: 'Updated AI fallback message via /ai Agent'
+        });
         return {
           ok: true,
           fallbackMessage: saved.fallbackMessage,
@@ -6586,11 +7257,27 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           .run(String(c), String(c), String(c));
         totalChanges += Number(delRes.changes || 0);
       }
+      if (totalChanges > 0) {
+        logActivityEvent({
+          actionType: 'force_sub_removed',
+          actorId: userId,
+          actorRole: 'ai',
+          targetId: raw,
+          targetType: 'force_sub',
+          details: `Removed Force Sub entry (${raw}) via /ai Agent`
+        });
+      }
       return { ok: totalChanges > 0, removedCount: totalChanges };
     }
 
     if (name === 'list_channels_groups') {
       const scope = String((args && args.scope) || 'mine').toLowerCase() === 'all' ? 'all' : 'mine';
+      if (scope === 'all' && !isAuthorizedAiAdmin(ctx, userId, ['users', 'force_sub', 'dashboard'])) {
+        return {
+          ok: false,
+          error: 'Permission denied: viewing all users channels/groups requires users, force_sub, or dashboard permission.'
+        };
+      }
       const chatTypeRaw = String((args && args.chatType) || 'all').toLowerCase();
       const chatType = chatTypeRaw === 'channel' || chatTypeRaw === 'group' ? chatTypeRaw : null;
 
@@ -6681,6 +7368,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         args && args.ownerUserId && /^\d+$/.test(String(args.ownerUserId))
           ? Number(args.ownerUserId)
           : Number(userId);
+      if (ownerId !== Number(userId) && !isAuthorizedAiAdmin(ctx, userId, 'users')) {
+        return {
+          ok: false,
+          error: 'Permission denied: managing another user targets requires "users" permission.'
+        };
+      }
       const cleanAt = raw.startsWith('@') ? raw : `@${raw}`;
       const res = db
         .prepare(
@@ -6850,6 +7543,313 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return { ok: true, shouldExitAgent: true };
     }
 
+    if (name === 'get_bot_settings') {
+      const exactKey = String((args && args.key) || '').trim();
+      if (exactKey) {
+        const item = getBotSetting(exactKey);
+        return item ? { ok: true, item } : { ok: true, item: null, found: false };
+      }
+      const category = String((args && args.category) || '').trim() || undefined;
+      const limit = Math.max(1, Math.min(100, Number((args && args.limit) || 50) || 50));
+      const items = listBotSettings(category, limit);
+      return { ok: true, count: items.length, items };
+    }
+
+    if (name === 'set_bot_setting') {
+      const key = String((args && args.key) || '').trim();
+      if (!key) {
+        return { ok: false, error: 'Setting key cannot be empty.' };
+      }
+      const value = String(args && args.value !== undefined ? args.value : '');
+      const category = String((args && args.category) || 'general').trim() || 'general';
+      const item = setBotSetting(key, value, category, userId);
+      logActivityEvent({
+        actionType: 'config_updated',
+        actorId: userId,
+        actorRole: 'ai',
+        targetId: key,
+        targetType: 'bot_setting',
+        details: `Updated bot setting "${key}" (${category}) via /ai Agent`
+      });
+      return { ok: true, item };
+    }
+
+    if (name === 'delete_bot_setting') {
+      if (!args || args.confirm !== true) {
+        return { ok: false, error: 'Confirmation required to delete setting.' };
+      }
+      const key = String((args && args.key) || '').trim();
+      if (!key) {
+        return { ok: false, error: 'Setting key cannot be empty.' };
+      }
+      const deleted = deleteBotSetting(key);
+      if (deleted) {
+        logActivityEvent({
+          actionType: 'config_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetId: key,
+          targetType: 'bot_setting',
+          details: `Deleted bot setting "${key}" via /ai Agent`
+        });
+      }
+      return { ok: deleted, deleted, key };
+    }
+
+    if (name === 'list_bot_templates') {
+      const typeFilter = String((args && args.type) || 'all').trim().toLowerCase();
+      const q = String((args && args.query) || '').trim().toLowerCase();
+      const out: any = { ok: true };
+      if (typeFilter === 'messages' || typeFilter === 'message' || typeFilter === 'all') {
+        const msgs = listAllMessageTemplates().filter(
+          (m) =>
+            !q ||
+            m.key.toLowerCase().includes(q) ||
+            m.label.toLowerCase().includes(q) ||
+            m.text.toLowerCase().includes(q)
+        );
+        out.messagesCount = msgs.length;
+        out.messages = msgs.slice(0, 40).map((m) => ({
+          key: m.key,
+          label: m.label,
+          category: m.category,
+          text: m.text
+        }));
+      }
+      if (typeFilter === 'buttons' || typeFilter === 'button' || typeFilter === 'all') {
+        const btns = listAllButtonTemplates().filter(
+          (b) =>
+            !q ||
+            b.key.toLowerCase().includes(q) ||
+            b.label.toLowerCase().includes(q) ||
+            b.groupName.toLowerCase().includes(q)
+        );
+        out.buttonsCount = btns.length;
+        out.buttons = btns.slice(0, 40).map((b) => ({
+          key: b.key,
+          kind: b.kind,
+          groupName: b.groupName,
+          label: b.label,
+          emoji: b.emoji,
+          style: b.style
+        }));
+      }
+      return out;
+    }
+
+    if (name === 'update_bot_template') {
+      const tplType = String((args && args.templateType) || '').trim().toLowerCase();
+      const key = String((args && args.key) || '').trim();
+      if (!key) {
+        return { ok: false, error: 'Template key is required.' };
+      }
+      const resetToDefault = Boolean(args && args.resetToDefault);
+
+      if (tplType === 'message' || tplType === 'messages') {
+        const row = db
+          .prepare(`SELECT template_key, label, text, default_text FROM bot_message_templates WHERE template_key = ?`)
+          .get(key) as any;
+        if (!row) {
+          return { ok: false, error: `Message template "${key}" not found.` };
+        }
+        const nextText = resetToDefault
+          ? String(row.default_text)
+          : String((args && args.text) || '').trim();
+        if (!nextText) {
+          return { ok: false, error: 'Provide non-empty text or set resetToDefault=true.' };
+        }
+        db.prepare(
+          `UPDATE bot_message_templates SET text = ?, updated_at = datetime('now') WHERE template_key = ?`
+        ).run(nextText.slice(0, 4000), key);
+        invalidateTemplateCache();
+        logActivityEvent({
+          actionType: 'template_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetId: key,
+          targetType: 'message_template',
+          details: `${resetToDefault ? 'Reset' : 'Updated'} message template "${key}" via /ai Agent`
+        });
+        return { ok: true, templateType: 'message', key, label: row.label, text: nextText };
+      }
+
+      if (tplType === 'button' || tplType === 'buttons') {
+        const row = db
+          .prepare(
+            `SELECT button_key, label, emoji, style, default_label, default_emoji, default_style
+             FROM bot_button_templates WHERE button_key = ?`
+          )
+          .get(key) as any;
+        if (!row) {
+          return { ok: false, error: `Button template "${key}" not found.` };
+        }
+        const nextLabel = resetToDefault
+          ? String(row.default_label)
+          : args && typeof args.label === 'string' && args.label.trim()
+            ? args.label.trim().slice(0, 64)
+            : String(row.label);
+        const nextEmoji = resetToDefault
+          ? String(row.default_emoji || '')
+          : args && typeof args.emoji === 'string'
+            ? args.emoji.trim().slice(0, 16)
+            : String(row.emoji || '');
+        const nextStyle = resetToDefault
+          ? sanitizeApButtonStyle(row.default_style)
+          : args && typeof args.style === 'string' && args.style.trim()
+            ? sanitizeApButtonStyle(args.style)
+            : sanitizeApButtonStyle(row.style);
+
+        db.prepare(
+          `UPDATE bot_button_templates
+           SET label = ?, emoji = ?, style = ?, updated_at = datetime('now')
+           WHERE button_key = ?`
+        ).run(nextLabel, nextEmoji, nextStyle, key);
+        invalidateTemplateCache();
+        logActivityEvent({
+          actionType: 'template_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetId: key,
+          targetType: 'button_template',
+          details: `${resetToDefault ? 'Reset' : 'Updated'} button template "${key}" via /ai Agent`
+        });
+        return {
+          ok: true,
+          templateType: 'button',
+          key,
+          label: nextLabel,
+          emoji: nextEmoji,
+          style: nextStyle
+        };
+      }
+
+      return { ok: false, error: 'templateType must be "message" or "button".' };
+    }
+
+    if (name === 'upsert_bot_emoji_mapping') {
+      const std = String((args && args.standardEmoji) || '').trim();
+      const cid = String((args && args.customEmojiId) || '').trim();
+      const fb = String((args && args.fallbackEmoji) || std).trim() || std;
+      if (!std) {
+        return { ok: false, error: 'standardEmoji is required.' };
+      }
+      if (!/^\d{5,30}$/.test(cid)) {
+        return { ok: false, error: 'customEmojiId must be 5 to 30 digits.' };
+      }
+      const key = normKey(std) || std;
+      db.prepare(
+        `INSERT INTO bot_emoji_mappings (standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at)
+         VALUES (?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(standard_emoji_key) DO UPDATE SET
+           standard_emoji = excluded.standard_emoji,
+           custom_emoji_id = excluded.custom_emoji_id,
+           fallback_emoji = excluded.fallback_emoji,
+           updated_at = datetime('now')`
+      ).run(key, std, cid, fb);
+      invalidateEmojiCache();
+      rebuildEmojiMemoryCache();
+      logActivityEvent({
+        actionType: 'emoji_updated',
+        actorId: userId,
+        actorRole: 'ai',
+        targetId: std,
+        targetType: 'bot_emoji',
+        details: `Updated bot emoji mapping ${std} -> ${cid} via /ai Agent`
+      });
+      return { ok: true, standardEmoji: std, customEmojiId: cid, fallbackEmoji: fb };
+    }
+
+    if (name === 'manage_post_emoji_mapping') {
+      const mode = String((args && args.mode) || '').trim().toLowerCase();
+      const std = String((args && args.standardEmoji) || '').trim();
+      const cid = String((args && args.customEmojiId) || '').trim();
+      if (!std) {
+        return { ok: false, error: 'standardEmoji is required.' };
+      }
+      if (mode === 'add') {
+        if (!/^\d{5,30}$/.test(cid)) {
+          return { ok: false, error: 'customEmojiId must be 5 to 30 digits.' };
+        }
+        const fb = String((args && args.fallbackEmoji) || std).trim() || std;
+        const prio = Number.isFinite(Number(args && args.priority)) ? Number(args.priority) : 0;
+        db.prepare(
+          `INSERT OR REPLACE INTO post_emoji_mappings (standard_emoji, custom_emoji_id, fallback_emoji, priority)
+           VALUES (?, ?, ?, ?)`
+        ).run(std, cid, fb, prio);
+        invalidateEmojiCache();
+        rebuildEmojiMemoryCache();
+        logActivityEvent({
+          actionType: 'emoji_updated',
+          actorId: userId,
+          actorRole: 'ai',
+          targetId: std,
+          targetType: 'post_emoji',
+          details: `Added post emoji mapping ${std} -> ${cid} via /ai Agent`
+        });
+        return { ok: true, mode: 'add', standardEmoji: std, customEmojiId: cid, fallbackEmoji: fb, priority: prio };
+      }
+      if (mode === 'delete' || mode === 'remove') {
+        const res = cid
+          ? db
+              .prepare(`DELETE FROM post_emoji_mappings WHERE standard_emoji = ? AND custom_emoji_id = ?`)
+              .run(std, cid)
+          : db.prepare(`DELETE FROM post_emoji_mappings WHERE standard_emoji = ?`).run(std);
+        if (Number(res.changes || 0) > 0) {
+          invalidateEmojiCache();
+          rebuildEmojiMemoryCache();
+          logActivityEvent({
+            actionType: 'emoji_updated',
+            actorId: userId,
+            actorRole: 'ai',
+            targetId: std,
+            targetType: 'post_emoji',
+            details: `Removed post emoji mapping for ${std} via /ai Agent`
+          });
+        }
+        return { ok: Number(res.changes || 0) > 0, mode: 'delete', removedCount: Number(res.changes || 0) };
+      }
+      return { ok: false, error: 'mode must be "add" or "delete".' };
+    }
+
+    if (name === 'send_bot_message') {
+      const rawChat = String((args && args.chatId) || '').trim();
+      const text = String((args && args.text) || '').trim();
+      if (!rawChat || !text) {
+        return { ok: false, error: 'Provide both chatId and non-empty message text.' };
+      }
+      if (!/^(?:-?\d+|@[A-Za-z0-9_]{3,})$/.test(rawChat)) {
+        return { ok: false, error: 'chatId must be a numeric Telegram ID or @username.' };
+      }
+      const rendered = renderBotText(text.slice(0, 4000));
+      const sentMsg: any = await sendWithStyleFallback(
+        (opts) => ctx.telegram.sendMessage(rawChat, rendered.text, opts),
+        rendered.entities.length ? { entities: rendered.entities } : {}
+      );
+      return {
+        ok: true,
+        chatId: rawChat,
+        messageId: sentMsg?.message_id || null
+      };
+    }
+
+    if (name === 'search_activity_logs') {
+      const res = searchActivityLogs({
+        query: args && typeof args.query === 'string' ? args.query : undefined,
+        actionType: args && typeof args.actionType === 'string' ? args.actionType : undefined,
+        actorRole: args && typeof args.actorRole === 'string' ? args.actorRole : undefined,
+        hoursBack: args && args.hoursBack !== undefined ? Number(args.hoursBack) : undefined,
+        daysBack: args && args.daysBack !== undefined ? Number(args.daysBack) : undefined,
+        limit: args && args.limit !== undefined ? Number(args.limit) : 30
+      });
+      return {
+        ok: true,
+        retentionDays: 7,
+        totalMatching: res.totalMatching,
+        summaryByAction: res.summaryByAction,
+        events: res.events
+      };
+    }
+
     return { ok: false, error: `Unknown tool: ${name}` };
   }
 
@@ -6966,22 +7966,28 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     session: { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> },
     audioInput: { mimeType: string; data: string } | null = null
   ): Promise<{ text: string; exited: boolean }> {
-    const ai = getGeminiAiClient();
-    if (!ai) {
+    if (!isAuthorizedAiAdmin(ctx, userId)) {
+      aiAgentSessions.delete(Number(userId));
       return {
-        text: '⚠️ GEMINI_API_KEY কনফিগার করা নেই। Settings > Secrets থেকে API key সেট করুন, অথবা "বন্ধ করো" লিখে বের হন।',
-        exited: false
+        text: '⛔ এই ফিচারটি শুধুমাত্র অনুমোদিত অ্যাডমিনের জন্য।',
+        exited: true
       };
     }
 
+    const adminAccess = getAdminAccess(userId);
+    const activePermsList = adminAccess.isSuper
+      ? ['ALL (Super Admin)']
+      : (Object.entries(adminAccess.permissions) as Array<[string, boolean]>)
+          .filter(([, allowed]) => Boolean(allowed))
+          .map(([permKey]) => permKey);
     const cfg = readAiInboxConfig();
     const combinedInstructions = composeAiInstructions(cfg.instructionItems || [], true);
     const systemInstruction = [
-      'You are the Admin AI Agent (/ai Mode) for this Telegram bot, assisting an authorized bot admin with full database and admin tool access.',
+      `You are the Admin AI Agent (/ai Mode) for this Telegram bot, assisting a verified bot admin (Role: ${adminAccess.isSuper ? 'Super Admin' : 'Admin'}, Permissions: ${activePermsList.join(', ') || 'none'}).`,
       'STRICT GUARDRAILS (HIGHEST PRIORITY):',
       '1. Strictly follow ALL Saved AI Instructions and memory points listed below (from More -> AI Management) along with the admin explicit request.',
-      '2. NEVER execute state-changing or destructive actions (banning/unbanning, modifying /ap, toggling Inbox AI, editing AI instructions, adding/removing Force Sub or channels/groups, deleting emoji mappings, or overwriting drafts) unless the admin explicitly asked for that action. Never alter or break anything on your own.',
-      '3. Always call the real tools to query database/bot state before answering questions about users, stats, channels/groups, Force Sub, /ap, emojis, or AI settings. NEVER fabricate counts, usernames, IDs, or tool results.',
+      '2. NEVER execute state-changing or destructive actions (banning/unbanning, modifying /ap, toggling Inbox AI, editing AI instructions, modifying templates/settings/emojis, adding/removing Force Sub or channels/groups, sending external messages, or overwriting drafts) unless the admin explicitly instructed that action. If a tool returns Permission denied, politely inform the admin which Admin Panel permission is missing.',
+      '3. Always call the real tools to query database/bot state AND 7-day activity logs (`search_activity_logs`) before answering questions about recent events, who joined/left/blocked, deleted posts, config changes, users, stats, channels/groups, Force Sub, /ap, templates, bot_settings, emojis, or AI settings. NEVER fabricate counts, usernames, IDs, or tool results, and NEVER reveal secrets, API keys, tokens, or passwords.',
       '4. Always ask for confirmation before overwriting an existing non-empty post draft or doing irreversible deletions.',
       '5. If the admin asks (by text or voice) to exit, cancel, stop, end, or close AI Mode / this chat (e.g., "exit", "cancel", "stop", "chat cancel koro", "বন্ধ করো", "এক্সিট করো"), call exit_ai_agent and confirm briefly.',
       '6. Match the admin language (Bangla, Banglish, or English) naturally and keep replies concise, clear, and well-structured.',
@@ -6991,96 +7997,42 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     ].join('\n');
 
     const cleanPrompt = String(userPrompt || '').trim();
-    const effectiveText =
-      cleanPrompt ||
-      (audioInput
-        ? 'Listen carefully to this voice/audio message from the admin (it may be in Bangla, Banglish, or English). Understand what they said, execute any requested admin tool action or query, call exit_ai_agent if they asked to exit/cancel/stop AI Mode, and reply concisely in their language.'
-        : '');
-    const currentParts = buildGeminiAudioTextParts(effectiveText, audioInput);
+    const agentRes = await runMultiProviderAgentTurn({
+      systemInstruction,
+      history: session.history,
+      userPrompt: cleanPrompt,
+      audioInput,
+      toolDeclarations: aiAgentToolDeclarations,
+      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args)
+    });
 
-    const contents: any[] = [
-      ...session.history.slice(-10).map((turn) => ({
-        role: turn.role,
-        parts: [{ text: turn.text }]
-      })),
-      { role: 'user', parts: currentParts }
-    ];
+    if (agentRes.exited) {
+      aiAgentSessions.delete(Number(userId));
+      return {
+        text: AI_MODE_CLOSED_TEXT,
+        exited: true
+      };
+    }
 
-    try {
-      let finalReply = '';
-      let exited = false;
-      for (let step = 0; step < 6; step++) {
-        const response: any = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents,
-          config: {
-            systemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            tools: [{ functionDeclarations: aiAgentToolDeclarations }]
-          }
-        });
+    let finalReply = agentRes.text;
+    if (!finalReply) {
+      finalReply = '⚠️ AI Mode থেকে কোনো উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন অথবা "বন্ধ করো" লিখে বের হন।';
+    }
 
-        const functionCalls = response.functionCalls;
-        const previousContent = response.candidates && response.candidates[0] && response.candidates[0].content;
-
-        if (functionCalls && functionCalls.length > 0 && previousContent) {
-          contents.push(previousContent);
-          const fnResponses = [];
-          for (const fc of functionCalls) {
-            let resultObj: any;
-            try {
-              resultObj = await executeAdminAiTool(ctx, userId, String(fc.name || ''), fc.args || {});
-            } catch (toolErr: any) {
-              resultObj = { ok: false, error: String(toolErr?.message || toolErr || 'Tool failed') };
-            }
-            if (resultObj && resultObj.shouldExitAgent) {
-              exited = true;
-            }
-            fnResponses.push({
-              functionResponse: {
-                id: fc.id,
-                name: fc.name,
-                response: { result: resultObj }
-              }
-            });
-          }
-          contents.push({ role: 'user', parts: fnResponses });
-          continue;
-        }
-
-        finalReply = String(response.text || '').trim();
-        break;
-      }
-
-      if (exited) {
-        aiAgentSessions.delete(Number(userId));
-        return {
-          text: AI_MODE_CLOSED_TEXT,
-          exited: true
-        };
-      }
-
-      if (!finalReply) {
-        finalReply = '⚠️ AI Mode থেকে কোনো উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন অথবা "বন্ধ করো" লিখে বের হন।';
-      }
-
-      const trimmedReply = finalReply.length > 3800 ? `${finalReply.slice(0, 3797)}...` : finalReply;
-      const historyUserEntry = audioInput
-        ? cleanPrompt
-          ? `[Voice + caption]: ${cleanPrompt}`
-          : '[Admin sent a voice/audio message]'
-        : cleanPrompt;
+    const trimmedReply = finalReply.length > 3800 ? `${finalReply.slice(0, 3797)}...` : finalReply;
+    const historyUserEntry = audioInput
+      ? cleanPrompt
+        ? `[Voice + caption]: ${cleanPrompt}`
+        : '[Admin sent a voice/audio message]'
+      : cleanPrompt;
+    if (!agentRes.allFailed) {
       session.history = [
         ...session.history,
         { role: 'user' as const, text: historyUserEntry },
         { role: 'model' as const, text: trimmedReply }
       ].slice(-12);
-      return { text: trimmedReply, exited: false };
-    } catch (err: any) {
-      const msg = String(err?.message || err || 'Unknown Gemini error').slice(0, 180);
-      console.warn('[AI AGENT] Gemini execution failed:', msg);
-      return { text: `⚠️ AI Agent সাময়িকভাবে কাজ করেনি: ${msg}`, exited: false };
     }
+    return { text: trimmedReply, exited: false };
   }
 
   async function generateAiInboxReply(params: {
@@ -7090,102 +8042,51 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     history: Array<{ role: 'user' | 'assistant'; text: string }>;
     instructions: string;
     fallbackMessage: string;
-  }): Promise<{ text: string; usedFallback: boolean }> {
-    const ai = getGeminiAiClient();
-    if (!ai) {
-      return { text: params.fallbackMessage, usedFallback: true };
-    }
-
-    const recentTurns = params.history.slice(-4);
-    const historyBlock = recentTurns.length
-      ? recentTurns
-          .map((turn) => {
-            const snippet = turn.text.length > 240 ? `${turn.text.slice(0, 237)}...` : turn.text;
-            return `${turn.role === 'user' ? params.senderName : 'You'}: ${snippet}`;
-          })
-          .join('\n')
-      : '';
-
-    const cleanMsg = String(params.messageText || '').trim();
-    const hasAudio = Boolean(params.audioInput && params.audioInput.data);
-    const incomingDescription = hasAudio
-      ? cleanMsg
-        ? `Voice from ${params.senderName} (caption: ${cleanMsg}). Listen and reply directly:`
-        : `Voice from ${params.senderName} (Bangla/Banglish/English). Listen and reply directly:`
-      : `${params.senderName}: ${cleanMsg}`;
-
-    const promptText = historyBlock
-      ? `Context:\n${historyBlock}\n\n${incomingDescription}`
-      : incomingDescription;
-
-    const userParts = buildGeminiAudioTextParts(promptText, params.audioInput || null);
-
-    const strictSystemInstruction = [
-      'Follow ALL saved rules below when replying on behalf of the inbox owner. Keep replies concise, natural, and direct.',
-      params.instructions
-    ].join('\n\n');
-
-    const callFastModel = async (useFallbackModel = false) => {
-      return ai.models.generateContent({
-        model: useFallbackModel ? 'gemini-4-hydrogen' : 'gemini-2.5-flash',
-        contents: [{ role: 'user', parts: userParts }],
-        config: {
-          systemInstruction: strictSystemInstruction,
-          thinkingConfig: useFallbackModel
-            ? { thinkingLevel: ThinkingLevel.LOW }
-            : { thinkingBudget: 0 }
-        }
-      });
+  }): Promise<{ text: string; silentSkip: boolean; providerUsed: string | null }> {
+    const res = await runMultiProviderInboxReply({
+      senderName: params.senderName,
+      messageText: params.messageText,
+      audioInput: params.audioInput,
+      history: params.history,
+      instructions: params.instructions
+    });
+    return {
+      text: res.text,
+      silentSkip: res.silentSkip,
+      providerUsed: res.providerUsed
     };
-
-    try {
-      let response = await callFastModel(false).catch(async (err: any) => {
-        const msg = String(err?.message || '');
-        if (/not found|404|unsupported|invalid model/i.test(msg)) {
-          return callFastModel(true);
-        }
-        await new Promise((r) => setTimeout(r, 200));
-        return callFastModel(false);
-      });
-      const out = String(response.text || '').trim();
-      if (out) {
-        return {
-          text: out.length > 3800 ? `${out.slice(0, 3797)}...` : out,
-          usedFallback: false
-        };
-      }
-    } catch (err: any) {
-      runInBackground(() => {
-        console.warn('[AI INBOX] Gemini generation failed:', err?.message || err);
-      });
-    }
-    return { text: params.fallbackMessage, usedFallback: true };
   }
 
   function buildAiInboxPanelData() {
     const cfg = readAiInboxConfig();
+    const pause = getOwnerPauseState();
+    const quota = getAiQuotaPauseState();
+    const providerSummary = buildProviderSafeStatusSummary();
     const activeConns = Object.values(cfg.connections || {}).filter(
-      (c) => c && c.isEnabled && isEnvAdmin(c.userId)
-    );
-    const hasKey = Boolean(
-      (process.env.GEMINI_API_KEY || '').trim() &&
-        (process.env.GEMINI_API_KEY || '').trim() !== 'MY_GEMINI_API_KEY'
+      (c) => c && c.isEnabled && isAuthorizedAdmin(c.userId, 'admins')
     );
     const items = cfg.instructionItems || [];
     const activeCount = items.filter((it) => it && it.enabled).length;
     const promptPreview = formatAiRulesListPreview(items, 500);
 
+    const engineLabel = !providerSummary.hasAnyKey
+      ? '⚠️ API Key নেই'
+      : quota.paused
+        ? `⏸️ Quota Paused (~${Math.max(1, Math.ceil(quota.remainingSeconds / 60))}m)`
+        : `✅ ${providerSummary.primaryLabel} (${providerSummary.availableCount}/${providerSummary.totalConfiguredCount} active)`;
+
     const lines = [
       '🤖 Telegram Business AI Inbox',
       '',
       `• অবস্থা: ${cfg.enabled ? '🟢 চালু (ON)' : '🔴 বন্ধ (OFF)'}`,
+      `• Owner Presence: ${formatOwnerPauseLabel(pause)}`,
       `• সংযুক্ত Business অ্যাকাউন্ট: ${activeConns.length}টি`,
-      `• AI ইঞ্জিন: ${hasKey ? '✅ Gemini Active (gemini-2.5-flash Fast)' : '⚠️ API Key নেই (Fallback সক্রিয়)'}`,
+      `• AI ইঞ্জিন: ${engineLabel}`,
       `• সংরক্ষিত রুলস: ${activeCount}টি সক্রিয় / ${items.length}টি মোট`,
       '',
       promptPreview,
       '',
-      'কমান্ড শর্টকাট: /aiinbox on | off | add <text> | prompt <text> | clear | reset'
+      'কমান্ড: /aiinbox on | off | online | offline | auto | add <text> | clear | reset'
     ];
 
     const keyboard = {
@@ -7196,6 +8097,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
               text: toDarkBold(cfg.enabled ? '🔴 Turn Off' : '🟢 Turn On'),
               callback_data: 'aiinbox:toggle',
               style: cfg.enabled ? 'danger' : 'success'
+            })
+          ],
+          [
+            applyMappedEmojiToButton({
+              text: toDarkBold(
+                pause.manualStatus === 'online' ? '🟢 Owner Auto Mode' : '⏸️ Owner Online Pause'
+              ),
+              callback_data: 'aiinbox:owner_mode',
+              style: pause.manualStatus === 'online' ? 'success' : 'primary'
             })
           ],
           [
@@ -7246,7 +8156,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const ownerId = Number(conn.user?.id || 0);
       if (!cid || !ownerId) return true;
 
-      if (!isEnvAdmin(ownerId)) {
+      if (!isAuthorizedAdmin(ownerId, 'admins')) {
         removeBusinessConnection(cid);
         console.warn(`[AI INBOX] Ignored unauthorized business_connection from user ${ownerId}`);
         return true;
@@ -7260,6 +8170,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         userChatId: Number(conn.user_chat_id || ownerId),
         canReply,
         isEnabled
+      });
+      logActivityEvent({
+        actorRole: 'owner',
+        actorId: String(ownerId),
+        actorName: getUserDisplayName(conn.user),
+        actionType: isEnabled ? 'business_connected' : 'business_disconnected',
+        targetType: 'business_connection',
+        targetId: cid,
+        details: `Business connection ${isEnabled ? 'enabled' : 'disabled'} for owner ${ownerId}`
       });
       return true;
     }
@@ -7278,8 +8197,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (me?.id && senderId && Number(me.id) === senderId) return true;
 
     let cfg = readAiInboxConfig();
-    if (!cfg.enabled) return true;
-
     let conn = cfg.connections[businessConnectionId];
     if (!conn) {
       try {
@@ -7287,7 +8204,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           business_connection_id: businessConnectionId
         });
         const fetchedOwnerId = Number(fetched?.user?.id || 0);
-        if (fetched && isEnvAdmin(fetchedOwnerId)) {
+        if (fetched && isAuthorizedAdmin(fetchedOwnerId, 'admins')) {
           cfg = upsertBusinessConnection({
             id: businessConnectionId,
             userId: fetchedOwnerId,
@@ -7302,11 +8219,20 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
     }
 
-    if (!conn || !isEnvAdmin(conn.userId) || !conn.isEnabled || conn.canReply === false) {
+    if (!conn || !isAuthorizedAdmin(conn.userId, 'admins') || !conn.isEnabled || conn.canReply === false) {
       return true;
     }
 
+    // Owner outgoing message in Business chat -> immediately & silently pause Inbox AI auto-replies!
     if (senderId && senderId === Number(conn.userId) && Number(chatId) !== Number(conn.userId)) {
+      recordOwnerBusinessActivity(conn.userId, String(chatId));
+      return true;
+    }
+
+    if (!cfg.enabled) return true;
+
+    // Silent skip if owner is currently online / auto-paused OR all AI providers exhausted quota
+    if (getOwnerPauseState().paused || getAiQuotaPauseState().paused) {
       return true;
     }
 
@@ -7334,16 +8260,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const task = prevQueue
       .catch(() => {})
       .then(async () => {
-        ctx.telegram
-          .callApi('sendChatAction', {
-            chat_id: chatId,
-            action: 'typing',
-            business_connection_id: businessConnectionId
-          })
-          .catch(() => {});
-
         const activeCfg = readAiInboxConfig();
         if (!activeCfg.enabled) return;
+        if (getOwnerPauseState().paused || getAiQuotaPauseState().paused) return;
 
         let audioInput: { mimeType: string; data: string } | null = null;
         if (voiceOrAudio) {
@@ -7361,20 +8280,34 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           }
         }
 
-        const history = aiInboxHistory.get(convKey) || [];
-        const generated =
-          voiceOrAudio && !audioInput && !rawText
-            ? { text: activeCfg.fallbackMessage, usedFallback: true }
-            : await generateAiInboxReply({
-                senderName,
-                messageText: rawText,
-                audioInput,
-                history,
-                instructions: composeAiInstructions(activeCfg.instructionItems || [], true),
-                fallbackMessage: activeCfg.fallbackMessage
-              });
+        if (voiceOrAudio && !audioInput && !rawText) {
+          return;
+        }
 
-        const replyText = generated.text || activeCfg.fallbackMessage;
+        ctx.telegram
+          .callApi('sendChatAction', {
+            chat_id: chatId,
+            action: 'typing',
+            business_connection_id: businessConnectionId
+          })
+          .catch(() => {});
+
+        const history = aiInboxHistory.get(convKey) || [];
+        const generated = await generateAiInboxReply({
+          senderName,
+          messageText: rawText,
+          audioInput,
+          history,
+          instructions: composeAiInstructions(activeCfg.instructionItems || [], true),
+          fallbackMessage: activeCfg.fallbackMessage
+        });
+
+        // Re-check owner pause state right before sending & silently skip if quota exhausted/all failed
+        if (generated.silentSkip || !generated.text || getOwnerPauseState().paused) {
+          return;
+        }
+
+        const replyText = generated.text;
         try {
           await ctx.telegram.callApi('sendMessage', {
             chat_id: chatId,
@@ -7407,6 +8340,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             const oldest = aiInboxHistory.keys().next().value;
             if (oldest) aiInboxHistory.delete(oldest);
           }
+
+          logActivityEvent({
+            actorRole: 'ai',
+            actorName: generated.providerUsed || 'AI Inbox',
+            actionType: 'ai_inbox_replied',
+            targetType: 'business_chat',
+            targetId: String(chatId),
+            targetName: senderName,
+            details: `Replied to ${senderName} via ${generated.providerUsed || 'AI'}${audioInput ? ' (voice)' : ''}`
+          });
         });
       })
       .catch((err: any) => {
@@ -7443,7 +8386,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return;
     }
 
-    if (isEnvAdmin(userId)) {
+    if (isAuthorizedAdmin(userId)) {
       return next();
     }
 
@@ -7464,11 +8407,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const chatId = ctx.chat?.id;
     if (!userId || !chatId) return;
 
-    if (!isEnvAdmin(userId)) {
+    if (!isAuthorizedAdmin(userId, 'admins')) {
       const denied = await sendApSetupMessage(
         ctx,
         chatId,
-        '⛔ এই কমান্ডটি শুধুমাত্র অ্যাডমিনের জন্য।',
+        '⛔ এই কমান্ডটি ব্যবহারের অনুমতি আপনার নেই।',
         buildMainKeyboard()
       );
       deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
@@ -7487,8 +8430,54 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (/^on$/i.test(rawArgs)) {
       saveAiInboxConfig({ enabled: true });
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'ai_config_updated',
+        targetType: 'business_inbox',
+        details: 'Inbox AI turned ON via /aiinbox command'
+      });
     } else if (/^off$/i.test(rawArgs)) {
       saveAiInboxConfig({ enabled: false });
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'ai_config_updated',
+        targetType: 'business_inbox',
+        details: 'Inbox AI turned OFF via /aiinbox command'
+      });
+    } else if (/^(online|pause)$/i.test(rawArgs)) {
+      setOwnerPresenceConfig({ manualStatus: 'online' });
+      logActivityEvent({
+        actorRole: 'owner',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'owner_online_paused',
+        targetType: 'business_inbox',
+        details: 'Owner presence manually set to Online (Paused) via /aiinbox command'
+      });
+    } else if (/^(offline|resume)$/i.test(rawArgs)) {
+      setOwnerPresenceConfig({ manualStatus: 'offline' });
+      logActivityEvent({
+        actorRole: 'owner',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'owner_offline_resumed',
+        targetType: 'business_inbox',
+        details: 'Owner presence manually set to Offline (Active) via /aiinbox command'
+      });
+    } else if (/^auto$/i.test(rawArgs)) {
+      setOwnerPresenceConfig({ manualStatus: 'auto' });
+      logActivityEvent({
+        actorRole: 'owner',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'owner_presence_updated',
+        targetType: 'business_inbox',
+        details: 'Owner presence set to Auto detection via /aiinbox command'
+      });
     } else if (/^reset$/i.test(rawArgs)) {
       resetAiInstructionItems();
     } else if (/^clear$/i.test(rawArgs)) {
@@ -7516,7 +8505,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const chatId = ctx.chat?.id;
     if (!userId || !chatId) return;
 
-    if (!isEnvAdmin(userId)) {
+    if (!isAuthorizedAiAdmin(ctx, userId)) {
+      aiAgentSessions.delete(Number(userId));
       const denied = await sendApSetupMessage(
         ctx,
         chatId,
@@ -7582,7 +8572,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const chatId = ctx.chat?.id;
     if (!userId || !chatId) return;
 
-    if (!isEnvAdmin(userId)) {
+    if (!isAuthorizedAdmin(userId)) {
       const denied = await sendApSetupMessage(
         ctx,
         chatId,
@@ -7613,11 +8603,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const chatId = ctx.chat?.id;
     if (!userId || !chatId) return;
 
-    if (!isEnvAdmin(userId)) {
+    if (!isAuthorizedAdmin(userId, ['templates', 'admins'])) {
       const denied = await sendApSetupMessage(
         ctx,
         chatId,
-        '⛔ এই কমান্ডটি শুধুমাত্র অ্যাডমিনের জন্য।',
+        '⛔ এই কমান্ডটি ব্যবহারের অনুমতি আপনার নেই।',
         buildMainKeyboard()
       );
       deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
@@ -7708,7 +8698,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   bot.command('admin', async (ctx: any) => {
     const userId = ctx.from.id;
-    if (!isEnvAdmin(userId)) return;
+    if (!isAuthorizedAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
     apSetupSessions.delete(Number(userId));
     aiInstructionEditOrigin.delete(Number(userId));
@@ -7721,8 +8711,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   bot.command('emoji', async (ctx: any) => {
     const userId = ctx.from.id;
-    if (!isEnvAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
+    if (!isAuthorizedAdmin(userId)) return;
+    if (!isAuthorizedAdmin(userId, 'emoji')) {
+      const denied = await sendPanelMessage(ctx, userId, '⛔ এই ফিচারটি ব্যবহারের অনুমতি আপনার নেই।', buildMainKeyboard());
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return denied;
+    }
     apSetupSessions.delete(Number(userId));
     aiInstructionEditOrigin.delete(Number(userId));
     aiAgentSessions.delete(Number(userId));
@@ -7749,8 +8744,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   bot.command('emojilist', async (ctx: any) => {
     const userId = ctx.from.id;
-    if (!isEnvAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
+    if (!isAuthorizedAdmin(userId)) return;
+    if (!isAuthorizedAdmin(userId, 'emoji')) {
+      const denied = await sendPanelMessage(ctx, userId, '⛔ এই ফিচারটি ব্যবহারের অনুমতি আপনার নেই।', buildMainKeyboard());
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return denied;
+    }
     const rows = db
       .prepare(`SELECT standard_emoji, custom_emoji_id FROM bot_emoji_mappings ORDER BY updated_at DESC`)
       .all();
@@ -7768,8 +8768,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   bot.command('delemoji', async (ctx: any) => {
     const userId = ctx.from.id;
-    if (!isEnvAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
+    if (!isAuthorizedAdmin(userId)) return;
+    if (!isAuthorizedAdmin(userId, 'emoji')) {
+      const denied = await sendPanelMessage(ctx, userId, '⛔ এই ফিচারটি ব্যবহারের অনুমতি আপনার নেই।', buildMainKeyboard());
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return denied;
+    }
     const parts = (ctx.message.text || '').trim().split(/\s+/).slice(1);
     let res;
     if (!parts[0]) {
@@ -7791,8 +8796,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   bot.command('connect', async (ctx: any) => {
     const userId = ctx.from.id;
-    if (!isEnvAdmin(userId)) return;
     const msgChatId = ctx.chat && ctx.chat.id;
+    if (!isAuthorizedAdmin(userId)) return;
+    if (!isAuthorizedAdmin(userId, 'force_sub')) {
+      const denied = await sendPanelMessage(ctx, userId, '⛔ এই ফিচারটি ব্যবহারের অনুমতি আপনার নেই।', buildMainKeyboard());
+      deleteMsgBackground(ctx, msgChatId, ctx.message && ctx.message.message_id);
+      return denied;
+    }
     const parts = (ctx.message.text || '').trim().split(/\s+/).slice(1);
     const firstArg = parts[0] || '';
     const secondArg = parts[1] || '';
@@ -7848,8 +8858,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   bot.command('disconnect', async (ctx: any) => {
     const userId = ctx.from.id;
-    if (!isEnvAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
+    if (!isAuthorizedAdmin(userId)) return;
+    if (!isAuthorizedAdmin(userId, 'force_sub')) {
+      const denied = await sendPanelMessage(ctx, userId, '⛔ এই ফিচারটি ব্যবহারের অনুমতি আপনার নেই।', buildMainKeyboard());
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return denied;
+    }
     const parts = (ctx.message.text || '').trim().split(/\s+/).slice(1);
     const targetRaw = (parts[0] || '').trim();
 
@@ -7916,8 +8931,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   bot.command('addemoji', async (ctx: any) => {
     const userId = ctx.from.id;
-    if (!isEnvAdmin(userId)) return;
     const chatId = ctx.chat && ctx.chat.id;
+    if (!isAuthorizedAdmin(userId)) return;
+    if (!isAuthorizedAdmin(userId, 'emoji')) {
+      const denied = await sendPanelMessage(ctx, userId, '⛔ এই ফিচারটি ব্যবহারের অনুমতি আপনার নেই।', buildMainKeyboard());
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return denied;
+    }
     apSetupSessions.delete(Number(userId));
     aiInstructionEditOrigin.delete(Number(userId));
     aiAgentSessions.delete(Number(userId));
@@ -7991,7 +9011,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return next();
 
     if (data.startsWith('aiinbox:')) {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       await ctx.answerCbQuery().catch(() => {});
       const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
       const cbMsgId = ctx.callbackQuery?.message?.message_id;
@@ -8012,6 +9032,31 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         aiInstructionEditOrigin.delete(Number(userId));
         const cur = readAiInboxConfig();
         saveAiInboxConfig({ enabled: !cur.enabled });
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'ai_config_updated',
+          targetType: 'business_inbox',
+          details: `Inbox AI turned ${!cur.enabled ? 'ON' : 'OFF'} from bot panel`
+        });
+        const panel = buildAiInboxPanelData();
+        return sendApSetupMessage(ctx, cbChatId, panel.text, panel.keyboard);
+      }
+
+      if (data === 'aiinbox:owner_mode') {
+        aiInstructionEditOrigin.delete(Number(userId));
+        const curPause = getOwnerPauseState();
+        const nextStatus = curPause.manualStatus === 'online' ? 'auto' : 'online';
+        setOwnerPresenceConfig({ manualStatus: nextStatus });
+        logActivityEvent({
+          actorRole: 'owner',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: nextStatus === 'online' ? 'owner_online_paused' : 'owner_presence_updated',
+          targetType: 'business_inbox',
+          details: `Owner presence toggled to ${nextStatus} from /aiinbox panel`
+        });
         const panel = buildAiInboxPanelData();
         return sendApSetupMessage(ctx, cbChatId, panel.text, panel.keyboard);
       }
@@ -8067,6 +9112,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'ap:cancel') {
+      if (!isAuthorizedAdmin(userId, ['templates', 'admins'])) return ctx.answerCbQuery().catch(() => {});
       await ctx.answerCbQuery().catch(() => {});
       apSetupSessions.delete(Number(userId));
       const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
@@ -8087,7 +9133,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       data === 'ap:back_label' ||
       data === 'ap:back_color'
     ) {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, ['templates', 'admins'])) return ctx.answerCbQuery().catch(() => {});
       await ctx.answerCbQuery().catch(() => {});
       const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
       const session = apSetupSessions.get(Number(userId));
@@ -8126,7 +9172,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data.startsWith('ap:pick_color:')) {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, ['templates', 'admins'])) return ctx.answerCbQuery().catch(() => {});
       await ctx.answerCbQuery().catch(() => {});
       const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
       const session = apSetupSessions.get(Number(userId));
@@ -8140,7 +9186,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data.startsWith('ap:pick_mode:')) {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, ['templates', 'admins'])) return ctx.answerCbQuery().catch(() => {});
       await ctx.answerCbQuery().catch(() => {});
       const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
       const session = apSetupSessions.get(Number(userId));
@@ -8162,6 +9208,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         buttonStyle: session.buttonStyle,
         openMode: session.openMode,
         updatedBy: userId
+      });
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'ap_config_updated',
+        targetType: 'ap_config',
+        targetName: saved.buttonText,
+        details: `/ap link updated via /addlink (${saved.openMode}, style: ${saved.buttonStyle})`,
+        metadata: { url: saved.url, buttonStyle: saved.buttonStyle, openMode: saved.openMode }
       });
       apSetupSessions.delete(Number(userId));
       return sendApSavedConfirmation(ctx, cbChatId, saved, hadExisting);
@@ -8189,7 +9245,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:dash') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiInstructionEditOrigin.delete(Number(userId));
       saveDraft(userId, { step: 'idle', pending_bot_emoji: null });
@@ -8197,30 +9253,56 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:more') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiInstructionEditOrigin.delete(Number(userId));
       return openAdminMoreMenu(ctx, userId);
     }
 
     if (data === 'admin:ai_manage') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiInstructionEditOrigin.delete(Number(userId));
       return openAdminAiManageMenu(ctx, userId);
     }
 
     if (data === 'admin:ai_toggle') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiInstructionEditOrigin.delete(Number(userId));
       const cur = readAiInboxConfig();
       saveAiInboxConfig({ enabled: !cur.enabled });
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'ai_config_updated',
+        targetType: 'business_inbox',
+        details: `Inbox AI turned ${!cur.enabled ? 'ON' : 'OFF'} from Admin Menu`
+      });
+      return openAdminAiManageMenu(ctx, userId);
+    }
+
+    if (data === 'admin:ai_owner_mode') {
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
+      ctx.answerCbQuery().catch(() => {});
+      aiInstructionEditOrigin.delete(Number(userId));
+      const curPause = getOwnerPauseState();
+      const nextStatus = curPause.manualStatus === 'online' ? 'auto' : 'online';
+      setOwnerPresenceConfig({ manualStatus: nextStatus });
+      logActivityEvent({
+        actorRole: 'owner',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: nextStatus === 'online' ? 'owner_online_paused' : 'owner_presence_updated',
+        targetType: 'business_inbox',
+        details: `Owner presence toggled to ${nextStatus} from Admin Menu`
+      });
       return openAdminAiManageMenu(ctx, userId);
     }
 
     if (data === 'admin:ai_add_instruction') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiAgentSessions.delete(Number(userId));
       aiInstructionEditOrigin.set(Number(userId), 'admin_ai_manage_add');
@@ -8244,7 +9326,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:ai_edit_instruction') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiAgentSessions.delete(Number(userId));
       aiInstructionEditOrigin.set(Number(userId), 'admin_ai_manage');
@@ -8269,7 +9351,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:ai_clear_instruction') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiInstructionEditOrigin.delete(Number(userId));
       clearAiInstructionItems();
@@ -8277,7 +9359,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:ai_reset_instruction') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiInstructionEditOrigin.delete(Number(userId));
       const cur = readAiInboxConfig();
@@ -8312,7 +9394,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:ai_reset_confirm') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiInstructionEditOrigin.delete(Number(userId));
       resetAiInstructionItems();
@@ -8320,7 +9402,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:ai_start_agent') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiInstructionEditOrigin.delete(Number(userId));
       apSetupSessions.delete(Number(userId));
@@ -8342,7 +9424,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:ai_exit_agent') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiAgentSessions.delete(Number(userId));
       const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
@@ -8358,7 +9440,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:ai_open_draft') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       aiAgentSessions.delete(Number(userId));
       const cur = getOrCreateDraft(userId);
@@ -8373,40 +9455,49 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'admin:fsub') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'force_sub')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       return openAdminForceSubMenu(ctx, userId);
     }
 
     if (data.startsWith('admin:fsub_rm:')) {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'force_sub')) return ctx.answerCbQuery().catch(() => {});
       const targetChatId = decodeURIComponent(data.replace('admin:fsub_rm:', ''));
       db.prepare(`DELETE FROM force_sub_chats WHERE chat_id = ?`).run(String(targetChatId));
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'force_sub_removed',
+        targetType: 'force_sub',
+        targetId: String(targetChatId),
+        details: `Removed Force Sub channel/group ${targetChatId} from bot panel`
+      });
       ctx.answerCbQuery().catch(() => {});
       return openAdminForceSubMenu(ctx, userId);
     }
 
     if (data === 'admin:users') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'users')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       return openAllUsersList(ctx, userId);
     }
 
     if (data.startsWith('admin:user_profile:')) {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'users')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       const targetUid = Number(data.replace('admin:user_profile:', ''));
       return openUserProfileView(ctx, userId, targetUid);
     }
 
     if (data === 'admin:edit_bot_emoji') {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'emoji')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       return openEditBotEmojiMenu(ctx, userId);
     }
 
     if (data.startsWith('admin:pick_emoji:')) {
-      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      if (!isAuthorizedAdmin(userId, 'emoji')) return ctx.answerCbQuery().catch(() => {});
       ctx.answerCbQuery().catch(() => {});
       const encodedKey = data.replace('admin:pick_emoji:', '');
       const key = decodeURIComponent(encodedKey);
@@ -8440,6 +9531,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return;
       }
       removeUserTarget(userId, rowId);
+      logActivityEvent({
+        actorRole: isAuthorizedAdmin(userId) ? 'admin' : 'user',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'target_removed',
+        targetType: String(existing.chat_type || 'channel'),
+        targetId: String(existing.chat_id),
+        targetName: String(existing.title || existing.chat_id),
+        details: `Removed target ${existing.title || existing.chat_id}`
+      });
       ctx.answerCbQuery().catch(() => {});
       const cbMsg = ctx.callbackQuery.message;
       const res = await openMyChannelsMenu(ctx, userId, true);
@@ -8887,6 +9988,17 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         VALUES (?, ?, ?, ?, ?, datetime('now'))
       `).run(Number(userId), pickedChatId, expectedType, title, username);
 
+      logActivityEvent({
+        actorRole: isAuthorizedAdmin(userId) ? 'admin' : 'user',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'target_added',
+        targetType: expectedType,
+        targetId: String(pickedChatId),
+        targetName: String(title),
+        details: `Connected ${expectedType}: ${title} (${pickedChatId})`
+      });
+
       const res = await sendPanelMessage(
         ctx,
         userId,
@@ -8903,7 +10015,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const editOrigin = aiInstructionEditOrigin.get(Number(userId));
     if (editOrigin) {
-      if (!isEnvAdmin(userId)) {
+      if (!isAuthorizedAdmin(userId, 'admins')) {
         aiInstructionEditOrigin.delete(Number(userId));
       } else {
         const rawPrompt = (msg.text || msg.caption || '').trim();
@@ -8969,8 +10081,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const aiAgentSession = aiAgentSessions.get(Number(userId));
     if (aiAgentSession && aiAgentSession.active) {
-      if (!isEnvAdmin(userId)) {
+      if (!isAuthorizedAiAdmin(ctx, userId)) {
         aiAgentSessions.delete(Number(userId));
+        const denied = await sendApSetupMessage(
+          ctx,
+          chatId,
+          '⛔ এই ফিচারটি শুধুমাত্র অনুমোদিত অ্যাডমিনের জন্য।',
+          buildMainKeyboard()
+        );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return denied;
       } else {
         const rawAgentText = (msg.text || msg.caption || '').trim();
         const voiceOrAudio = msg.voice || msg.audio || null;
@@ -9037,7 +10157,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const apSession = apSetupSessions.get(Number(userId));
     if (apSession) {
-      if (!isEnvAdmin(userId)) {
+      if (!isAuthorizedAdmin(userId, ['templates', 'admins'])) {
         apSetupSessions.delete(Number(userId));
       } else {
         const rawInput = (msg.text || msg.caption || '').trim();
@@ -9249,6 +10369,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (draft.step === 'emoji_loop_target' || draft.step === 'emoji_loop_id') {
+      if (!isAuthorizedAdmin(userId, 'emoji')) {
+        saveDraft(userId, { step: 'idle', pending_bot_emoji: null });
+        return;
+      }
       const txt = (msg.text || '').trim();
 
       if (/^\/cancel(\s|$)/i.test(txt)) {
@@ -9361,6 +10485,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (draft.step === 'await_edit_bot_emoji_id') {
+      if (!isAuthorizedAdmin(userId, 'emoji')) {
+        saveDraft(userId, { step: 'idle', pending_bot_emoji: null });
+        return;
+      }
       const txt = (msg.text || '').trim();
       const entities = msg.entities || [];
       const customEnt = entities.find((e: any) => e.type === 'custom_emoji' && e.custom_emoji_id);
@@ -9423,6 +10551,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (
       draft.step === 'idle' &&
       incomingText &&
+      isAuthorizedAdmin(userId, 'force_sub') &&
       /^(?:https?:\/\/)?t\.me\/(?:c\/\d+\/\d+|\+[^\s]+|joinchat\/[^\s]+|[A-Za-z0-9_]{3,}(?:\/\d+)?)$/i.test(
         incomingText
       )
@@ -9449,6 +10578,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (draft.step === 'adding_emojis') {
+      if (!isAuthorizedAdmin(userId, 'emoji')) {
+        saveDraft(userId, { step: 'idle', pending_bot_emoji: null });
+        return;
+      }
       const result = await importEmojisFromMessage(ctx, msg);
       if (!result.hadCustom) {
         const res = await sendPanelMessage(
@@ -9897,6 +11030,7 @@ export async function startTelegramBot(): Promise<Telegraf | null> {
     'callback_query',
     'chat_join_request',
     'chat_member',
+    'my_chat_member',
     'business_connection',
     'business_message',
     'edited_business_message'

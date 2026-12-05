@@ -9,6 +9,8 @@ import {
   BOT_START_TIME,
   ADMIN_IDS,
   isEnvAdmin,
+  getAdminAccess,
+  isAuthorizedAdmin,
   normKey,
   invalidateEmojiCache,
   rebuildEmojiMemoryCache,
@@ -35,10 +37,23 @@ import {
   normalizeAndValidateApUrl,
   sanitizeApButtonStyle,
   sanitizeApOpenMode,
+  getSafeAiProviders,
+  upsertAiProviderConfig,
+  deleteAiProviderConfig,
+  reorderAiProvidersConfig,
+  clearAllAiCooldowns,
+  getEnvAiFallbackAvailability,
+  getOwnerPauseState,
+  setOwnerPresenceConfig,
+  getAiQuotaPauseState,
+  logActivityEvent,
+  searchActivityLogs,
+  XKIRO_FREE_MODEL_CHAIN,
   type AiInstructionItem,
   type AdminPermissionKey,
   type AdminPermissions
 } from './server/db.ts';
+import { buildProviderSafeStatusSummary } from './server/ai.ts';
 import {
   startTelegramBot,
   stopTelegramBot,
@@ -292,7 +307,7 @@ async function createServer() {
     const items = rows.map((r) => {
       const aid = String(r.admin_id);
       if (/^\d{4,20}$/.test(aid)) numericIds.push(Number(aid));
-      const isSuper = Boolean(r.is_super);
+      const isSuper = Boolean(r.is_super) || isEnvAdmin(aid);
       return {
         adminId: aid,
         name: String(r.name || `Admin ${aid}`),
@@ -403,7 +418,7 @@ async function createServer() {
     next();
   }
 
-  function requirePermission(perm: AdminPermissionKey) {
+  function requirePermission(...perms: AdminPermissionKey[]) {
     return (req: express.Request, res: express.Response, next: express.NextFunction) => {
       if (!verifyCsrf(req)) {
         res.status(403).json({ error: 'Invalid request origin' });
@@ -414,7 +429,7 @@ async function createServer() {
         res.status(401).json({ error: 'Authentication required' });
         return;
       }
-      if (!session.isSuper && !session.permissions[perm]) {
+      if (!session.isSuper && !perms.some((p) => Boolean(session.permissions[p]))) {
         res.status(403).json({ error: 'Insufficient permissions for this action' });
         return;
       }
@@ -472,7 +487,8 @@ async function createServer() {
         res.status(403).json({ error: 'Invalid request origin' });
         return;
       }
-      const adminId = String(req.body?.adminId || '').trim();
+      const rawAdminId = String(req.body?.adminId || '').trim();
+      const adminId = /^\d{4,20}$/.test(rawAdminId) ? String(Number(rawAdminId)) : rawAdminId;
       const password = String(req.body?.password || '');
       const remember = Boolean(req.body?.remember);
 
@@ -539,7 +555,8 @@ async function createServer() {
         res.status(403).json({ error: 'Invalid request origin' });
         return;
       }
-      const adminId = String(req.body?.adminId || '').trim();
+      const rawAdminId = String(req.body?.adminId || '').trim();
+      const adminId = /^\d{4,20}$/.test(rawAdminId) ? String(Number(rawAdminId)) : rawAdminId;
       const password = String(req.body?.password || '');
       const remember = Boolean(req.body?.remember);
 
@@ -577,7 +594,7 @@ async function createServer() {
         .prepare(
           `SELECT admin_id, name, username, password_hash, permissions_json, is_super
            FROM admin_accounts
-           WHERE admin_id = ?`
+           WHERE TRIM(admin_id) = ?`
         )
         .get(adminId) as
         | {
@@ -610,6 +627,14 @@ async function createServer() {
         }
       }
       const sessionToken = createSessionForAdmin(req, res, String(row.admin_id), remember);
+      logActivityEvent({
+        actorRole: isSuper ? 'owner' : 'admin',
+        actorId: String(row.admin_id),
+        actorName: resolvedName,
+        actionType: 'admin_panel_login',
+        targetType: 'admin_panel',
+        details: `Admin logged into Web Panel (${resolvedName})`
+      });
       res.json({
         ok: true,
         ephemeral: !remember,
@@ -655,12 +680,13 @@ async function createServer() {
 
   app.post('/api/admins', requirePermission('admins'), async (req, res) => {
     try {
-      const adminId = String(req.body?.adminId || '').trim();
+      const rawAdminId = String(req.body?.adminId || '').trim();
       const password = String(req.body?.password || '');
-      if (!/^\d{4,20}$/.test(adminId)) {
+      if (!/^\d{4,20}$/.test(rawAdminId)) {
         res.status(400).json({ error: 'Enter a valid numeric Telegram User ID' });
         return;
       }
+      const adminId = String(Number(rawAdminId));
       if (password.length < 4) {
         res.status(400).json({ error: 'Password must be at least 4 characters' });
         return;
@@ -680,6 +706,19 @@ async function createServer() {
            permissions_json = CASE WHEN admin_accounts.is_super = 1 THEN admin_accounts.permissions_json ELSE excluded.permissions_json END,
            updated_at = datetime('now')`
       ).run(adminId, profile.name, profile.username || null, pwHash, JSON.stringify(permissions));
+
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'admin_added',
+        targetType: 'admin',
+        targetId: adminId,
+        targetName: profile.name,
+        details: `Added/updated admin ${profile.name} (${adminId}) from Web Panel`,
+        metadata: { permissions }
+      });
 
       res.json({ ok: true, items: listAllAdmins() });
     } catch (err: any) {
@@ -732,6 +771,18 @@ async function createServer() {
         ).run(profile.name, profile.username || null, JSON.stringify(nextPerms), adminId);
       }
 
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'admin_updated',
+        targetType: 'admin',
+        targetId: adminId,
+        targetName: profile.name,
+        details: `Updated admin ${profile.name} (${adminId}) permissions/credentials from Web Panel`,
+        metadata: { permissions: nextPerms, passwordChanged: Boolean(password) }
+      });
+
       res.json({ ok: true, items: listAllAdmins() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to update admin' });
@@ -768,6 +819,15 @@ async function createServer() {
 
       db.prepare(`DELETE FROM admin_accounts WHERE admin_id = ?`).run(adminId);
       db.prepare(`DELETE FROM admin_sessions WHERE admin_id = ?`).run(adminId);
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'admin_removed',
+        targetType: 'admin',
+        targetId: adminId,
+        details: `Removed admin account ${adminId} from Web Panel`
+      });
       res.json({ ok: true, items: listAllAdmins() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to delete admin' });
@@ -971,6 +1031,18 @@ async function createServer() {
 
       const result = db.prepare(`DELETE FROM force_sub_chats WHERE chat_id = ?`).run(chatId);
       db.prepare(`DELETE FROM join_requests WHERE chat_id = ?`).run(chatId);
+      if (result.changes) {
+        const authAdmin = (req as any).authAdmin as AuthSessionContext;
+        logActivityEvent({
+          actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+          actorId: authAdmin?.adminId,
+          actorName: authAdmin?.name,
+          actionType: 'force_sub_removed',
+          targetType: 'force_sub',
+          targetId: chatId,
+          details: `Removed Force Sub channel ${chatId} from Web Panel`
+        });
+      }
       res.json({ ok: true, deleted: Number(result.changes || 0), items: getForceSubChats() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to delete channel' });
@@ -1009,7 +1081,7 @@ async function createServer() {
         uses: Number(r.uses || 0),
         channels: Number(r.channels || 0),
         groups: Number(r.groups || 0),
-        isAdmin: isEnvAdmin(r.user_id)
+        isAdmin: isAuthorizedAdmin(r.user_id)
       }));
 
       scheduleUserProfileSync(items.map((u) => u.id));
@@ -1028,12 +1100,11 @@ async function createServer() {
         return;
       }
 
-      if (isEnvAdmin(userId)) {
+      const bannedVal = req.body?.banned ? 1 : 0;
+      if (bannedVal && isAuthorizedAdmin(userId)) {
         res.status(400).json({ error: 'Cannot ban an admin user' });
         return;
       }
-
-      const bannedVal = req.body?.banned ? 1 : 0;
       const result = db
         .prepare(`UPDATE bot_users SET banned = ? WHERE user_id = ?`)
         .run(bannedVal, userId);
@@ -1042,6 +1113,17 @@ async function createServer() {
         res.status(404).json({ error: 'User not found' });
         return;
       }
+
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: bannedVal ? 'user_banned' : 'user_unbanned',
+        targetType: 'user',
+        targetId: String(userId),
+        details: `${bannedVal ? 'Banned' : 'Unbanned'} user ${userId} from Web Panel`
+      });
 
       res.json({ ok: true, id: userId, banned: Boolean(bannedVal) });
     } catch (err: any) {
@@ -1087,6 +1169,15 @@ async function createServer() {
 
       invalidateEmojiCache();
       rebuildEmojiMemoryCache();
+      logActivityEvent({
+        actionType: 'emoji_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetId: standardEmoji,
+        targetType: 'bot_emoji',
+        details: `Added bot emoji mapping ${standardEmoji} -> ${customEmojiId} via Admin Panel`
+      });
 
       const items = db
         .prepare(
@@ -1130,6 +1221,15 @@ async function createServer() {
 
       invalidateEmojiCache();
       rebuildEmojiMemoryCache();
+      logActivityEvent({
+        actionType: 'emoji_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetId: key,
+        targetType: 'bot_emoji',
+        details: `Updated bot emoji mapping ${key} -> ${customEmojiId} via Admin Panel`
+      });
 
       const items = db
         .prepare(
@@ -1158,6 +1258,17 @@ async function createServer() {
 
       invalidateEmojiCache();
       rebuildEmojiMemoryCache();
+      if (Number(result.changes || 0) > 0) {
+        logActivityEvent({
+          actionType: 'emoji_updated',
+          actorId: (req as any).authAdmin?.adminId,
+          actorName: (req as any).authAdmin?.name,
+          actorRole: 'admin',
+          targetId: key,
+          targetType: 'bot_emoji',
+          details: `Deleted bot emoji mapping ${key} via Admin Panel`
+        });
+      }
 
       const items = db
         .prepare(
@@ -1208,6 +1319,15 @@ async function createServer() {
       }
 
       invalidateTemplateCache();
+      logActivityEvent({
+        actionType: 'template_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetId: key,
+        targetType: 'message_template',
+        details: `Updated message template "${key}" via Admin Panel`
+      });
       res.json({ ok: true, items: listAllMessageTemplates() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to update message template' });
@@ -1231,6 +1351,15 @@ async function createServer() {
       }
 
       invalidateTemplateCache();
+      logActivityEvent({
+        actionType: 'template_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetId: key,
+        targetType: 'message_template',
+        details: `Reset message template "${key}" via Admin Panel`
+      });
       res.json({ ok: true, items: listAllMessageTemplates() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to reset message template' });
@@ -1282,6 +1411,15 @@ async function createServer() {
       }
 
       invalidateTemplateCache();
+      logActivityEvent({
+        actionType: 'template_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetId: key,
+        targetType: 'button_template',
+        details: `Updated button template "${key}" via Admin Panel`
+      });
       res.json({ ok: true, items: listAllButtonTemplates() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to update button template' });
@@ -1305,6 +1443,15 @@ async function createServer() {
       }
 
       invalidateTemplateCache();
+      logActivityEvent({
+        actionType: 'template_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetId: key,
+        targetType: 'button_template',
+        details: `Reset button template "${key}" via Admin Panel`
+      });
       res.json({ ok: true, items: listAllButtonTemplates() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to reset button template' });
@@ -1314,10 +1461,13 @@ async function createServer() {
   // AI Management API (shared directly with Telegram Inbox AI & /ai Admin Agent)
   function buildAiManagePayload() {
     const cfg = readAiInboxConfig();
-    const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
-    const hasGeminiKey = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+    const providerSummary = buildProviderSafeStatusSummary();
+    const providers = getSafeAiProviders();
+    const envFallbacks = getEnvAiFallbackAvailability();
+    const ownerPresence = getOwnerPauseState();
+    const quotaPause = getAiQuotaPauseState();
     const connectedBusinessAccounts = Object.values(cfg.connections || {}).filter(
-      (c) => c && c.isEnabled && (ADMIN_IDS.size === 0 || isEnvAdmin(c.userId))
+      (c) => c && c.isEnabled && isAuthorizedAdmin(c.userId, 'admins')
     ).length;
     return {
       enabled: cfg.enabled,
@@ -1325,8 +1475,14 @@ async function createServer() {
       instructionItems: cfg.instructionItems,
       defaultInstructions: DEFAULT_AI_INBOX_INSTRUCTIONS,
       fallbackMessage: cfg.fallbackMessage,
-      hasGeminiKey,
+      hasGeminiKey: providerSummary.hasAnyKey,
       connectedBusinessAccounts,
+      ownerPresence,
+      quotaPause,
+      providers,
+      envFallbacks,
+      xkiroModels: XKIRO_FREE_MODEL_CHAIN,
+      engineSummary: providerSummary,
       updatedAt: cfg.updatedAt
     };
   }
@@ -1345,8 +1501,10 @@ async function createServer() {
       const hasInstructionItems = Array.isArray(req.body?.instructionItems);
       const hasInstructions = req.body?.instructions !== undefined;
       const hasFallback = req.body?.fallbackMessage !== undefined;
+      const hasOwnerPresence =
+        req.body?.ownerPresence && typeof req.body.ownerPresence === 'object';
 
-      if (!hasEnabled && !hasInstructionItems && !hasInstructions && !hasFallback) {
+      if (!hasEnabled && !hasInstructionItems && !hasInstructions && !hasFallback && !hasOwnerPresence) {
         res.status(400).json({ error: 'No AI settings provided to update' });
         return;
       }
@@ -1384,7 +1542,10 @@ async function createServer() {
             id: String(entry.id || '').trim() || crypto.randomBytes(6).toString('hex'),
             text: txt,
             enabled: entry.enabled !== false,
-            createdAt: typeof entry.createdAt === 'string' && entry.createdAt ? entry.createdAt : new Date().toISOString(),
+            createdAt:
+              typeof entry.createdAt === 'string' && entry.createdAt
+                ? entry.createdAt
+                : new Date().toISOString(),
             updatedAt: new Date().toISOString()
           });
         }
@@ -1413,10 +1574,179 @@ async function createServer() {
         }
       }
 
-      saveAiInboxConfig(patch);
+      if (Object.keys(patch).length > 0) {
+        saveAiInboxConfig(patch);
+      }
+
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      if (hasOwnerPresence) {
+        const op = req.body.ownerPresence as Record<string, unknown>;
+        const nextPresence = setOwnerPresenceConfig({
+          ...(op.manualStatus !== undefined
+            ? { manualStatus: String(op.manualStatus) as 'auto' | 'online' | 'offline' }
+            : {}),
+          ...(op.pauseTimeoutMinutes !== undefined
+            ? { pauseTimeoutMinutes: Number(op.pauseTimeoutMinutes) }
+            : {})
+        });
+        logActivityEvent({
+          actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+          actorId: authAdmin?.adminId,
+          actorName: authAdmin?.name,
+          actionType: nextPresence.paused ? 'owner_online_paused' : 'owner_presence_updated',
+          targetType: 'business_inbox',
+          details: `Owner presence set to ${nextPresence.manualStatus} (${nextPresence.pauseTimeoutMinutes}m) from Web Panel`
+        });
+      }
+
+      if (hasEnabled) {
+        logActivityEvent({
+          actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+          actorId: authAdmin?.adminId,
+          actorName: authAdmin?.name,
+          actionType: 'ai_config_updated',
+          targetType: 'business_inbox',
+          details: `AI Auto-Reply turned ${patch.enabled ? 'ON' : 'OFF'} from Web Panel`
+        });
+      }
+
       res.json({ ok: true, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to save AI configuration' });
+    }
+  });
+
+  app.post('/api/ai-manage/providers', requirePermission('admins'), (req, res) => {
+    try {
+      const provider = String(req.body?.provider || '').trim().toLowerCase();
+      const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
+      const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
+      const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined;
+      const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : true;
+
+      if (!['xkiro', 'gemini', 'openai', 'anthropic', 'xai'].includes(provider)) {
+        res.status(400).json({ error: 'Select a valid AI provider (xKiro, Gemini, OpenAI, Anthropic, or xAI)' });
+        return;
+      }
+
+      const saved = upsertAiProviderConfig({
+        provider,
+        label,
+        model,
+        apiKey,
+        enabled
+      });
+
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'ai_provider_updated',
+        targetType: 'ai_provider',
+        targetId: saved.provider.id,
+        targetName: saved.provider.label,
+        details: `Added AI provider ${saved.provider.label} (${saved.provider.provider})`
+      });
+
+      res.json({ ok: true, provider: saved.provider, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Failed to save AI provider' });
+    }
+  });
+
+  app.patch('/api/ai-manage/providers/:id', requirePermission('admins'), (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const cur = readAiInboxConfig();
+      const existing = cur.providers.find((p) => p.id === id);
+      if (!existing) {
+        res.status(404).json({ error: 'AI provider not found' });
+        return;
+      }
+
+      const saved = upsertAiProviderConfig({
+        id,
+        provider: req.body?.provider ? String(req.body.provider) : existing.provider,
+        label: typeof req.body?.label === 'string' ? req.body.label : existing.label,
+        model: typeof req.body?.model === 'string' ? req.body.model : existing.model,
+        apiKey: typeof req.body?.apiKey === 'string' && req.body.apiKey.trim() ? req.body.apiKey.trim() : undefined,
+        enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : existing.enabled
+      });
+
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'ai_provider_updated',
+        targetType: 'ai_provider',
+        targetId: saved.provider.id,
+        targetName: saved.provider.label,
+        details: `Updated AI provider ${saved.provider.label} (enabled: ${saved.provider.enabled})`
+      });
+
+      res.json({ ok: true, provider: saved.provider, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Failed to update AI provider' });
+    }
+  });
+
+  app.delete('/api/ai-manage/providers/:id', requirePermission('admins'), (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const { deleted } = deleteAiProviderConfig(id);
+      if (!deleted) {
+        res.status(404).json({ error: 'AI provider not found' });
+        return;
+      }
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'ai_provider_removed',
+        targetType: 'ai_provider',
+        targetId: id,
+        details: `Removed AI provider ${id} from Web Panel`
+      });
+      res.json({ ok: true, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete AI provider' });
+    }
+  });
+
+  app.post('/api/ai-manage/providers/reorder', requirePermission('admins'), (req, res) => {
+    try {
+      const orderedIds = Array.isArray(req.body?.orderedIds)
+        ? req.body.orderedIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+        : [];
+      if (orderedIds.length === 0) {
+        res.status(400).json({ error: 'orderedIds array is required' });
+        return;
+      }
+      reorderAiProvidersConfig(orderedIds);
+      res.json({ ok: true, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to reorder AI providers' });
+    }
+  });
+
+  app.post('/api/ai-manage/providers/clear-cooldowns', requirePermission('admins'), (req, res) => {
+    try {
+      clearAllAiCooldowns();
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'ai_provider_updated',
+        targetType: 'ai_provider',
+        details: 'Cleared AI provider quota cooldowns manually from Web Panel'
+      });
+      res.json({ ok: true, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to clear cooldowns' });
     }
   });
 
@@ -1438,6 +1768,15 @@ async function createServer() {
       }
       const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : true;
       const { item } = addAiInstructionItem(text, enabled);
+      logActivityEvent({
+        actionType: 'ai_instruction_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetId: item.id,
+        targetType: 'ai_config',
+        details: `Added AI instruction rule via Admin Panel`
+      });
       res.json({ ok: true, item, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to add instruction item' });
@@ -1476,6 +1815,15 @@ async function createServer() {
         res.status(404).json({ error: 'Instruction item not found' });
         return;
       }
+      logActivityEvent({
+        actionType: 'ai_instruction_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetId: id,
+        targetType: 'ai_config',
+        details: `Updated AI instruction rule ${id} via Admin Panel`
+      });
       res.json({ ok: true, item, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to update instruction item' });
@@ -1490,32 +1838,74 @@ async function createServer() {
         res.status(404).json({ error: 'Instruction item not found' });
         return;
       }
+      logActivityEvent({
+        actionType: 'ai_instruction_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetId: id,
+        targetType: 'ai_config',
+        details: `Deleted AI instruction rule ${id} via Admin Panel`
+      });
       res.json({ ok: true, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to delete instruction item' });
     }
   });
 
-  app.post('/api/ai-manage/clear', requirePermission('admins'), (_req, res) => {
+  app.post('/api/ai-manage/clear', requirePermission('admins'), (req, res) => {
     try {
       clearAiInstructionItems();
+      logActivityEvent({
+        actionType: 'ai_instruction_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetType: 'ai_config',
+        details: 'Cleared all custom AI instructions via Admin Panel'
+      });
       res.json({ ok: true, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to clear AI instructions' });
     }
   });
 
-  app.post('/api/ai-manage/reset', requirePermission('admins'), (_req, res) => {
+  app.post('/api/ai-manage/reset', requirePermission('admins'), (req, res) => {
     try {
       resetAiInstructionItems();
+      logActivityEvent({
+        actionType: 'ai_instruction_updated',
+        actorId: (req as any).authAdmin?.adminId,
+        actorName: (req as any).authAdmin?.name,
+        actorRole: 'admin',
+        targetType: 'ai_config',
+        details: 'Reset AI instructions to default via Admin Panel'
+      });
       res.json({ ok: true, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to reset AI instructions' });
     }
   });
 
+  // 7-day rolling Activity & Audit Logs API
+  app.get('/api/activity-logs', requirePermission('dashboard', 'admins'), (req, res) => {
+    try {
+      const result = searchActivityLogs({
+        query: typeof req.query.q === 'string' ? req.query.q : undefined,
+        actionType: typeof req.query.actionType === 'string' ? req.query.actionType : undefined,
+        actorRole: typeof req.query.actorRole === 'string' ? req.query.actorRole : undefined,
+        hoursBack: req.query.hoursBack ? Number(req.query.hoursBack) : undefined,
+        daysBack: req.query.daysBack ? Number(req.query.daysBack) : undefined,
+        limit: req.query.limit ? Number(req.query.limit) : 50
+      });
+      res.json({ ok: true, retentionDays: 7, ...result });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load activity logs' });
+    }
+  });
+
   // /ap Link Setup API (synced with /addlink & /ap Telegram command)
-  app.get('/api/ap-config', requirePermission('admins'), (_req, res) => {
+  app.get('/api/ap-config', requirePermission('admins', 'templates'), (_req, res) => {
     try {
       const cfg = readApConfig();
       res.json({
@@ -1536,7 +1926,7 @@ async function createServer() {
     }
   });
 
-  app.put('/api/ap-config', requirePermission('admins'), (req, res) => {
+  app.put('/api/ap-config', requirePermission('admins', 'templates'), (req, res) => {
     try {
       const existing = readApConfig();
       const message = String(req.body?.message ?? '').trim();
@@ -1571,6 +1961,7 @@ async function createServer() {
         return;
       }
 
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
       const saved = saveApConfig({
         message,
         url: checked.url,
@@ -1578,7 +1969,18 @@ async function createServer() {
         buttonStyle,
         openMode,
         entities: existing && existing.message === message ? existing.entities : [],
-        updatedBy: (req as any).adminSession?.adminId || null
+        updatedBy: authAdmin?.adminId || null
+      });
+
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'ap_config_updated',
+        targetType: 'ap_config',
+        targetName: saved.buttonText,
+        details: `/ap link configuration saved from Web Panel (${saved.openMode}, style: ${saved.buttonStyle})`,
+        metadata: { url: saved.url, buttonStyle: saved.buttonStyle, openMode: saved.openMode }
       });
 
       res.json({
@@ -1598,10 +2000,19 @@ async function createServer() {
     }
   });
 
-  app.delete('/api/ap-config', requirePermission('admins'), (_req, res) => {
+  app.delete('/api/ap-config', requirePermission('admins', 'templates'), (req, res) => {
     try {
       if (fs.existsSync(AP_CONFIG_PATH)) {
         fs.unlinkSync(AP_CONFIG_PATH);
+        const authAdmin = (req as any).authAdmin as AuthSessionContext;
+        logActivityEvent({
+          actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+          actorId: authAdmin?.adminId,
+          actorName: authAdmin?.name,
+          actionType: 'ap_config_cleared',
+          targetType: 'ap_config',
+          details: `/ap link configuration cleared from Web Panel`
+        });
       }
       res.json({ ok: true, configured: false, config: null });
     } catch (err: any) {

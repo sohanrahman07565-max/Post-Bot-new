@@ -165,6 +165,49 @@ interface AiInstructionItem {
   updatedAt?: string;
 }
 
+type AiProviderKind = 'xkiro' | 'gemini' | 'openai' | 'anthropic' | 'xai';
+
+interface SafeAiProviderItem {
+  id: string;
+  provider: AiProviderKind;
+  label: string;
+  model: string;
+  enabled: boolean;
+  priority: number;
+  hasCustomKey: boolean;
+  maskedKey: string;
+  envAvailable: boolean;
+  usesEnvFallback: boolean;
+  inCooldown: boolean;
+  quotaCooldownUntil?: string;
+  lastError?: string;
+  lastSuccessAt?: string;
+}
+
+interface OwnerPauseStateView {
+  paused: boolean;
+  reason: 'manual_online' | 'manual_offline' | 'owner_active' | 'idle';
+  manualStatus: 'auto' | 'online' | 'offline';
+  pauseTimeoutMinutes: number;
+  lastOwnerActivityAt?: string | null;
+  expiresAt?: string | null;
+  remainingSeconds: number;
+}
+
+interface AiQuotaPauseView {
+  paused: boolean;
+  until?: string | null;
+  remainingSeconds: number;
+}
+
+interface EnvAiFallbackAvailability {
+  xkiro: boolean;
+  gemini: boolean;
+  openai: boolean;
+  anthropic: boolean;
+  xai: boolean;
+}
+
 type ApButtonStyle = 'primary' | 'success' | 'danger' | 'default';
 type ApOpenMode = 'browser' | 'mini_app';
 
@@ -179,7 +222,9 @@ type SheetState =
   | { type: 'edit-button'; item: ButtonTemplateItem }
   | { type: 'add-admin' }
   | { type: 'edit-admin'; item: AdminAccountItem }
-  | { type: 'edit-ai-instruction'; item: AiInstructionItem };
+  | { type: 'edit-ai-instruction'; item: AiInstructionItem }
+  | { type: 'add-ai-provider' }
+  | { type: 'edit-ai-provider'; item: SafeAiProviderItem };
 
 const GRADS = [
   'var(--b),var(--c)',
@@ -227,6 +272,52 @@ const AP_COLOR_LABELS: Record<ApButtonStyle, string> = {
   danger: 'Red',
   default: 'Neutral'
 };
+
+const XKIRO_DEFAULT_MODELS = [
+  'qwen/qwen3.8-omni-flash:free',
+  'qwen/qwen3.8-max:free',
+  'qwen/qwen3.7-flash:free',
+  'qwen/qwen3.6-plus:free',
+  'qwen/qwen3.5-omni-flash:free'
+];
+
+const AI_PROVIDER_META: Record<
+  AiProviderKind,
+  { name: string; badge: string; defaultModel: string; color: string }
+> = {
+  xkiro: {
+    name: 'xKiro (All-in-One)',
+    badge: 'xKiro',
+    defaultModel: 'qwen/qwen3.8-omni-flash:free',
+    color: 'linear-gradient(135deg,#00c2ff,#7b61ff)'
+  },
+  gemini: {
+    name: 'Gemini',
+    badge: 'Gemini',
+    defaultModel: 'gemini-2.5-flash',
+    color: 'linear-gradient(135deg,#4f7cff,#22d3ee)'
+  },
+  openai: {
+    name: 'OpenAI (ChatGPT)',
+    badge: 'OpenAI',
+    defaultModel: 'gpt-4o-mini',
+    color: 'linear-gradient(135deg,#10a37f,#27c27a)'
+  },
+  anthropic: {
+    name: 'Anthropic (Claude)',
+    badge: 'Claude',
+    defaultModel: 'claude-3-5-haiku-latest',
+    color: 'linear-gradient(135deg,#d97757,#ff9f43)'
+  },
+  xai: {
+    name: 'xAI (Grok)',
+    badge: 'Grok',
+    defaultModel: 'grok-2-latest',
+    color: 'linear-gradient(135deg,#6c5cff,#ff5f93)'
+  }
+};
+
+const OWNER_TIMEOUT_OPTIONS = [3, 5, 7, 10, 15, 30];
 
 const EMOJI_SPLIT_RE =
   /((?:[\u{1F1E6}-\u{1F1FF}]{2}|[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:[\u{1F3FB}-\u{1F3FF}])?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:[\u{1F3FB}-\u{1F3FF}])?)*))/gu;
@@ -584,13 +675,34 @@ export default function App() {
   // AI Management state
   const [aiEnabled, setAiEnabled] = useState(true);
   const [aiInstructionItems, setAiInstructionItems] = useState<AiInstructionItem[]>([]);
+  const [aiOwnerPresence, setAiOwnerPresence] = useState<OwnerPauseStateView | null>(null);
+  const [aiQuotaPause, setAiQuotaPause] = useState<AiQuotaPauseView | null>(null);
+  const [aiProviders, setAiProviders] = useState<SafeAiProviderItem[]>([]);
+  const [aiXkiroModels, setAiXkiroModels] = useState<string[]>(XKIRO_DEFAULT_MODELS);
+  const [aiEnvFallbacks, setAiEnvFallbacks] = useState<EnvAiFallbackAvailability>({
+    xkiro: false,
+    gemini: false,
+    openai: false,
+    anthropic: false,
+    xai: false
+  });
+  const [xkiroQuickKey, setXkiroQuickKey] = useState('');
+  const [aiEnginePrimaryLabel, setAiEnginePrimaryLabel] = useState('');
+  const [aiHasAnyKey, setAiHasAnyKey] = useState(false);
   const [aiNewRuleInput, setAiNewRuleInput] = useState('');
   const [editAiRuleText, setEditAiRuleText] = useState('');
   const [editAiRuleEnabled, setEditAiRuleEnabled] = useState(true);
+  const [provTypeInput, setProvTypeInput] = useState<AiProviderKind>('xkiro');
+  const [provLabelInput, setProvLabelInput] = useState('');
+  const [provModelInput, setProvModelInput] = useState('');
+  const [provKeyInput, setProvKeyInput] = useState('');
+  const [provEnabledInput, setProvEnabledInput] = useState(true);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiSaving, setAiSaving] = useState(false);
   const [aiNotice, setAiNotice] = useState('');
   const [aiError, setAiError] = useState('');
+  const [aiProvNotice, setAiProvNotice] = useState('');
+  const [aiProvError, setAiProvError] = useState('');
 
   // /ap Link Setup state
   const [apMessage, setApMessage] = useState('');
@@ -899,30 +1011,70 @@ export default function App() {
     } catch {}
   }, [apiFetch]);
 
+  const applyAiPayload = useCallback((data: any) => {
+    if (!data || typeof data !== 'object') return;
+    if (typeof data.enabled === 'boolean') {
+      setAiEnabled(data.enabled);
+    }
+    if (Array.isArray(data.instructionItems)) {
+      setAiInstructionItems(data.instructionItems);
+    }
+    if (data.ownerPresence && typeof data.ownerPresence === 'object') {
+      setAiOwnerPresence(data.ownerPresence as OwnerPauseStateView);
+    }
+    if (data.quotaPause && typeof data.quotaPause === 'object') {
+      setAiQuotaPause(data.quotaPause as AiQuotaPauseView);
+    }
+    if (Array.isArray(data.providers)) {
+      setAiProviders(data.providers as SafeAiProviderItem[]);
+    }
+    if (Array.isArray(data.xkiroModels) && data.xkiroModels.length > 0) {
+      setAiXkiroModels(data.xkiroModels.map((m: unknown) => String(m || '')).filter(Boolean));
+    }
+    if (data.envFallbacks && typeof data.envFallbacks === 'object') {
+      setAiEnvFallbacks({
+        xkiro: Boolean(data.envFallbacks.xkiro),
+        gemini: Boolean(data.envFallbacks.gemini),
+        openai: Boolean(data.envFallbacks.openai),
+        anthropic: Boolean(data.envFallbacks.anthropic),
+        xai: Boolean(data.envFallbacks.xai)
+      });
+    }
+    if (data.engineSummary && typeof data.engineSummary === 'object') {
+      setAiHasAnyKey(Boolean(data.engineSummary.hasAnyKey));
+      setAiEnginePrimaryLabel(
+        typeof data.engineSummary.primaryLabel === 'string' ? data.engineSummary.primaryLabel : ''
+      );
+    } else if (typeof data.hasGeminiKey === 'boolean') {
+      setAiHasAnyKey(data.hasGeminiKey);
+    }
+  }, []);
+
   const fetchAiManage = useCallback(async () => {
     setAiLoading(true);
     try {
       const r = await apiFetch('/api/ai-manage');
       if (!r.ok) return;
       const data = await r.json();
-      setAiEnabled(typeof data.enabled === 'boolean' ? data.enabled : true);
-      if (Array.isArray(data.instructionItems)) {
-        setAiInstructionItems(data.instructionItems);
-      }
+      applyAiPayload(data);
     } catch {} finally {
       setAiLoading(false);
     }
-  }, [apiFetch]);
+  }, [apiFetch, applyAiPayload]);
 
   const applyApPayload = useCallback((data: Record<string, unknown>) => {
-    setApMessage(typeof data.message === 'string' ? data.message : '');
-    setApUrl(typeof data.url === 'string' ? data.url : '');
-    setApButtonText(typeof data.buttonText === 'string' ? data.buttonText : '');
-    const st = data.buttonStyle;
+    const cfg =
+      data.config && typeof data.config === 'object'
+        ? (data.config as Record<string, unknown>)
+        : data;
+    setApMessage(typeof cfg.message === 'string' ? cfg.message : '');
+    setApUrl(typeof cfg.url === 'string' ? cfg.url : '');
+    setApButtonText(typeof cfg.buttonText === 'string' ? cfg.buttonText : '');
+    const st = cfg.buttonStyle;
     setApButtonStyle(
       st === 'primary' || st === 'success' || st === 'danger' || st === 'default' ? st : 'primary'
     );
-    setApOpenMode(data.openMode === 'mini_app' ? 'mini_app' : 'browser');
+    setApOpenMode(cfg.openMode === 'mini_app' ? 'mini_app' : 'browser');
     setApConfigured(Boolean(data.configured));
   }, []);
 
@@ -973,6 +1125,8 @@ export default function App() {
     if (canAdmins) {
       fetchAdmins();
       fetchAiManage();
+    }
+    if (canAdmins || canTpl) {
       fetchApConfig();
     }
 
@@ -1008,6 +1162,17 @@ export default function App() {
     fetchAiManage,
     fetchApConfig
   ]);
+
+  useEffect(() => {
+    if (!authenticated || !authAdmin || cur !== 10) return;
+    const canAdmins = authAdmin.isSuper || Boolean(authAdmin.permissions?.admins);
+    if (!canAdmins) return;
+    fetchAiManage();
+    const aiPoll = setInterval(() => {
+      fetchAiManage();
+    }, 5000);
+    return () => clearInterval(aiPoll);
+  }, [authenticated, authAdmin, cur, fetchAiManage]);
 
   const view = useCallback((p: number, t: string, n: number) => {
     setCur(p);
@@ -1593,16 +1758,254 @@ export default function App() {
     }
   };
 
-  // AI Management handlers
-  const applyAiPayload = (data: any) => {
-    if (typeof data?.enabled === 'boolean') {
-      setAiEnabled(data.enabled);
-    }
-    if (Array.isArray(data?.instructionItems)) {
-      setAiInstructionItems(data.instructionItems);
+  const handleUpdateOwnerPresence = async (next: {
+    manualStatus?: 'auto' | 'online' | 'offline';
+    pauseTimeoutMinutes?: number;
+  }) => {
+    setAiSaving(true);
+    setAiError('');
+    setAiNotice('');
+    try {
+      const r = await apiFetch('/api/ai-manage', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerPresence: next })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiError(data.error || 'Could not update Owner Presence settings');
+        return;
+      }
+      applyAiPayload(data);
+      setAiNotice(
+        next.manualStatus
+          ? next.manualStatus === 'online'
+            ? 'Owner Online: Inbox AI paused'
+            : next.manualStatus === 'offline'
+              ? 'Owner Offline: Inbox AI forced active'
+              : 'Auto Online/Offline detection enabled'
+          : `Auto-resume timeout set to ${next.pauseTimeoutMinutes}m`
+      );
+    } catch {
+      setAiError('Network error');
+    } finally {
+      setAiSaving(false);
     }
   };
 
+  const handleQuickSaveXkiro = async () => {
+    const apiKey = xkiroQuickKey.trim();
+    if (!apiKey) {
+      setAiProvError('Paste your xKiro API Key first');
+      return;
+    }
+    setAiSaving(true);
+    setAiProvError('');
+    setAiProvNotice('');
+    try {
+      const r = await apiFetch('/api/ai-manage/providers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'xkiro',
+          label: 'xKiro Gateway',
+          model: XKIRO_DEFAULT_MODELS[0],
+          apiKey,
+          enabled: true
+        })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiProvError(data.error || 'Could not save xKiro API Key');
+        return;
+      }
+      applyAiPayload(data);
+      setXkiroQuickKey('');
+      setAiProvNotice('xKiro connected with automatic multi-model fallback');
+    } catch {
+      setAiProvError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const openAddAiProvider = () => {
+    const hasXkiro = aiProviders.some((p) => p.provider === 'xkiro');
+    const defaultKind: AiProviderKind = hasXkiro ? 'gemini' : 'xkiro';
+    setProvTypeInput(defaultKind);
+    setProvLabelInput(`${AI_PROVIDER_META[defaultKind].badge} Primary`);
+    setProvModelInput(defaultKind === 'xkiro' ? XKIRO_DEFAULT_MODELS[0] : '');
+    setProvKeyInput('');
+    setProvEnabledInput(true);
+    setSheetError('');
+    setAiProvError('');
+    setSheet({ type: 'add-ai-provider' });
+  };
+
+  const openEditAiProvider = (item: SafeAiProviderItem) => {
+    setProvTypeInput(item.provider);
+    setProvLabelInput(item.label);
+    setProvModelInput(item.model);
+    setProvKeyInput('');
+    setProvEnabledInput(item.enabled);
+    setSheetError('');
+    setAiProvError('');
+    setSheet({ type: 'edit-ai-provider', item });
+  };
+
+  const handleSaveAiProvider = async () => {
+    const label = provLabelInput.trim();
+    const model = provModelInput.trim();
+    const apiKey = provKeyInput.trim();
+    const isAdd = sheet?.type === 'add-ai-provider';
+    const isEdit = sheet?.type === 'edit-ai-provider';
+    if (!isAdd && !isEdit) return;
+
+    if (isAdd && !apiKey && !aiEnvFallbacks[provTypeInput]) {
+      setSheetError(
+        `Enter a ${AI_PROVIDER_META[provTypeInput].badge} API key (no .env fallback detected for this provider)`
+      );
+      return;
+    }
+
+    setSubmitting(true);
+    setSheetError('');
+    setAiProvError('');
+    setAiProvNotice('');
+    try {
+      const url = isEdit
+        ? `/api/ai-manage/providers/${encodeURIComponent(sheet.item.id)}`
+        : '/api/ai-manage/providers';
+      const method = isEdit ? 'PATCH' : 'POST';
+      const bodyPayload: Record<string, unknown> = {
+        provider: provTypeInput,
+        label: label || undefined,
+        model: model || undefined,
+        enabled: provEnabledInput
+      };
+      if (apiKey) bodyPayload.apiKey = apiKey;
+
+      const r = await apiFetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload)
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setSheetError(data.error || 'Could not save AI provider');
+        return;
+      }
+      applyAiPayload(data);
+      setSheet(null);
+      setAiProvNotice(isEdit ? 'AI provider updated' : 'AI provider added');
+    } catch {
+      setSheetError('Network error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleToggleAiProvider = async (item: SafeAiProviderItem) => {
+    setAiSaving(true);
+    setAiProvError('');
+    setAiProvNotice('');
+    try {
+      const r = await apiFetch(`/api/ai-manage/providers/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !item.enabled })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiProvError(data.error || 'Could not toggle AI provider');
+        return;
+      }
+      applyAiPayload(data);
+      setAiProvNotice(`${item.label} ${!item.enabled ? 'enabled' : 'disabled'}`);
+    } catch {
+      setAiProvError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleMoveAiProvider = async (id: string, delta: -1 | 1) => {
+    const idx = aiProviders.findIndex((p) => p.id === id);
+    const targetIdx = idx + delta;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= aiProviders.length) return;
+    const nextOrder = aiProviders.map((p) => p.id);
+    const [moved] = nextOrder.splice(idx, 1);
+    nextOrder.splice(targetIdx, 0, moved);
+
+    setAiSaving(true);
+    setAiProvError('');
+    setAiProvNotice('');
+    try {
+      const r = await apiFetch('/api/ai-manage/providers/reorder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderedIds: nextOrder })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiProvError(data.error || 'Could not reorder providers');
+        return;
+      }
+      applyAiPayload(data);
+      setAiProvNotice('Failover priority updated');
+    } catch {
+      setAiProvError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleDeleteAiProvider = async (id: string) => {
+    setAiSaving(true);
+    setAiProvError('');
+    setAiProvNotice('');
+    try {
+      const r = await apiFetch(`/api/ai-manage/providers/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiProvError(data.error || 'Could not delete AI provider');
+        return;
+      }
+      applyAiPayload(data);
+      setSheet((prev) => (prev?.type === 'edit-ai-provider' && prev.item.id === id ? null : prev));
+      setAiProvNotice('AI provider removed');
+    } catch {
+      setAiProvError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleClearAiCooldowns = async () => {
+    setAiSaving(true);
+    setAiProvError('');
+    setAiProvNotice('');
+    try {
+      const r = await apiFetch('/api/ai-manage/providers/clear-cooldowns', {
+        method: 'POST'
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiProvError(data.error || 'Could not clear cooldowns');
+        return;
+      }
+      applyAiPayload(data);
+      setAiProvNotice('Provider cooldowns reset');
+    } catch {
+      setAiProvError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  // AI Management handlers
   const handleToggleAiEnabled = async () => {
     const nextEnabled = !aiEnabled;
     setAiSaving(true);
@@ -2437,7 +2840,7 @@ export default function App() {
                 </span>
               </div>
             ) : null}
-            {can('admins') ? (
+            {can('admins') || can('templates') ? (
               <div
                 className="g row"
                 id="goAp"
@@ -2905,10 +3308,312 @@ export default function App() {
                   </div>
                   <div className="tx">
                     <b>AI Auto-Reply</b>
-                    <small>{aiEnabled ? 'Enabled for inbox replies' : 'Paused for inbox replies'}</small>
+                    <small>
+                      {!aiEnabled
+                        ? 'Disabled manually for inbox replies'
+                        : aiOwnerPresence?.paused
+                          ? 'Silently paused — Owner is online'
+                          : aiQuotaPause?.paused
+                            ? 'Silently paused — All AI quotas exhausted'
+                            : aiHasAnyKey
+                              ? `Active (${aiEnginePrimaryLabel || 'Configured AI'})`
+                              : 'No active AI API key configured'}
+                    </small>
                   </div>
                   <span className={`sw-pill${aiEnabled ? ' on' : ''}`} />
                 </button>
+
+                <div className="g ai-card">
+                  <div className="ai-card-head">
+                    <b>Owner Online Auto-Pause</b>
+                    <span
+                      className={`ai-status-pill ${
+                        aiOwnerPresence?.paused
+                          ? 'warn'
+                          : aiOwnerPresence?.manualStatus === 'offline'
+                            ? 'ok'
+                            : 'ok'
+                      }`}
+                    >
+                      {aiOwnerPresence?.paused
+                        ? aiOwnerPresence.reason === 'manual_online'
+                          ? 'Manual Pause'
+                          : `Paused (${Math.max(1, Math.ceil((aiOwnerPresence.remainingSeconds || 0) / 60))}m left)`
+                        : aiOwnerPresence?.manualStatus === 'offline'
+                          ? 'Forced Active'
+                          : 'Auto Ready'}
+                    </span>
+                  </div>
+                  <span className="ai-hint">
+                    Automatically pauses Business Inbox AI whenever you reply directly in chat, and resumes once inactive.
+                  </span>
+                  <div className="ai-seg3">
+                    {(
+                      [
+                        { id: 'auto', label: 'Auto Detect' },
+                        { id: 'online', label: 'Online (Pause)' },
+                        { id: 'offline', label: 'Offline (Active)' }
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={aiSaving}
+                        className={`ai-seg3-btn${
+                          (aiOwnerPresence?.manualStatus || 'auto') === opt.id ? ' on' : ''
+                        }`}
+                        onClick={() => handleUpdateOwnerPresence({ manualStatus: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="ai-timeout-row">
+                    <small style={{ fontSize: 12, color: 'var(--t2)', fontWeight: 600 }}>
+                      Auto-resume inactivity:
+                    </small>
+                    <div className="ai-timeout-chips">
+                      {OWNER_TIMEOUT_OPTIONS.map((mins) => (
+                        <button
+                          key={mins}
+                          type="button"
+                          disabled={aiSaving}
+                          className={`ai-tchip${
+                            (aiOwnerPresence?.pauseTimeoutMinutes ?? 7) === mins ? ' on' : ''
+                          }`}
+                          onClick={() =>
+                            handleUpdateOwnerPresence({ pauseTimeoutMinutes: mins })
+                          }
+                        >
+                          {mins}m
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {aiOwnerPresence?.lastOwnerActivityAt ? (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: 'var(--t2)',
+                        marginTop: 8,
+                        fontVariantNumeric: 'tabular-nums'
+                      }}
+                    >
+                      Last owner message: {formatLastSeen(aiOwnerPresence.lastOwnerActivityAt)}
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="g ai-card">
+                  <div className="ai-card-head">
+                    <b>AI Providers &amp; Failover</b>
+                    <div className="ai-list-act">
+                      {aiQuotaPause?.paused || aiProviders.some((p) => p.inCooldown) ? (
+                        <button
+                          type="button"
+                          className="ai-mini-btn"
+                          disabled={aiSaving}
+                          onClick={handleClearAiCooldowns}
+                        >
+                          Reset Cooldowns
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="ai-mini-btn"
+                        id="aiAddProviderBtn"
+                        disabled={aiSaving}
+                        onClick={openAddAiProvider}
+                      >
+                        + Add Key
+                      </button>
+                    </div>
+                  </div>
+
+                  {aiQuotaPause?.paused ? (
+                    <span className="ai-msg err" style={{ marginBottom: 8 }}>
+                      All AI providers exhausted — Business Inbox AI is silently paused (
+                      {Math.max(1, Math.ceil((aiQuotaPause.remainingSeconds || 0) / 60))}m cooldown left).
+                    </span>
+                  ) : null}
+
+                  <div className="ai-env-row">
+                    <small style={{ fontSize: 11.5, color: 'var(--t2)', fontWeight: 600 }}>
+                      .env keys:
+                    </small>
+                    {(['xkiro', 'gemini', 'openai', 'anthropic', 'xai'] as AiProviderKind[]).map((kind) => {
+                      const activeEnv = aiEnvFallbacks[kind];
+                      return (
+                        <span
+                          key={kind}
+                          className={`ai-status-pill${activeEnv ? ' ok' : ''}`}
+                        >
+                          {AI_PROVIDER_META[kind].badge}: {activeEnv ? 'Ready' : 'None'}
+                        </span>
+                      );
+                    })}
+                  </div>
+
+                  {!aiProviders.some((p) => p.provider === 'xkiro') ? (
+                    <div className="ai-xkiro-box">
+                      <div className="ai-xkiro-top">
+                        <b>xKiro One-Key Setup (xkiro.com)</b>
+                        <span className="ai-status-pill ok">{aiXkiroModels.length} Free Models</span>
+                      </div>
+                      <span className="ai-hint" style={{ marginBottom: 4 }}>
+                        Enter one xKiro API key to auto-failover across {aiXkiroModels[0]} and {aiXkiroModels.length - 1} more free models.
+                      </span>
+                      <div className="ai-xkiro-row">
+                        <input
+                          className="fld"
+                          type="password"
+                          autoComplete="off"
+                          style={{ direction: 'ltr' }}
+                          placeholder="Paste single xKiro API Key..."
+                          value={xkiroQuickKey}
+                          onChange={(e) => {
+                            setXkiroQuickKey(e.target.value);
+                            if (aiProvError) setAiProvError('');
+                          }}
+                          onKeyDown={(e) => e.key === 'Enter' && handleQuickSaveXkiro()}
+                        />
+                        <button
+                          type="button"
+                          className="ai-xkiro-save"
+                          disabled={aiSaving}
+                          onClick={handleQuickSaveXkiro}
+                        >
+                          {aiSaving ? 'Saving...' : 'Connect'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {aiProviders.length > 0 ? (
+                    <div className="ai-prov-list">
+                      {aiProviders.map((prov, idx) => {
+                        const meta = AI_PROVIDER_META[prov.provider] || AI_PROVIDER_META.xkiro;
+                        const statusText = !prov.enabled
+                          ? 'Disabled'
+                          : prov.inCooldown
+                            ? 'Cooldown'
+                            : prov.hasCustomKey || prov.usesEnvFallback
+                              ? 'Ready'
+                              : 'No Key';
+                        const statusCls = !prov.enabled
+                          ? ''
+                          : prov.inCooldown
+                            ? 'warn'
+                            : prov.hasCustomKey || prov.usesEnvFallback
+                              ? 'ok'
+                              : 'err';
+                        return (
+                          <div
+                            key={prov.id}
+                            className={`ai-prov-item${!prov.enabled ? ' off' : ''}`}
+                          >
+                            <div className="ai-prov-mv">
+                              <button
+                                type="button"
+                                className="ai-mv-btn"
+                                disabled={aiSaving || idx === 0}
+                                aria-label="Move provider up"
+                                onClick={() => handleMoveAiProvider(prov.id, -1)}
+                              >
+                                ▲
+                              </button>
+                              <button
+                                type="button"
+                                className="ai-mv-btn"
+                                disabled={aiSaving || idx === aiProviders.length - 1}
+                                aria-label="Move provider down"
+                                onClick={() => handleMoveAiProvider(prov.id, 1)}
+                              >
+                                ▼
+                              </button>
+                            </div>
+                            <div className="ai-prov-main">
+                              <div className="ai-prov-top">
+                                <span className="ai-prov-rank">#{idx + 1}</span>
+                                <span
+                                  className="ai-prov-kind"
+                                  style={{ background: meta.color }}
+                                >
+                                  {meta.badge}
+                                </span>
+                                <span className="ai-prov-name">{prov.label}</span>
+                                <span className={`ai-status-pill ${statusCls}`}>
+                                  {statusText}
+                                </span>
+                              </div>
+                              <div className="ai-prov-sub">
+                                <span>
+                                  {prov.model || meta.defaultModel}
+                                  {prov.provider === 'xkiro' ? ` +${Math.max(0, aiXkiroModels.length - 1)} fallback` : ''}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  {prov.hasCustomKey
+                                    ? prov.maskedKey || 'Encrypted Key'
+                                    : prov.usesEnvFallback
+                                      ? 'Using .env key'
+                                      : 'Missing key'}
+                                </span>
+                              </div>
+                              {prov.lastError ? (
+                                <div className="ai-prov-err">{prov.lastError}</div>
+                              ) : null}
+                            </div>
+                            <div className="ai-prov-ctrls">
+                              <button
+                                type="button"
+                                className="ai-rule-sw"
+                                disabled={aiSaving}
+                                aria-label={prov.enabled ? 'Disable provider' : 'Enable provider'}
+                                onClick={() => handleToggleAiProvider(prov)}
+                              >
+                                <span className={`sw-pill${prov.enabled ? ' on' : ''}`} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn"
+                                disabled={aiSaving}
+                                aria-label="Edit provider"
+                                onClick={() => openEditAiProvider(prov)}
+                              >
+                                <Icon name="edit" />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn r"
+                                disabled={aiSaving}
+                                aria-label="Delete provider"
+                                onClick={() => handleDeleteAiProvider(prov.id)}
+                              >
+                                <Icon name="trash" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="ai-empty-note">
+                      No custom providers added. Add Gemini, OpenAI, Claude, or Grok keys for automatic priority failover, or rely on detected .env keys.
+                    </div>
+                  )}
+
+                  {aiProvError ? (
+                    <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
+                      {aiProvError}
+                    </span>
+                  ) : null}
+                  {!aiProvError && aiProvNotice ? (
+                    <span className="ai-msg ok" style={{ marginTop: 10, marginBottom: 0 }}>
+                      {aiProvNotice}
+                    </span>
+                  ) : null}
+                </div>
 
                 <div className="g ai-card">
                   <div className="ai-card-head">
@@ -3045,7 +3750,7 @@ export default function App() {
 
           {/* Page 11: Link Setup (/ap) */}
           <section className={`pg${cur === 11 ? ' on' : ''}`} id="p11">
-            {!can('admins') ? (
+            {!can('admins') && !can('templates') ? (
               <div className="empty">Access restricted for this admin</div>
             ) : (
               <>
@@ -3961,6 +4666,133 @@ export default function App() {
                     className="go"
                     disabled={submitting}
                     onClick={handleSaveEditAiRule}
+                  >
+                    {submitting ? 'Saving...' : 'Save'}
+                  </button>
+                </div>
+              </>
+            ) : null}
+            {sheet?.type === 'add-ai-provider' || sheet?.type === 'edit-ai-provider' ? (
+              <>
+                <div className="sh-h">
+                  <div
+                    className="ic"
+                    style={{ background: AI_PROVIDER_META[provTypeInput].color }}
+                  >
+                    <Icon name="bot" />
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <b style={{ display: 'block' }}>
+                      {sheet.type === 'edit-ai-provider' ? 'Edit AI Provider' : 'Add AI Provider'}
+                    </b>
+                    <small style={{ color: 'var(--t2)', fontSize: 12 }}>
+                      Encrypted at rest · Failover by priority
+                    </small>
+                  </div>
+                </div>
+                <span className="var-label">Provider Engine</span>
+                <div className="ai-prov-kind-grid">
+                  {(['xkiro', 'gemini', 'openai', 'anthropic', 'xai'] as AiProviderKind[]).map((kind) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      className={`ai-prov-kind-btn${kind === 'xkiro' ? ' full' : ''}${provTypeInput === kind ? ' on' : ''}`}
+                      onClick={() => {
+                        setProvTypeInput(kind);
+                        if (sheet.type === 'add-ai-provider' && (!provLabelInput.trim() || Object.values(AI_PROVIDER_META).some((m) => `${m.badge} Primary` === provLabelInput.trim()))) {
+                          setProvLabelInput(`${AI_PROVIDER_META[kind].badge} Primary`);
+                        }
+                        if (kind === 'xkiro' && !provModelInput.trim()) {
+                          setProvModelInput(XKIRO_DEFAULT_MODELS[0]);
+                        }
+                      }}
+                    >
+                      {kind === 'xkiro' ? 'xKiro Gateway (xkiro.com — Auto Free Model Chain)' : AI_PROVIDER_META[kind].badge}
+                    </button>
+                  ))}
+                </div>
+                {provTypeInput === 'xkiro' ? (
+                  <>
+                    <span className="var-label">xKiro Primary Model (auto-failover across all presets)</span>
+                    <div className="ai-preset-chips">
+                      {aiXkiroModels.map((preset) => {
+                        const shortName = preset.replace(/^qwen\//, '');
+                        const activePreset = (provModelInput.trim() || aiXkiroModels[0]) === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            className={`ai-tchip${activePreset ? ' on' : ''}`}
+                            onClick={() => setProvModelInput(preset)}
+                          >
+                            {shortName}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : null}
+                <input
+                  className="fld"
+                  placeholder={provTypeInput === 'xkiro' ? 'Display Label (e.g. xKiro Primary)' : 'Display Label (e.g. Gemini Backup)'}
+                  value={provLabelInput}
+                  onChange={(e) => setProvLabelInput(e.target.value)}
+                />
+                <input
+                  className="fld"
+                  placeholder={
+                    provTypeInput === 'xkiro'
+                      ? `Optional custom model ID (default: ${AI_PROVIDER_META.xkiro.defaultModel})`
+                      : `Model (default: ${AI_PROVIDER_META[provTypeInput].defaultModel})`
+                  }
+                  style={{ direction: 'ltr' }}
+                  value={provModelInput}
+                  onChange={(e) => setProvModelInput(e.target.value)}
+                />
+                <input
+                  className="fld"
+                  type="password"
+                  autoComplete="off"
+                  style={{ direction: 'ltr' }}
+                  placeholder={
+                    sheet.type === 'edit-ai-provider' && sheet.item.hasCustomKey
+                      ? `New API Key (leave blank to keep ${sheet.item.maskedKey})`
+                      : aiEnvFallbacks[provTypeInput]
+                        ? `API Key (optional — .env fallback ready)`
+                        : `Paste ${AI_PROVIDER_META[provTypeInput].badge} API Key`
+                  }
+                  value={provKeyInput}
+                  onChange={(e) => setProvKeyInput(e.target.value)}
+                />
+                <div
+                  className="perm-all"
+                  role="button"
+                  tabIndex={0}
+                  style={{ borderBottom: 'none', marginBottom: 10 }}
+                  onClick={() => setProvEnabledInput((prev) => !prev)}
+                >
+                  <b>Provider Enabled</b>
+                  <span className={`sw-pill${provEnabledInput ? ' on' : ''}`} />
+                </div>
+                {sheetError ? (
+                  <small style={{ color: 'var(--c)', display: 'block', marginBottom: 10 }}>
+                    {sheetError}
+                  </small>
+                ) : null}
+                <div className="tpl-act">
+                  <button
+                    type="button"
+                    className="go sec"
+                    disabled={submitting}
+                    onClick={() => setSheet(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="go"
+                    disabled={submitting}
+                    onClick={handleSaveAiProvider}
                   >
                     {submitting ? 'Saving...' : 'Save'}
                   </button>

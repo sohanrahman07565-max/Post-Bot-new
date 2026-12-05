@@ -14,6 +14,9 @@ export const AP_CONFIG_PATH = path.resolve(
 export const AI_INBOX_CONFIG_PATH = path.resolve(
   process.env.AI_INBOX_CONFIG_PATH || path.join(path.dirname(DB_PATH), 'ai_inbox_config.json')
 );
+const AI_MASTER_KEY_PATH = path.resolve(
+  path.join(path.dirname(DB_PATH), '.ai_master.key')
+);
 
 export const ADMIN_IDS = new Set<number>(
   String(process.env.ADMIN_IDS || process.env.ADMIN_ID || '')
@@ -24,8 +27,10 @@ export const ADMIN_IDS = new Set<number>(
 );
 
 export function isEnvAdmin(userId: number | string | null | undefined): boolean {
-  if (!userId || ADMIN_IDS.size === 0) return false;
-  return ADMIN_IDS.has(Number(userId));
+  if (userId === null || userId === undefined || ADMIN_IDS.size === 0) return false;
+  const uid = Number(userId);
+  if (!Number.isSafeInteger(uid) || uid <= 0) return false;
+  return ADMIN_IDS.has(uid);
 }
 
 export type ApButtonStyle = 'primary' | 'success' | 'danger' | 'default';
@@ -165,6 +170,14 @@ export const DEFAULT_AI_INBOX_INSTRUCTIONS =
 export const DEFAULT_AI_INBOX_FALLBACK =
   "Thanks for your message! I'm away right now and will reply to you as soon as possible.";
 
+export interface AiInstructionItem {
+  id: string;
+  text: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface BusinessConnectionRecord {
   id: string;
   userId: number;
@@ -174,12 +187,70 @@ export interface BusinessConnectionRecord {
   updatedAt: string;
 }
 
-export interface AiInstructionItem {
+export type AiProviderKind = 'xkiro' | 'gemini' | 'openai' | 'anthropic' | 'xai';
+export type OwnerManualStatus = 'auto' | 'online' | 'offline';
+
+export const XKIRO_API_BASE_URL = 'https://api.xkiro.com/v1';
+export const XKIRO_CHAT_ENDPOINT = `${XKIRO_API_BASE_URL}/chat/completions`;
+export const XKIRO_AUDIO_TRANSCRIPTION_ENDPOINT = `${XKIRO_API_BASE_URL}/audio/transcriptions`;
+export const XKIRO_FREE_MODEL_CHAIN = [
+  'qwen/qwen3.8-omni-flash:free',
+  'qwen/qwen3.8-max:free',
+  'qwen/qwen3.7-flash:free',
+  'qwen/qwen3.6-plus:free',
+  'qwen/qwen3.5-omni-flash:free'
+] as const;
+
+export interface AiProviderRecord {
   id: string;
-  text: string;
+  provider: AiProviderKind;
+  label: string;
+  model: string;
   enabled: boolean;
-  createdAt: string;
+  priority: number;
+  encryptedKey: string;
+  maskedKey: string;
+  quotaCooldownUntil: string | null;
+  lastError: string | null;
+  lastSuccessAt: string | null;
   updatedAt: string;
+}
+
+export interface SafeAiProviderView {
+  id: string;
+  provider: AiProviderKind;
+  label: string;
+  model: string;
+  enabled: boolean;
+  priority: number;
+  hasCustomKey: boolean;
+  maskedKey: string;
+  envAvailable: boolean;
+  usesEnvFallback: boolean;
+  inCooldown: boolean;
+  quotaCooldownUntil: string | null;
+  lastError: string | null;
+  lastSuccessAt: string | null;
+  updatedAt: string;
+}
+
+export interface OwnerPresenceConfig {
+  manualStatus: OwnerManualStatus;
+  pauseTimeoutMinutes: number;
+  lastOwnerActivityAt: string | null;
+  lastOwnerChatId: string | null;
+  lastPauseState: boolean;
+}
+
+export interface OwnerPauseState {
+  paused: boolean;
+  reason: 'manual_online' | 'manual_offline' | 'owner_active' | 'idle';
+  manualStatus: OwnerManualStatus;
+  pauseTimeoutMinutes: number;
+  lastOwnerActivityAt: string | null;
+  lastOwnerChatId: string | null;
+  expiresAt: string | null;
+  remainingSeconds: number;
 }
 
 export interface AiInboxConfig {
@@ -188,7 +259,264 @@ export interface AiInboxConfig {
   instructionItems: AiInstructionItem[];
   fallbackMessage: string;
   connections: Record<string, BusinessConnectionRecord>;
+  ownerPresence: OwnerPresenceConfig;
+  providers: AiProviderRecord[];
+  allQuotaPausedUntil: string | null;
+  allQuotaLastTriggeredAt: string | null;
   updatedAt: string | null;
+}
+
+const VALID_AI_PROVIDERS = new Set<AiProviderKind>(['xkiro', 'gemini', 'openai', 'anthropic', 'xai']);
+
+export function sanitizeAiProviderKind(raw: unknown): AiProviderKind {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase();
+  if (s === 'xkiro' || s === 'xkiro.com' || s === 'kiro') return 'xkiro';
+  if (s === 'openai' || s === 'chatgpt' || s === 'gpt') return 'openai';
+  if (s === 'anthropic' || s === 'claude') return 'anthropic';
+  if (s === 'xai' || s === 'grok') return 'xai';
+  return 'gemini';
+}
+
+export function getDefaultLabelForProvider(provider: AiProviderKind): string {
+  switch (provider) {
+    case 'xkiro':
+      return 'xKiro Gateway';
+    case 'openai':
+      return 'OpenAI / ChatGPT';
+    case 'anthropic':
+      return 'Anthropic / Claude';
+    case 'xai':
+      return 'xAI / Grok';
+    default:
+      return 'Google Gemini';
+  }
+}
+
+export function getDefaultModelForProvider(provider: AiProviderKind, mode: 'inbox' | 'agent' = 'inbox'): string {
+  switch (provider) {
+    case 'xkiro':
+      return XKIRO_FREE_MODEL_CHAIN[0];
+    case 'openai':
+      return 'gpt-4o-mini';
+    case 'anthropic':
+      return 'claude-3-5-haiku-latest';
+    case 'xai':
+      return 'grok-3-mini-fast';
+    default:
+      return mode === 'agent' ? 'gemini-4-hydrogen' : 'gemini-2.5-flash';
+  }
+}
+
+const xkiroModelCooldowns = new Map<string, number>();
+
+export function clearXkiroModelCooldowns(): void {
+  xkiroModelCooldowns.clear();
+}
+
+export function markXkiroModelCooldown(model: string, cooldownMs = 2 * 60_000): void {
+  const clean = String(model || '').trim();
+  if (!clean) return;
+  xkiroModelCooldowns.set(clean, Date.now() + Math.max(15_000, cooldownMs));
+}
+
+export function isXkiroModelInCooldown(model: string, nowMs = Date.now()): boolean {
+  const until = xkiroModelCooldowns.get(String(model || '').trim()) || 0;
+  if (!until) return false;
+  if (until <= nowMs) {
+    xkiroModelCooldowns.delete(String(model || '').trim());
+    return false;
+  }
+  return true;
+}
+
+export function resolveXkiroModelChain(primaryModel?: string, preferOmniForAudio = false): string[] {
+  const custom = String(primaryModel || '').trim();
+  const baseList: string[] = [];
+  if (custom) {
+    baseList.push(custom);
+  }
+  if (preferOmniForAudio) {
+    for (const m of ['qwen/qwen3.8-omni-flash:free', 'qwen/qwen3.5-omni-flash:free']) {
+      if (!baseList.includes(m)) baseList.push(m);
+    }
+  }
+  for (const m of XKIRO_FREE_MODEL_CHAIN) {
+    if (!baseList.includes(m)) baseList.push(m);
+  }
+  const active = baseList.filter((m) => !isXkiroModelInCooldown(m));
+  return active.length > 0 ? active : baseList;
+}
+
+function getOrCreateAiEncryptionKey(): Buffer {
+  const envSecret = String(process.env.AI_KEY_SECRET || '').trim();
+  if (envSecret) {
+    return crypto.createHash('sha256').update(envSecret).digest();
+  }
+  try {
+    if (fs.existsSync(AI_MASTER_KEY_PATH)) {
+      const hex = fs.readFileSync(AI_MASTER_KEY_PATH, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        return Buffer.from(hex, 'hex');
+      }
+    }
+  } catch {}
+  const generated = crypto.randomBytes(32);
+  try {
+    fs.mkdirSync(path.dirname(AI_MASTER_KEY_PATH), { recursive: true });
+    fs.writeFileSync(AI_MASTER_KEY_PATH, generated.toString('hex'), { mode: 0o600 });
+  } catch {}
+  return generated;
+}
+
+export function encryptAiApiKey(plainKey: string): string {
+  const clean = String(plainKey || '').trim();
+  if (!clean) return '';
+  const masterKey = getOrCreateAiEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', masterKey, iv);
+  const encrypted = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+export function decryptAiApiKey(stored: string): string | null {
+  const clean = String(stored || '').trim();
+  if (!clean) return null;
+  if (!clean.startsWith('v1:')) return null;
+  const parts = clean.split(':');
+  if (parts.length !== 4) return null;
+  try {
+    const iv = Buffer.from(parts[1], 'hex');
+    const tag = Buffer.from(parts[2], 'hex');
+    const ciphertext = Buffer.from(parts[3], 'hex');
+    const masterKey = getOrCreateAiEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', masterKey, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8').trim();
+    return plain || null;
+  } catch {
+    return null;
+  }
+}
+
+export function maskApiKey(rawKey: string): string {
+  const clean = String(rawKey || '').trim();
+  if (!clean) return '';
+  if (clean.length <= 8) {
+    return `••••${clean.slice(-2)}`;
+  }
+  return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+}
+
+export function getEnvApiKeyForProvider(provider: AiProviderKind): string | null {
+  let val = '';
+  if (provider === 'xkiro') {
+    val = String(process.env.XKIRO_API_KEY || '').trim();
+  } else if (provider === 'gemini') {
+    val = String(process.env.GEMINI_API_KEY || '').trim();
+    if (val === 'MY_GEMINI_API_KEY') val = '';
+  } else if (provider === 'openai') {
+    val = String(process.env.OPENAI_API_KEY || '').trim();
+  } else if (provider === 'anthropic') {
+    val = String(process.env.ANTHROPIC_API_KEY || '').trim();
+  } else if (provider === 'xai') {
+    val = String(process.env.XAI_API_KEY || '').trim();
+  }
+  return val || null;
+}
+
+export function getEnvAiFallbackAvailability(): Record<AiProviderKind, boolean> {
+  return {
+    xkiro: Boolean(getEnvApiKeyForProvider('xkiro')),
+    gemini: Boolean(getEnvApiKeyForProvider('gemini')),
+    openai: Boolean(getEnvApiKeyForProvider('openai')),
+    anthropic: Boolean(getEnvApiKeyForProvider('anthropic')),
+    xai: Boolean(getEnvApiKeyForProvider('xai'))
+  };
+}
+
+function sanitizeOwnerManualStatus(val: unknown): OwnerManualStatus {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'online') return 'online';
+  if (s === 'offline') return 'offline';
+  return 'auto';
+}
+
+function clampOwnerTimeoutMinutes(val: unknown, fallback = 7): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(1, Math.min(120, Math.round(num)));
+}
+
+function parseOwnerPresence(raw: unknown): OwnerPresenceConfig {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    manualStatus: sanitizeOwnerManualStatus(obj.manualStatus),
+    pauseTimeoutMinutes: clampOwnerTimeoutMinutes(obj.pauseTimeoutMinutes, 7),
+    lastOwnerActivityAt:
+      typeof obj.lastOwnerActivityAt === 'string' && obj.lastOwnerActivityAt
+        ? obj.lastOwnerActivityAt
+        : null,
+    lastOwnerChatId:
+      typeof obj.lastOwnerChatId === 'string' && obj.lastOwnerChatId ? obj.lastOwnerChatId : null,
+    lastPauseState: Boolean(obj.lastPauseState)
+  };
+}
+
+function parseAiProvidersList(raw: unknown): AiProviderRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AiProviderRecord[] = [];
+  const seenIds = new Set<string>();
+  const now = new Date().toISOString();
+
+  for (let i = 0; i < Math.min(raw.length, 30); i++) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const provider = sanitizeAiProviderKind(obj.provider);
+    if (!VALID_AI_PROVIDERS.has(provider)) continue;
+
+    let id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    if (!id || seenIds.has(id)) {
+      id = `${provider}_${crypto.randomBytes(4).toString('hex')}`;
+    }
+    seenIds.add(id);
+
+    const encryptedKey = typeof obj.encryptedKey === 'string' ? obj.encryptedKey.trim() : '';
+    const decrypted = encryptedKey ? decryptAiApiKey(encryptedKey) : null;
+    const maskedKey =
+      decrypted
+        ? maskApiKey(decrypted)
+        : typeof obj.maskedKey === 'string' && obj.maskedKey
+          ? obj.maskedKey
+          : '';
+
+    out.push({
+      id,
+      provider,
+      label: String(obj.label || '').trim().slice(0, 60) || getDefaultLabelForProvider(provider),
+      model: String(obj.model || '').trim().slice(0, 80),
+      enabled: obj.enabled !== false,
+      priority: Number.isFinite(Number(obj.priority)) ? Number(obj.priority) : out.length,
+      encryptedKey,
+      maskedKey,
+      quotaCooldownUntil:
+        typeof obj.quotaCooldownUntil === 'string' && obj.quotaCooldownUntil
+          ? obj.quotaCooldownUntil
+          : null,
+      lastError:
+        typeof obj.lastError === 'string' && obj.lastError ? obj.lastError.slice(0, 160) : null,
+      lastSuccessAt:
+        typeof obj.lastSuccessAt === 'string' && obj.lastSuccessAt ? obj.lastSuccessAt : null,
+      updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : now
+    });
+  }
+
+  return out
+    .sort((a, b) => a.priority - b.priority)
+    .map((p, idx) => ({ ...p, priority: idx }));
 }
 
 function makeAiInstructionItem(
@@ -256,6 +584,10 @@ export function readAiInboxConfig(): AiInboxConfig {
     instructionItems: defaultItems,
     fallbackMessage: DEFAULT_AI_INBOX_FALLBACK,
     connections: {},
+    ownerPresence: parseOwnerPresence({}),
+    providers: [],
+    allQuotaPausedUntil: null,
+    allQuotaLastTriggeredAt: null,
     updatedAt: null
   };
   try {
@@ -286,6 +618,16 @@ export function readAiInboxConfig(): AiInboxConfig {
       instructionItems,
       fallbackMessage: String(parsed.fallbackMessage || '').trim() || DEFAULT_AI_INBOX_FALLBACK,
       connections,
+      ownerPresence: parseOwnerPresence(parsed.ownerPresence),
+      providers: parseAiProvidersList(parsed.providers),
+      allQuotaPausedUntil:
+        typeof parsed.allQuotaPausedUntil === 'string' && parsed.allQuotaPausedUntil
+          ? parsed.allQuotaPausedUntil
+          : null,
+      allQuotaLastTriggeredAt:
+        typeof parsed.allQuotaLastTriggeredAt === 'string' && parsed.allQuotaLastTriggeredAt
+          ? parsed.allQuotaLastTriggeredAt
+          : null,
       updatedAt: parsed.updatedAt ? String(parsed.updatedAt) : null
     };
   } catch {
@@ -322,6 +664,14 @@ export function saveAiInboxConfig(patch: Partial<AiInboxConfig>): AiInboxConfig 
         ? String(patch.fallbackMessage || '').trim() || DEFAULT_AI_INBOX_FALLBACK
         : cur.fallbackMessage,
     connections: patch.connections ? patch.connections : cur.connections,
+    ownerPresence: patch.ownerPresence ? parseOwnerPresence(patch.ownerPresence) : cur.ownerPresence,
+    providers: Array.isArray(patch.providers) ? parseAiProvidersList(patch.providers) : cur.providers,
+    allQuotaPausedUntil:
+      patch.allQuotaPausedUntil !== undefined ? patch.allQuotaPausedUntil : cur.allQuotaPausedUntil,
+    allQuotaLastTriggeredAt:
+      patch.allQuotaLastTriggeredAt !== undefined
+        ? patch.allQuotaLastTriggeredAt
+        : cur.allQuotaLastTriggeredAt,
     updatedAt: new Date().toISOString()
   };
   fs.mkdirSync(path.dirname(AI_INBOX_CONFIG_PATH), { recursive: true });
@@ -421,6 +771,455 @@ export function removeBusinessConnection(connectionId: string): AiInboxConfig {
   const nextConnections = { ...cur.connections };
   delete nextConnections[cid];
   return saveAiInboxConfig({ connections: nextConnections });
+}
+
+export function evaluateOwnerPauseState(presence: OwnerPresenceConfig, nowMs = Date.now()): OwnerPauseState {
+  const timeoutMin = clampOwnerTimeoutMinutes(presence.pauseTimeoutMinutes, 7);
+  if (presence.manualStatus === 'online') {
+    return {
+      paused: true,
+      reason: 'manual_online',
+      manualStatus: 'online',
+      pauseTimeoutMinutes: timeoutMin,
+      lastOwnerActivityAt: presence.lastOwnerActivityAt,
+      lastOwnerChatId: presence.lastOwnerChatId,
+      expiresAt: null,
+      remainingSeconds: 0
+    };
+  }
+  if (presence.manualStatus === 'offline') {
+    return {
+      paused: false,
+      reason: 'manual_offline',
+      manualStatus: 'offline',
+      pauseTimeoutMinutes: timeoutMin,
+      lastOwnerActivityAt: presence.lastOwnerActivityAt,
+      lastOwnerChatId: presence.lastOwnerChatId,
+      expiresAt: null,
+      remainingSeconds: 0
+    };
+  }
+  if (presence.lastOwnerActivityAt) {
+    const actMs = Date.parse(presence.lastOwnerActivityAt);
+    if (Number.isFinite(actMs)) {
+      const expiresMs = actMs + timeoutMin * 60_000;
+      if (nowMs < expiresMs) {
+        return {
+          paused: true,
+          reason: 'owner_active',
+          manualStatus: 'auto',
+          pauseTimeoutMinutes: timeoutMin,
+          lastOwnerActivityAt: presence.lastOwnerActivityAt,
+          lastOwnerChatId: presence.lastOwnerChatId,
+          expiresAt: new Date(expiresMs).toISOString(),
+          remainingSeconds: Math.max(1, Math.ceil((expiresMs - nowMs) / 1000))
+        };
+      }
+    }
+  }
+  return {
+    paused: false,
+    reason: 'idle',
+    manualStatus: 'auto',
+    pauseTimeoutMinutes: timeoutMin,
+    lastOwnerActivityAt: presence.lastOwnerActivityAt,
+    lastOwnerChatId: presence.lastOwnerChatId,
+    expiresAt: null,
+    remainingSeconds: 0
+  };
+}
+
+export function getOwnerPauseState(nowMs = Date.now()): OwnerPauseState {
+  const cfg = readAiInboxConfig();
+  return evaluateOwnerPauseState(cfg.ownerPresence, nowMs);
+}
+
+export function recordOwnerBusinessActivity(
+  ownerId: number | string,
+  chatId?: string | number | null
+): { state: OwnerPauseState; transitionedToPaused: boolean } {
+  const cur = readAiInboxConfig();
+  const prevState = evaluateOwnerPauseState(cur.ownerPresence);
+  const nowIso = new Date().toISOString();
+  const nextPresence: OwnerPresenceConfig = {
+    ...cur.ownerPresence,
+    lastOwnerActivityAt: nowIso,
+    lastOwnerChatId: chatId != null ? String(chatId) : cur.ownerPresence.lastOwnerChatId,
+    lastPauseState: cur.ownerPresence.manualStatus === 'offline' ? false : true
+  };
+  saveAiInboxConfig({ ownerPresence: nextPresence });
+  const nextState = evaluateOwnerPauseState(nextPresence);
+  const transitionedToPaused = !prevState.paused && nextState.paused;
+  if (transitionedToPaused) {
+    try {
+      logActivityEvent({
+        actorRole: 'owner',
+        actorId: String(ownerId),
+        actionType: 'owner_online_paused',
+        targetType: 'business_inbox',
+        targetId: chatId != null ? String(chatId) : undefined,
+        details: `Owner active in Business Inbox; AI auto-reply silently paused for ${nextPresence.pauseTimeoutMinutes}m`
+      });
+    } catch {}
+  }
+  return { state: nextState, transitionedToPaused };
+}
+
+export function setOwnerPresenceConfig(updates: {
+  manualStatus?: OwnerManualStatus;
+  pauseTimeoutMinutes?: number;
+}): OwnerPauseState {
+  const cur = readAiInboxConfig();
+  const nextStatus =
+    updates.manualStatus !== undefined
+      ? sanitizeOwnerManualStatus(updates.manualStatus)
+      : cur.ownerPresence.manualStatus;
+  const nextTimeout =
+    updates.pauseTimeoutMinutes !== undefined
+      ? clampOwnerTimeoutMinutes(updates.pauseTimeoutMinutes, cur.ownerPresence.pauseTimeoutMinutes)
+      : cur.ownerPresence.pauseTimeoutMinutes;
+
+  const nextPresence: OwnerPresenceConfig = {
+    ...cur.ownerPresence,
+    manualStatus: nextStatus,
+    pauseTimeoutMinutes: nextTimeout,
+    lastOwnerActivityAt:
+      nextStatus === 'offline' ? null : cur.ownerPresence.lastOwnerActivityAt
+  };
+  const nextState = evaluateOwnerPauseState(nextPresence);
+  nextPresence.lastPauseState = nextState.paused;
+  saveAiInboxConfig({ ownerPresence: nextPresence });
+  return nextState;
+}
+
+export function getSafeAiProviders(): SafeAiProviderView[] {
+  const cfg = readAiInboxConfig();
+  const nowMs = Date.now();
+  const envMap = getEnvAiFallbackAvailability();
+  return cfg.providers.map((p) => {
+    const cooldownMs = p.quotaCooldownUntil ? Date.parse(p.quotaCooldownUntil) : 0;
+    const inCooldown = Boolean(cooldownMs && Number.isFinite(cooldownMs) && cooldownMs > nowMs);
+    const hasCustomKey = Boolean(p.encryptedKey && decryptAiApiKey(p.encryptedKey));
+    const envAvailable = envMap[p.provider];
+    return {
+      id: p.id,
+      provider: p.provider,
+      label: p.label,
+      model: p.model,
+      enabled: p.enabled,
+      priority: p.priority,
+      hasCustomKey,
+      maskedKey: p.maskedKey || (envAvailable ? '.env key' : ''),
+      envAvailable,
+      usesEnvFallback: !hasCustomKey && envAvailable,
+      inCooldown,
+      quotaCooldownUntil: inCooldown ? p.quotaCooldownUntil : null,
+      lastError: inCooldown ? p.lastError : null,
+      lastSuccessAt: p.lastSuccessAt,
+      updatedAt: p.updatedAt
+    };
+  });
+}
+
+export interface ResolvedAiCredential {
+  id: string;
+  provider: AiProviderKind;
+  label: string;
+  model: string;
+  apiKey: string;
+  source: 'panel' | 'env';
+}
+
+export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
+  available: ResolvedAiCredential[];
+  inCooldownCount: number;
+  totalConfiguredCount: number;
+} {
+  const cfg = readAiInboxConfig();
+  const available: ResolvedAiCredential[] = [];
+  let inCooldownCount = 0;
+  let totalConfiguredCount = 0;
+  const coveredProvidersWithoutCustom = new Set<AiProviderKind>();
+  const usedFingerprints = new Set<string>();
+
+  for (const p of cfg.providers) {
+    const customKey = p.encryptedKey ? decryptAiApiKey(p.encryptedKey) : null;
+    const envKey = getEnvApiKeyForProvider(p.provider);
+    if (!customKey) {
+      coveredProvidersWithoutCustom.add(p.provider);
+    }
+    if (!p.enabled) continue;
+    const apiKey = customKey || envKey;
+    if (!apiKey) continue;
+
+    totalConfiguredCount += 1;
+    const cdMs = p.quotaCooldownUntil ? Date.parse(p.quotaCooldownUntil) : 0;
+    if (cdMs && Number.isFinite(cdMs) && cdMs > nowMs) {
+      inCooldownCount += 1;
+      continue;
+    }
+
+    const fp = `${p.provider}:${apiKey}`;
+    if (usedFingerprints.has(fp)) continue;
+    usedFingerprints.add(fp);
+
+    available.push({
+      id: p.id,
+      provider: p.provider,
+      label: p.label,
+      model: p.model,
+      apiKey,
+      source: customKey ? 'panel' : 'env'
+    });
+  }
+
+  // Always include available .env provider keys as seamless automatic fallbacks unless disabled explicitly
+  const defaultOrder: AiProviderKind[] = ['xkiro', 'gemini', 'openai', 'anthropic', 'xai'];
+  for (const prov of defaultOrder) {
+    if (coveredProvidersWithoutCustom.has(prov)) continue;
+    const envKey = getEnvApiKeyForProvider(prov);
+    if (!envKey) continue;
+    const fp = `${prov}:${envKey}`;
+    if (usedFingerprints.has(fp)) continue;
+    usedFingerprints.add(fp);
+
+    // Check if there's an implicit cooldown entry stored in bot_settings for env-only provider
+    const envCooldownRow = db
+      .prepare(`SELECT setting_value FROM bot_settings WHERE setting_key = ?`)
+      .get(`ai_env_cd_${prov}`) as { setting_value: string } | undefined;
+    const envCdMs = envCooldownRow?.setting_value ? Date.parse(envCooldownRow.setting_value) : 0;
+    totalConfiguredCount += 1;
+    if (envCdMs && Number.isFinite(envCdMs) && envCdMs > nowMs) {
+      inCooldownCount += 1;
+      continue;
+    }
+
+    available.push({
+      id: `env:${prov}`,
+      provider: prov,
+      label: `${getDefaultLabelForProvider(prov)} (.env)`,
+      model: '',
+      apiKey: envKey,
+      source: 'env'
+    });
+  }
+
+  return { available, inCooldownCount, totalConfiguredCount };
+}
+
+export function upsertAiProviderConfig(input: {
+  id?: string;
+  provider: AiProviderKind | string;
+  label?: string;
+  model?: string;
+  apiKey?: string;
+  enabled?: boolean;
+}): { config: AiInboxConfig; provider: SafeAiProviderView } {
+  const cur = readAiInboxConfig();
+  const providerKind = sanitizeAiProviderKind(input.provider);
+  const nowIso = new Date().toISOString();
+  const cleanId = String(input.id || '').trim();
+  const cleanKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+  const cleanLabel =
+    typeof input.label === 'string' && input.label.trim()
+      ? input.label.trim().slice(0, 60)
+      : getDefaultLabelForProvider(providerKind);
+  const cleanModel = typeof input.model === 'string' ? input.model.trim().slice(0, 80) : '';
+
+  const list = cur.providers.slice();
+  const idx = cleanId ? list.findIndex((p) => p.id === cleanId) : -1;
+
+  let targetId = cleanId;
+  if (idx >= 0) {
+    const prev = list[idx];
+    const nextEncrypted = cleanKey ? encryptAiApiKey(cleanKey) : prev.encryptedKey;
+    const nextMasked = cleanKey ? maskApiKey(cleanKey) : prev.maskedKey;
+    list[idx] = {
+      ...prev,
+      provider: providerKind,
+      label: typeof input.label === 'string' ? cleanLabel : prev.label,
+      model: typeof input.model === 'string' ? cleanModel : prev.model,
+      enabled: typeof input.enabled === 'boolean' ? input.enabled : prev.enabled,
+      encryptedKey: nextEncrypted,
+      maskedKey: nextMasked,
+      quotaCooldownUntil: cleanKey || input.enabled === true ? null : prev.quotaCooldownUntil,
+      lastError: cleanKey || input.enabled === true ? null : prev.lastError,
+      updatedAt: nowIso
+    };
+  } else {
+    targetId = `${providerKind}_${crypto.randomBytes(4).toString('hex')}`;
+    const envKey = getEnvApiKeyForProvider(providerKind);
+    if (!cleanKey && !envKey) {
+      throw new Error(`API key is required for ${getDefaultLabelForProvider(providerKind)}`);
+    }
+    list.push({
+      id: targetId,
+      provider: providerKind,
+      label: cleanLabel,
+      model: cleanModel,
+      enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
+      priority: list.length,
+      encryptedKey: cleanKey ? encryptAiApiKey(cleanKey) : '',
+      maskedKey: cleanKey ? maskApiKey(cleanKey) : '',
+      quotaCooldownUntil: null,
+      lastError: null,
+      lastSuccessAt: null,
+      updatedAt: nowIso
+    });
+  }
+
+  // Adding or editing a key clears global all-quota pause so the new/updated key is retried immediately
+  if (providerKind === 'xkiro') {
+    clearXkiroModelCooldowns();
+  }
+  try {
+    db.prepare(`DELETE FROM bot_settings WHERE setting_key = ?`).run(`ai_env_cd_${providerKind}`);
+  } catch {}
+  const nextCfg = saveAiInboxConfig({
+    providers: list,
+    allQuotaPausedUntil: null
+  });
+  const view = getSafeAiProviders().find((v) => v.id === targetId)!;
+  return { config: nextCfg, provider: view };
+}
+
+export function deleteAiProviderConfig(id: string): { config: AiInboxConfig; deleted: boolean } {
+  const cur = readAiInboxConfig();
+  const cleanId = String(id || '').trim();
+  const next = cur.providers.filter((p) => p.id !== cleanId);
+  if (next.length === cur.providers.length) {
+    return { config: cur, deleted: false };
+  }
+  const config = saveAiInboxConfig({ providers: next });
+  return { config, deleted: true };
+}
+
+export function reorderAiProvidersConfig(orderedIds: string[]): AiInboxConfig {
+  const cur = readAiInboxConfig();
+  const byId = new Map(cur.providers.map((p) => [p.id, p]));
+  const next: AiProviderRecord[] = [];
+  for (const rawId of orderedIds) {
+    const found = byId.get(String(rawId || '').trim());
+    if (found) {
+      next.push(found);
+      byId.delete(found.id);
+    }
+  }
+  for (const leftover of byId.values()) {
+    next.push(leftover);
+  }
+  return saveAiInboxConfig({
+    providers: next.map((p, idx) => ({ ...p, priority: idx }))
+  });
+}
+
+export function clearAllAiCooldowns(): AiInboxConfig {
+  const cur = readAiInboxConfig();
+  clearXkiroModelCooldowns();
+  try {
+    db.prepare(`DELETE FROM bot_settings WHERE setting_key LIKE 'ai_env_cd_%'`).run();
+  } catch {}
+  return saveAiInboxConfig({
+    providers: cur.providers.map((p) => ({
+      ...p,
+      quotaCooldownUntil: null,
+      lastError: null
+    })),
+    allQuotaPausedUntil: null
+  });
+}
+
+export function markAiProviderExecutionResult(
+  credId: string,
+  provider: AiProviderKind,
+  result: { ok: boolean; isQuota?: boolean; cooldownMs?: number; errorSummary?: string }
+): void {
+  const nowIso = new Date().toISOString();
+  if (credId.startsWith('env:')) {
+    const key = `ai_env_cd_${provider}`;
+    try {
+      if (result.ok) {
+        db.prepare(`DELETE FROM bot_settings WHERE setting_key = ?`).run(key);
+        const cur = readAiInboxConfig();
+        if (cur.allQuotaPausedUntil) {
+          saveAiInboxConfig({ allQuotaPausedUntil: null });
+        }
+      } else if (result.cooldownMs && result.cooldownMs > 0) {
+        const untilIso = new Date(Date.now() + result.cooldownMs).toISOString();
+        db.prepare(
+          `INSERT INTO bot_settings (setting_key, setting_value, category, updated_at)
+           VALUES (?, ?, 'ai_cooldown', datetime('now'))
+           ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = datetime('now')`
+        ).run(key, untilIso);
+      }
+    } catch {}
+    return;
+  }
+
+  const cur = readAiInboxConfig();
+  const idx = cur.providers.findIndex((p) => p.id === credId);
+  if (idx < 0) return;
+  const list = cur.providers.slice();
+  const existing = list[idx];
+  if (result.ok) {
+    list[idx] = {
+      ...existing,
+      quotaCooldownUntil: null,
+      lastError: null,
+      lastSuccessAt: nowIso
+    };
+    saveAiInboxConfig({ providers: list, allQuotaPausedUntil: null });
+  } else {
+    const untilIso =
+      result.cooldownMs && result.cooldownMs > 0
+        ? new Date(Date.now() + result.cooldownMs).toISOString()
+        : existing.quotaCooldownUntil;
+    list[idx] = {
+      ...existing,
+      quotaCooldownUntil: untilIso,
+      lastError: result.errorSummary ? String(result.errorSummary).slice(0, 160) : existing.lastError
+    };
+    saveAiInboxConfig({ providers: list });
+  }
+}
+
+export function getAiQuotaPauseState(nowMs = Date.now()): {
+  paused: boolean;
+  until: string | null;
+  remainingSeconds: number;
+} {
+  const cfg = readAiInboxConfig();
+  const creds = getOrderedActiveAiCredentials(nowMs);
+  if (creds.available.length > 0) {
+    return { paused: false, until: null, remainingSeconds: 0 };
+  }
+  if (creds.totalConfiguredCount > 0 && creds.inCooldownCount >= creds.totalConfiguredCount) {
+    const untilMs = cfg.allQuotaPausedUntil ? Date.parse(cfg.allQuotaPausedUntil) : 0;
+    if (untilMs && Number.isFinite(untilMs) && untilMs > nowMs) {
+      return {
+        paused: true,
+        until: cfg.allQuotaPausedUntil,
+        remainingSeconds: Math.max(1, Math.ceil((untilMs - nowMs) / 1000))
+      };
+    }
+    return { paused: true, until: null, remainingSeconds: 60 };
+  }
+  return { paused: false, until: null, remainingSeconds: 0 };
+}
+
+export function setAllAiQuotaPaused(durationMs = 15 * 60_000): {
+  until: string;
+  transitioned: boolean;
+} {
+  const cur = readAiInboxConfig();
+  const prevMs = cur.allQuotaPausedUntil ? Date.parse(cur.allQuotaPausedUntil) : 0;
+  const wasActive = Boolean(prevMs && Number.isFinite(prevMs) && prevMs > Date.now());
+  const until = new Date(Date.now() + Math.max(30_000, durationMs)).toISOString();
+  saveAiInboxConfig({
+    allQuotaPausedUntil: until,
+    allQuotaLastTriggeredAt: new Date().toISOString()
+  });
+  return { until, transitioned: !wasActive };
 }
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
@@ -567,6 +1366,31 @@ db.exec(`
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  CREATE TABLE IF NOT EXISTS bot_settings (
+    setting_key TEXT PRIMARY KEY,
+    setting_value TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'general',
+    updated_by INTEGER,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS activity_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_role TEXT NOT NULL DEFAULT 'system',
+    actor_id TEXT,
+    actor_name TEXT,
+    action_type TEXT NOT NULL,
+    target_type TEXT,
+    target_id TEXT,
+    target_name TEXT,
+    details TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_activity_logs_action_type ON activity_logs(action_type, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_activity_logs_target ON activity_logs(target_id, created_at DESC);
 `);
 
 for (const col of [
@@ -750,7 +1574,7 @@ export function parseTelegramLinkOrId(input: string) {
 }
 
 export function isUserBanned(userId: number | string | null | undefined): boolean {
-  if (!userId || isEnvAdmin(userId)) return false;
+  if (!userId || isAuthorizedAdmin(userId)) return false;
   const row = db.prepare(`SELECT banned FROM bot_users WHERE user_id = ?`).get(Number(userId)) as
     | { banned: number }
     | undefined;
@@ -805,6 +1629,88 @@ export function parsePermissionsJson(raw: string | null | undefined, isSuper = f
   }
 }
 
+export interface AdminAccessInfo {
+  isAdmin: boolean;
+  isSuper: boolean;
+  isEnvOwner: boolean;
+  adminId: string | null;
+  permissions: AdminPermissions;
+}
+
+export function getAdminAccess(userId: number | string | null | undefined): AdminAccessInfo {
+  const raw = String(userId ?? '').trim();
+  const emptyPerms = normalizePermissions({}, false);
+  if (!raw) {
+    return { isAdmin: false, isSuper: false, isEnvOwner: false, adminId: null, permissions: emptyPerms };
+  }
+
+  const normalizedNumeric = /^\d{1,20}$/.test(raw) ? String(Number(raw)) : '';
+  if (normalizedNumeric && isEnvAdmin(Number(normalizedNumeric))) {
+    return {
+      isAdmin: true,
+      isSuper: true,
+      isEnvOwner: true,
+      adminId: normalizedNumeric,
+      permissions: buildFullPermissions()
+    };
+  }
+
+  const row = normalizedNumeric
+    ? (db
+        .prepare(
+          `SELECT admin_id, permissions_json, is_super
+           FROM admin_accounts
+           WHERE TRIM(admin_id) = ? OR (admin_id GLOB '[0-9]*' AND CAST(admin_id AS INTEGER) = ?)
+           LIMIT 1`
+        )
+        .get(normalizedNumeric, Number(normalizedNumeric)) as
+        | { admin_id: string; permissions_json: string; is_super: number }
+        | undefined)
+    : (db
+        .prepare(
+          `SELECT admin_id, permissions_json, is_super
+           FROM admin_accounts
+           WHERE TRIM(admin_id) = ?
+           LIMIT 1`
+        )
+        .get(raw) as
+        | { admin_id: string; permissions_json: string; is_super: number }
+        | undefined);
+
+  if (!row) {
+    return { isAdmin: false, isSuper: false, isEnvOwner: false, adminId: null, permissions: emptyPerms };
+  }
+
+  const isSuper = Boolean(row.is_super) || isEnvAdmin(row.admin_id);
+  const permissions = parsePermissionsJson(row.permissions_json, isSuper);
+  const hasAnyPerm = isSuper || ALL_PERMISSION_KEYS.some((k) => Boolean(permissions[k]));
+  return {
+    isAdmin: hasAnyPerm,
+    isSuper,
+    isEnvOwner: isEnvAdmin(row.admin_id),
+    adminId: String(row.admin_id),
+    permissions
+  };
+}
+
+export function getAdminPermissions(userId: number | string | null | undefined): AdminPermissions {
+  return getAdminAccess(userId).permissions;
+}
+
+export function isAuthorizedAdmin(
+  userId: number | string | null | undefined,
+  requiredPermission?: AdminPermissionKey | AdminPermissionKey[]
+): boolean {
+  const access = getAdminAccess(userId);
+  if (!access.isAdmin) return false;
+  if (!requiredPermission) return true;
+  if (access.isSuper) return true;
+  if (Array.isArray(requiredPermission)) {
+    return requiredPermission.some((perm) => Boolean(access.permissions[perm]));
+  }
+  return Boolean(access.permissions[requiredPermission]);
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -829,4 +1735,327 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 export function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(String(token || '')).digest('hex');
 }
+
+export interface BotSettingItem {
+  key: string;
+  value: string;
+  category: string;
+  updatedBy: number | null;
+  updatedAt: string;
+}
+
+function mapBotSettingRow(row: any): BotSettingItem {
+  return {
+    key: String(row.setting_key),
+    value: String(row.setting_value ?? ''),
+    category: String(row.category || 'general'),
+    updatedBy: row.updated_by != null ? Number(row.updated_by) : null,
+    updatedAt: String(row.updated_at || '')
+  };
+}
+
+export function listBotSettings(category?: string, limit = 100): BotSettingItem[] {
+  const safeLimit = Math.max(1, Math.min(200, Number(limit) || 100));
+  const cleanCat = String(category || '').trim();
+  const rows = cleanCat
+    ? (db
+        .prepare(
+          `SELECT setting_key, setting_value, category, updated_by, updated_at
+           FROM bot_settings
+           WHERE LOWER(category) = LOWER(?)
+           ORDER BY updated_at DESC, setting_key ASC
+           LIMIT ?`
+        )
+        .all(cleanCat, safeLimit) as any[])
+    : (db
+        .prepare(
+          `SELECT setting_key, setting_value, category, updated_by, updated_at
+           FROM bot_settings
+           ORDER BY updated_at DESC, setting_key ASC
+           LIMIT ?`
+        )
+        .all(safeLimit) as any[]);
+  return rows.map(mapBotSettingRow);
+}
+
+export function getBotSetting(key: string): BotSettingItem | null {
+  const cleanKey = String(key || '').trim();
+  if (!cleanKey) return null;
+  const row = db
+    .prepare(
+      `SELECT setting_key, setting_value, category, updated_by, updated_at
+       FROM bot_settings
+       WHERE setting_key = ?`
+    )
+    .get(cleanKey);
+  return row ? mapBotSettingRow(row) : null;
+}
+
+export function setBotSetting(
+  key: string,
+  value: string,
+  category = 'general',
+  updatedBy?: number | null
+): BotSettingItem {
+  const cleanKey = String(key || '').trim().slice(0, 120);
+  if (!cleanKey) {
+    throw new Error('Setting key cannot be empty');
+  }
+  const cleanVal = String(value ?? '').slice(0, 4000);
+  const cleanCat = String(category || 'general').trim().slice(0, 60) || 'general';
+  const uid = updatedBy && Number.isSafeInteger(Number(updatedBy)) ? Number(updatedBy) : null;
+  db.prepare(
+    `INSERT INTO bot_settings (setting_key, setting_value, category, updated_by, updated_at)
+     VALUES (?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(setting_key) DO UPDATE SET
+       setting_value = excluded.setting_value,
+       category = excluded.category,
+       updated_by = excluded.updated_by,
+       updated_at = datetime('now')`
+  ).run(cleanKey, cleanVal, cleanCat, uid);
+  return getBotSetting(cleanKey)!;
+}
+
+export function deleteBotSetting(key: string): boolean {
+  const cleanKey = String(key || '').trim();
+  if (!cleanKey) return false;
+  const res = db.prepare(`DELETE FROM bot_settings WHERE setting_key = ?`).run(cleanKey);
+  return Number(res.changes || 0) > 0;
+}
+
+// ==========================================
+// 7-DAY PERSISTENT ACTIVITY & AUDIT LOGS
+// ==========================================
+
+export type ActivityActorRole = 'owner' | 'admin' | 'ai' | 'user' | 'system';
+
+export interface ActivityLogEntry {
+  id: number;
+  actorRole: ActivityActorRole;
+  actorId: string | null;
+  actorName: string | null;
+  actionType: string;
+  targetType: string | null;
+  targetId: string | null;
+  targetName: string | null;
+  details: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+let lastActivityPruneAt = 0;
+
+export function pruneExpiredActivityLogs(force = false): number {
+  const now = Date.now();
+  if (!force && now - lastActivityPruneAt < 5 * 60_000) {
+    return 0;
+  }
+  lastActivityPruneAt = now;
+  try {
+    const res = db
+      .prepare(`DELETE FROM activity_logs WHERE datetime(created_at) < datetime('now', '-7 days')`)
+      .run();
+    return Number(res.changes || 0);
+  } catch {
+    return 0;
+  }
+}
+
+function redactSecretLikeText(raw: string): string {
+  return String(raw || '')
+    .replace(/\b(?:xk-[A-Za-z0-9_-]{10,}|xkiro-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{12,}|sk-ant-[A-Za-z0-9_-]{12,})\b/gi, '[REDACTED_KEY]');
+}
+
+export function logActivityEvent(entry: {
+  actorRole?: ActivityActorRole;
+  actorId?: string | number | null;
+  actorName?: string | null;
+  actionType: string;
+  targetType?: string | null;
+  targetId?: string | number | null;
+  targetName?: string | null;
+  details?: string;
+  metadata?: Record<string, unknown>;
+}): void {
+  try {
+    pruneExpiredActivityLogs(false);
+    const actorRole: ActivityActorRole =
+      entry.actorRole === 'owner' ||
+      entry.actorRole === 'admin' ||
+      entry.actorRole === 'ai' ||
+      entry.actorRole === 'user'
+        ? entry.actorRole
+        : 'system';
+    const actionType = String(entry.actionType || 'event').trim().slice(0, 80) || 'event';
+    const actorId =
+      entry.actorId !== undefined && entry.actorId !== null && String(entry.actorId).trim()
+        ? String(entry.actorId).trim().slice(0, 64)
+        : null;
+    const actorName = entry.actorName
+      ? redactSecretLikeText(String(entry.actorName).trim()).slice(0, 120)
+      : null;
+    const targetType = entry.targetType ? String(entry.targetType).trim().slice(0, 64) : null;
+    const targetId =
+      entry.targetId !== undefined && entry.targetId !== null && String(entry.targetId).trim()
+        ? String(entry.targetId).trim().slice(0, 80)
+        : null;
+    const targetName = entry.targetName
+      ? redactSecretLikeText(String(entry.targetName).trim()).slice(0, 160)
+      : null;
+    const details = redactSecretLikeText(String(entry.details || '').trim()).slice(0, 1000);
+    let metadataJson = '{}';
+    if (entry.metadata && typeof entry.metadata === 'object') {
+      try {
+        metadataJson = redactSecretLikeText(JSON.stringify(entry.metadata)).slice(0, 2000);
+      } catch {}
+    }
+
+    db.prepare(
+      `INSERT INTO activity_logs
+        (actor_role, actor_id, actor_name, action_type, target_type, target_id, target_name, details, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+    ).run(
+      actorRole,
+      actorId,
+      actorName,
+      actionType,
+      targetType,
+      targetId,
+      targetName,
+      details,
+      metadataJson
+    );
+  } catch (err: any) {
+    console.warn('[AUDIT LOG] Failed to write log:', err?.message || err);
+  }
+}
+
+export function searchActivityLogs(params: {
+  query?: string;
+  actionType?: string;
+  actorRole?: string;
+  actorId?: string;
+  targetId?: string;
+  hoursBack?: number;
+  daysBack?: number;
+  limit?: number;
+} = {}): {
+  events: ActivityLogEntry[];
+  totalMatching: number;
+  summaryByAction: Record<string, number>;
+} {
+  pruneExpiredActivityLogs(true);
+
+  const clauses: string[] = [`datetime(created_at) >= datetime('now', '-7 days')`];
+  const bindParams: Array<string | number> = [];
+
+  if (params.hoursBack && Number.isFinite(Number(params.hoursBack))) {
+    const hrs = Math.max(1, Math.min(168, Math.round(Number(params.hoursBack))));
+    clauses.push(`datetime(created_at) >= datetime('now', ?)`);
+    bindParams.push(`-${hrs} hours`);
+  } else if (params.daysBack && Number.isFinite(Number(params.daysBack))) {
+    const days = Math.max(1, Math.min(7, Math.round(Number(params.daysBack))));
+    clauses.push(`datetime(created_at) >= datetime('now', ?)`);
+    bindParams.push(`-${days} days`);
+  }
+
+  const cleanAction = String(params.actionType || '').trim();
+  if (cleanAction) {
+    clauses.push(`LOWER(action_type) LIKE LOWER(?)`);
+    bindParams.push(`%${cleanAction}%`);
+  }
+
+  const cleanRole = String(params.actorRole || '').trim();
+  if (cleanRole) {
+    clauses.push(`LOWER(actor_role) = LOWER(?)`);
+    bindParams.push(cleanRole);
+  }
+
+  const cleanActorId = String(params.actorId || '').trim();
+  if (cleanActorId) {
+    clauses.push(`actor_id = ?`);
+    bindParams.push(cleanActorId);
+  }
+
+  const cleanTargetId = String(params.targetId || '').trim();
+  if (cleanTargetId) {
+    clauses.push(`target_id = ?`);
+    bindParams.push(cleanTargetId);
+  }
+
+  const cleanQuery = String(params.query || '').trim();
+  if (cleanQuery) {
+    const tokens = cleanQuery.split(/\s+/).filter(Boolean).slice(0, 6);
+    for (const tok of tokens) {
+      const likePat = `%${tok}%`;
+      clauses.push(
+        `(LOWER(action_type) LIKE LOWER(?) OR LOWER(COALESCE(actor_id, '')) LIKE LOWER(?) OR LOWER(COALESCE(actor_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(target_id, '')) LIKE LOWER(?) OR LOWER(COALESCE(target_name, '')) LIKE LOWER(?) OR LOWER(details) LIKE LOWER(?) OR LOWER(metadata_json) LIKE LOWER(?))`
+      );
+      bindParams.push(likePat, likePat, likePat, likePat, likePat, likePat, likePat);
+    }
+  }
+
+  const whereSql = clauses.join(' AND ');
+  const safeLimit = Math.max(1, Math.min(100, Number(params.limit) || 30));
+
+  const countRow = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM activity_logs WHERE ${whereSql}`)
+    .get(...bindParams) as { cnt: number } | undefined;
+
+  const summaryRows = db
+    .prepare(
+      `SELECT action_type, COUNT(*) AS cnt
+       FROM activity_logs
+       WHERE ${whereSql}
+       GROUP BY action_type
+       ORDER BY cnt DESC`
+    )
+    .all(...bindParams) as Array<{ action_type: string; cnt: number }>;
+
+  const summaryByAction: Record<string, number> = {};
+  for (const r of summaryRows) {
+    summaryByAction[String(r.action_type)] = Number(r.cnt || 0);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT id, actor_role, actor_id, actor_name, action_type, target_type, target_id, target_name, details, metadata_json, created_at
+       FROM activity_logs
+       WHERE ${whereSql}
+       ORDER BY id DESC
+       LIMIT ?`
+    )
+    .all(...bindParams, safeLimit) as any[];
+
+  const events: ActivityLogEntry[] = rows.map((r) => {
+    let parsedMeta: Record<string, unknown> = {};
+    try {
+      const m = JSON.parse(String(r.metadata_json || '{}'));
+      if (m && typeof m === 'object') parsedMeta = m;
+    } catch {}
+    return {
+      id: Number(r.id),
+      actorRole: (r.actor_role || 'system') as ActivityActorRole,
+      actorId: r.actor_id ? String(r.actor_id) : null,
+      actorName: r.actor_name ? String(r.actor_name) : null,
+      actionType: String(r.action_type || ''),
+      targetType: r.target_type ? String(r.target_type) : null,
+      targetId: r.target_id ? String(r.target_id) : null,
+      targetName: r.target_name ? String(r.target_name) : null,
+      details: String(r.details || ''),
+      metadata: parsedMeta,
+      createdAt: String(r.created_at || '')
+    };
+  });
+
+  return {
+    events,
+    totalMatching: Number(countRow?.cnt || 0),
+    summaryByAction
+  };
+}
+
+// Run initial cleanup on startup
+pruneExpiredActivityLogs(true);
+
 
