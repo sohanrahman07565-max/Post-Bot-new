@@ -157,6 +157,14 @@ interface PaletteItem {
   v: string[];
 }
 
+interface AiInstructionItem {
+  id: string;
+  text: string;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 type SheetState =
   | null
   | { type: 'add-sub' }
@@ -167,7 +175,8 @@ type SheetState =
   | { type: 'edit-message'; item: MessageTemplateItem }
   | { type: 'edit-button'; item: ButtonTemplateItem }
   | { type: 'add-admin' }
-  | { type: 'edit-admin'; item: AdminAccountItem };
+  | { type: 'edit-admin'; item: AdminAccountItem }
+  | { type: 'edit-ai-instruction'; item: AiInstructionItem };
 
 const GRADS = [
   'var(--b),var(--c)',
@@ -564,7 +573,10 @@ export default function App() {
 
   // AI Management state
   const [aiEnabled, setAiEnabled] = useState(true);
-  const [aiInstructionsInput, setAiInstructionsInput] = useState('');
+  const [aiInstructionItems, setAiInstructionItems] = useState<AiInstructionItem[]>([]);
+  const [aiNewRuleInput, setAiNewRuleInput] = useState('');
+  const [editAiRuleText, setEditAiRuleText] = useState('');
+  const [editAiRuleEnabled, setEditAiRuleEnabled] = useState(true);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiSaving, setAiSaving] = useState(false);
   const [aiNotice, setAiNotice] = useState('');
@@ -872,8 +884,8 @@ export default function App() {
       if (!r.ok) return;
       const data = await r.json();
       setAiEnabled(typeof data.enabled === 'boolean' ? data.enabled : true);
-      if (typeof data.instructions === 'string') {
-        setAiInstructionsInput(data.instructions);
+      if (Array.isArray(data.instructionItems)) {
+        setAiInstructionItems(data.instructionItems);
       }
     } catch {} finally {
       setAiLoading(false);
@@ -1532,6 +1544,15 @@ export default function App() {
   };
 
   // AI Management handlers
+  const applyAiPayload = (data: any) => {
+    if (typeof data?.enabled === 'boolean') {
+      setAiEnabled(data.enabled);
+    }
+    if (Array.isArray(data?.instructionItems)) {
+      setAiInstructionItems(data.instructionItems);
+    }
+  };
+
   const handleToggleAiEnabled = async () => {
     const nextEnabled = !aiEnabled;
     setAiSaving(true);
@@ -1548,7 +1569,7 @@ export default function App() {
         setAiError(data.error || 'Could not update Auto-Reply setting');
         return;
       }
-      setAiEnabled(Boolean(data.enabled));
+      applyAiPayload(data);
       setAiNotice(data.enabled ? 'AI Auto-Reply turned ON' : 'AI Auto-Reply turned OFF');
     } catch {
       setAiError('Network error');
@@ -1557,16 +1578,16 @@ export default function App() {
     }
   };
 
-  const handleSaveAiInstructions = async () => {
-    const trimmed = aiInstructionsInput.trim();
+  const handleAddAiInstruction = async () => {
+    const trimmed = aiNewRuleInput.trim();
     if (!trimmed) {
-      setAiError('AI Instruction / Prompt cannot be empty (or tap Reset for default)');
+      setAiError('Enter an instruction or memory rule before adding');
       setAiNotice('');
       aiTaRef.current?.focus();
       return;
     }
-    if (trimmed.length > 4000) {
-      setAiError('AI Instruction / Prompt cannot exceed 4000 characters');
+    if (trimmed.length > 2000) {
+      setAiError('Each instruction item cannot exceed 2000 characters');
       setAiNotice('');
       return;
     }
@@ -1574,24 +1595,19 @@ export default function App() {
     setAiError('');
     setAiNotice('');
     try {
-      const r = await apiFetch('/api/ai-manage', {
-        method: 'PUT',
+      const r = await apiFetch('/api/ai-manage/items', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          enabled: aiEnabled,
-          instructions: trimmed
-        })
+        body: JSON.stringify({ text: trimmed, enabled: true })
       });
       const data = await r.json();
       if (!r.ok) {
-        setAiError(data.error || 'Could not save AI instruction');
+        setAiError(data.error || 'Could not add instruction item');
         return;
       }
-      setAiEnabled(Boolean(data.enabled));
-      if (typeof data.instructions === 'string') {
-        setAiInstructionsInput(data.instructions);
-      }
-      setAiNotice('AI Instruction saved');
+      applyAiPayload(data);
+      setAiNewRuleInput('');
+      setAiNotice('Instruction item added');
     } catch {
       setAiError('Network error');
     } finally {
@@ -1599,11 +1615,115 @@ export default function App() {
     }
   };
 
-  const handleClearAiInstructions = () => {
-    setAiInstructionsInput('');
+  const handleToggleAiRule = async (item: AiInstructionItem) => {
+    setAiSaving(true);
     setAiError('');
     setAiNotice('');
-    requestAnimationFrame(() => aiTaRef.current?.focus());
+    try {
+      const r = await apiFetch(`/api/ai-manage/items/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !item.enabled })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiError(data.error || 'Could not update instruction rule');
+        return;
+      }
+      applyAiPayload(data);
+      setAiNotice(!item.enabled ? 'Rule enabled' : 'Rule paused');
+    } catch {
+      setAiError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const openEditAiRule = (item: AiInstructionItem) => {
+    setEditAiRuleText(item.text);
+    setEditAiRuleEnabled(item.enabled !== false);
+    setSheetError('');
+    setSheet({ type: 'edit-ai-instruction', item });
+  };
+
+  const handleSaveEditAiRule = async () => {
+    if (sheet?.type !== 'edit-ai-instruction') return;
+    const trimmed = editAiRuleText.trim();
+    if (!trimmed) {
+      setSheetError('Instruction text cannot be empty');
+      return;
+    }
+    if (trimmed.length > 2000) {
+      setSheetError('Instruction text cannot exceed 2000 characters');
+      return;
+    }
+    setSubmitting(true);
+    setSheetError('');
+    setAiError('');
+    setAiNotice('');
+    try {
+      const r = await apiFetch(`/api/ai-manage/items/${encodeURIComponent(sheet.item.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: trimmed, enabled: editAiRuleEnabled })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setSheetError(data.error || 'Could not update instruction rule');
+        return;
+      }
+      applyAiPayload(data);
+      setSheet(null);
+      setAiNotice('Instruction updated');
+    } catch {
+      setSheetError('Network error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleDeleteAiRule = async (id: string) => {
+    setAiSaving(true);
+    setAiError('');
+    setAiNotice('');
+    try {
+      const r = await apiFetch(`/api/ai-manage/items/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiError(data.error || 'Could not delete instruction rule');
+        return;
+      }
+      applyAiPayload(data);
+      setAiNotice('Instruction removed');
+    } catch {
+      setAiError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleClearAiInstructions = async () => {
+    setAiSaving(true);
+    setAiError('');
+    setAiNotice('');
+    try {
+      const r = await apiFetch('/api/ai-manage/clear', {
+        method: 'POST'
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiError(data.error || 'Could not clear AI instructions');
+        return;
+      }
+      applyAiPayload(data);
+      setAiNotice('All custom instructions cleared');
+    } catch {
+      setAiError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
   };
 
   const handleResetAiInstructions = async () => {
@@ -1619,10 +1739,7 @@ export default function App() {
         setAiError(data.error || 'Could not reset AI instruction');
         return;
       }
-      setAiEnabled(Boolean(data.enabled));
-      if (typeof data.instructions === 'string') {
-        setAiInstructionsInput(data.instructions);
-      }
+      applyAiPayload(data);
       setAiNotice('Reset to default AI instruction');
     } catch {
       setAiError('Network error');
@@ -2650,57 +2767,132 @@ export default function App() {
 
                 <div className="g ai-card">
                   <div className="ai-card-head">
-                    <b>AI Instruction / Prompt</b>
-                    <small>{aiInstructionsInput.length} / 4000</small>
+                    <b>Add Instruction / Rule</b>
+                    <small>{aiNewRuleInput.length} / 2000</small>
                   </div>
                   <textarea
                     ref={aiTaRef}
                     className="ai-ta"
-                    id="aiPromptInput"
-                    maxLength={4000}
-                    disabled={aiLoading && !aiInstructionsInput}
-                    value={aiInstructionsInput}
+                    id="aiRuleInput"
+                    maxLength={2000}
+                    value={aiNewRuleInput}
                     onChange={(e) => {
-                      setAiInstructionsInput(e.target.value);
+                      setAiNewRuleInput(e.target.value);
                       if (aiError) setAiError('');
                       if (aiNotice) setAiNotice('');
                     }}
-                    placeholder="Write custom AI instructions or prompt rules for inbox auto-replies and /ai mode..."
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddAiInstruction();
+                      }
+                    }}
+                    placeholder="Add a reply rule, tone guideline, or memory point..."
                   />
-                  <span className="ai-hint">
-                    Saved instructions guide both Business Inbox auto-replies and the /ai admin agent.
-                  </span>
-                  {aiError ? <span className="ai-msg err">{aiError}</span> : null}
-                  {!aiError && aiNotice ? <span className="ai-msg ok">{aiNotice}</span> : null}
-                  <div className="ai-act">
-                    <button
-                      type="button"
-                      className="go sec"
-                      id="aiClearBtn"
-                      disabled={aiSaving}
-                      onClick={handleClearAiInstructions}
-                    >
-                      Clear
-                    </button>
-                    <button
-                      type="button"
-                      className="go sec"
-                      id="aiResetBtn"
-                      disabled={aiSaving}
-                      onClick={handleResetAiInstructions}
-                    >
-                      Reset
-                    </button>
+                  <div className="ai-add-row">
                     <button
                       type="button"
                       className="go"
-                      id="aiSaveBtn"
+                      id="aiAddRuleBtn"
                       disabled={aiSaving}
-                      onClick={handleSaveAiInstructions}
+                      onClick={handleAddAiInstruction}
                     >
-                      {aiSaving ? 'Saving...' : 'Save'}
+                      {aiSaving ? 'Saving...' : 'Add Instruction'}
                     </button>
                   </div>
+                  {aiError ? <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>{aiError}</span> : null}
+                  {!aiError && aiNotice ? <span className="ai-msg ok" style={{ marginTop: 10, marginBottom: 0 }}>{aiNotice}</span> : null}
+                </div>
+
+                <div className="g ai-card">
+                  <div className="ai-card-head" style={{ marginBottom: 4 }}>
+                    <b>Saved Instructions</b>
+                    <div className="ai-list-act">
+                      <button
+                        type="button"
+                        className="ai-mini-btn danger"
+                        id="aiClearBtn"
+                        disabled={aiSaving || aiInstructionItems.length === 0}
+                        onClick={handleClearAiInstructions}
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        className="ai-mini-btn"
+                        id="aiResetBtn"
+                        disabled={aiSaving}
+                        onClick={handleResetAiInstructions}
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+                  <div className="ai-list-meta">
+                    <span>
+                      {aiInstructionItems.filter((it) => it.enabled !== false).length} active
+                    </span>
+                    <span aria-hidden="true">/</span>
+                    <span>{aiInstructionItems.length} total</span>
+                    <span aria-hidden="true">·</span>
+                    <span>Applied to Inbox &amp; /ai Agent</span>
+                  </div>
+
+                  {aiLoading && aiInstructionItems.length === 0 ? (
+                    <div className="ai-empty-note">Loading saved instructions...</div>
+                  ) : aiInstructionItems.length > 0 ? (
+                    <div className="ai-rules">
+                      {aiInstructionItems.map((rule, idx) => (
+                        <div
+                          key={rule.id}
+                          className={`ai-rule${rule.enabled === false ? ' off' : ''}`}
+                        >
+                          <div className="ai-rule-main">
+                            <div className="ai-rule-meta">
+                              <span>{String(idx + 1).padStart(2, '0')}.</span>
+                              <span className="ai-rule-state">
+                                {rule.enabled === false ? 'Paused' : 'Active'}
+                              </span>
+                            </div>
+                            <div className="ai-rule-text">{rule.text}</div>
+                          </div>
+                          <div className="ai-rule-ctrls">
+                            <button
+                              type="button"
+                              className="ai-rule-sw"
+                              disabled={aiSaving}
+                              aria-label={rule.enabled === false ? 'Enable rule' : 'Pause rule'}
+                              onClick={() => handleToggleAiRule(rule)}
+                            >
+                              <span className={`sw-pill${rule.enabled !== false ? ' on' : ''}`} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={aiSaving}
+                              aria-label="Edit rule"
+                              onClick={() => openEditAiRule(rule)}
+                            >
+                              <Icon name="edit" />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn r"
+                              disabled={aiSaving}
+                              aria-label="Delete rule"
+                              onClick={() => handleDeleteAiRule(rule.id)}
+                            >
+                              <Icon name="trash" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="ai-empty-note">
+                      No custom rules saved. Add a rule above or tap Reset to restore the default instruction.
+                    </div>
+                  )}
                 </div>
               </>
             )}
@@ -3425,6 +3617,64 @@ export default function App() {
                     {submitting ? 'Saving...' : 'Save'}
                   </button>
                 )}
+              </>
+            ) : null}
+            {sheet?.type === 'edit-ai-instruction' ? (
+              <>
+                <div className="sh-h">
+                  <div
+                    className="ic"
+                    style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}
+                  >
+                    <Icon name="bot" />
+                  </div>
+                  <div style={{ minWidth: 0 }}>
+                    <b style={{ display: 'block' }}>Edit Instruction</b>
+                    <small style={{ color: 'var(--t2)', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
+                      {editAiRuleText.length} / 2000
+                    </small>
+                  </div>
+                </div>
+                <textarea
+                  className="msg-ta"
+                  maxLength={2000}
+                  value={editAiRuleText}
+                  onChange={(e) => setEditAiRuleText(e.target.value)}
+                  placeholder="Enter instruction or memory rule..."
+                />
+                <div
+                  className="perm-all"
+                  role="button"
+                  tabIndex={0}
+                  style={{ borderBottom: 'none', marginBottom: 10 }}
+                  onClick={() => setEditAiRuleEnabled((prev) => !prev)}
+                >
+                  <b>Rule Active</b>
+                  <span className={`sw-pill${editAiRuleEnabled ? ' on' : ''}`} />
+                </div>
+                {sheetError ? (
+                  <small style={{ color: 'var(--c)', display: 'block', marginBottom: 10 }}>
+                    {sheetError}
+                  </small>
+                ) : null}
+                <div className="tpl-act">
+                  <button
+                    type="button"
+                    className="go sec"
+                    disabled={submitting}
+                    onClick={() => setSheet(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="go"
+                    disabled={submitting}
+                    onClick={handleSaveEditAiRule}
+                  >
+                    {submitting ? 'Saving...' : 'Save'}
+                  </button>
+                </div>
               </>
             ) : null}
           </div>

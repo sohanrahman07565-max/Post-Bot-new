@@ -24,6 +24,12 @@ import {
   DEFAULT_AI_INBOX_FALLBACK,
   readAiInboxConfig,
   saveAiInboxConfig,
+  addAiInstructionItem,
+  updateAiInstructionItem,
+  deleteAiInstructionItem,
+  clearAiInstructionItems,
+  resetAiInstructionItems,
+  type AiInstructionItem,
   type AdminPermissionKey,
   type AdminPermissions
 } from './server/db.ts';
@@ -1310,6 +1316,7 @@ async function createServer() {
     return {
       enabled: cfg.enabled,
       instructions: cfg.instructions,
+      instructionItems: cfg.instructionItems,
       defaultInstructions: DEFAULT_AI_INBOX_INSTRUCTIONS,
       fallbackMessage: cfg.fallbackMessage,
       hasGeminiKey,
@@ -1329,21 +1336,54 @@ async function createServer() {
   app.put('/api/ai-manage', requirePermission('admins'), (req, res) => {
     try {
       const hasEnabled = typeof req.body?.enabled === 'boolean';
+      const hasInstructionItems = Array.isArray(req.body?.instructionItems);
       const hasInstructions = req.body?.instructions !== undefined;
       const hasFallback = req.body?.fallbackMessage !== undefined;
 
-      if (!hasEnabled && !hasInstructions && !hasFallback) {
+      if (!hasEnabled && !hasInstructionItems && !hasInstructions && !hasFallback) {
         res.status(400).json({ error: 'No AI settings provided to update' });
         return;
       }
 
-      const patch: { enabled?: boolean; instructions?: string; fallbackMessage?: string } = {};
+      const patch: {
+        enabled?: boolean;
+        instructionItems?: AiInstructionItem[];
+        instructions?: string;
+        fallbackMessage?: string;
+      } = {};
 
       if (hasEnabled) {
         patch.enabled = Boolean(req.body.enabled);
       }
 
-      if (hasInstructions) {
+      if (hasInstructionItems) {
+        const rawArr = req.body.instructionItems as any[];
+        if (rawArr.length > 50) {
+          res.status(400).json({ error: 'Maximum 50 instruction items allowed' });
+          return;
+        }
+        const cleanedItems: AiInstructionItem[] = [];
+        for (const entry of rawArr) {
+          if (!entry || typeof entry !== 'object') continue;
+          const txt = String(entry.text ?? '').trim();
+          if (!txt) {
+            res.status(400).json({ error: 'Instruction item text cannot be empty' });
+            return;
+          }
+          if (txt.length > 2000) {
+            res.status(400).json({ error: 'Each instruction item cannot exceed 2000 characters' });
+            return;
+          }
+          cleanedItems.push({
+            id: String(entry.id || '').trim() || crypto.randomBytes(6).toString('hex'),
+            text: txt,
+            enabled: entry.enabled !== false,
+            createdAt: typeof entry.createdAt === 'string' && entry.createdAt ? entry.createdAt : new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          });
+        }
+        patch.instructionItems = cleanedItems;
+      } else if (hasInstructions) {
         const trimmed = String(req.body.instructions ?? '').trim();
         if (!trimmed) {
           res.status(400).json({ error: 'AI Instruction / Prompt cannot be empty' });
@@ -1374,12 +1414,94 @@ async function createServer() {
     }
   });
 
+  app.post('/api/ai-manage/items', requirePermission('admins'), (req, res) => {
+    try {
+      const text = String(req.body?.text ?? '').trim();
+      if (!text) {
+        res.status(400).json({ error: 'Instruction text cannot be empty' });
+        return;
+      }
+      if (text.length > 2000) {
+        res.status(400).json({ error: 'Instruction text cannot exceed 2000 characters' });
+        return;
+      }
+      const cur = readAiInboxConfig();
+      if (cur.instructionItems.length >= 50) {
+        res.status(400).json({ error: 'Maximum 50 instruction items reached' });
+        return;
+      }
+      const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : true;
+      const { item } = addAiInstructionItem(text, enabled);
+      res.json({ ok: true, item, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to add instruction item' });
+    }
+  });
+
+  app.patch('/api/ai-manage/items/:id', requirePermission('admins'), (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!id) {
+        res.status(400).json({ error: 'Instruction item ID is required' });
+        return;
+      }
+      const updates: { text?: string; enabled?: boolean } = {};
+      if (req.body?.text !== undefined) {
+        const cleanText = String(req.body.text ?? '').trim();
+        if (!cleanText) {
+          res.status(400).json({ error: 'Instruction text cannot be empty' });
+          return;
+        }
+        if (cleanText.length > 2000) {
+          res.status(400).json({ error: 'Instruction text cannot exceed 2000 characters' });
+          return;
+        }
+        updates.text = cleanText;
+      }
+      if (typeof req.body?.enabled === 'boolean') {
+        updates.enabled = req.body.enabled;
+      }
+      if (updates.text === undefined && updates.enabled === undefined) {
+        res.status(400).json({ error: 'Provide text or enabled state to update' });
+        return;
+      }
+      const { item } = updateAiInstructionItem(id, updates);
+      if (!item) {
+        res.status(404).json({ error: 'Instruction item not found' });
+        return;
+      }
+      res.json({ ok: true, item, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to update instruction item' });
+    }
+  });
+
+  app.delete('/api/ai-manage/items/:id', requirePermission('admins'), (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const { deleted } = deleteAiInstructionItem(id);
+      if (!deleted) {
+        res.status(404).json({ error: 'Instruction item not found' });
+        return;
+      }
+      res.json({ ok: true, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete instruction item' });
+    }
+  });
+
+  app.post('/api/ai-manage/clear', requirePermission('admins'), (_req, res) => {
+    try {
+      clearAiInstructionItems();
+      res.json({ ok: true, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to clear AI instructions' });
+    }
+  });
+
   app.post('/api/ai-manage/reset', requirePermission('admins'), (_req, res) => {
     try {
-      saveAiInboxConfig({
-        instructions: DEFAULT_AI_INBOX_INSTRUCTIONS,
-        fallbackMessage: DEFAULT_AI_INBOX_FALLBACK
-      });
+      resetAiInstructionItems();
       res.json({ ok: true, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to reset AI instructions' });

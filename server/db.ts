@@ -142,18 +142,86 @@ export interface BusinessConnectionRecord {
   updatedAt: string;
 }
 
+export interface AiInstructionItem {
+  id: string;
+  text: string;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AiInboxConfig {
   enabled: boolean;
   instructions: string;
+  instructionItems: AiInstructionItem[];
   fallbackMessage: string;
   connections: Record<string, BusinessConnectionRecord>;
   updatedAt: string | null;
 }
 
+function makeAiInstructionItem(
+  text: string,
+  enabled = true,
+  existing?: Partial<AiInstructionItem>
+): AiInstructionItem {
+  const now = new Date().toISOString();
+  const cleanText = String(text || '').trim().slice(0, 2000);
+  const rawId = typeof existing?.id === 'string' ? existing.id.trim() : '';
+  return {
+    id: rawId || crypto.randomBytes(6).toString('hex'),
+    text: cleanText,
+    enabled: enabled !== false,
+    createdAt: typeof existing?.createdAt === 'string' && existing.createdAt ? existing.createdAt : now,
+    updatedAt: typeof existing?.updatedAt === 'string' && existing.updatedAt ? existing.updatedAt : now
+  };
+}
+
+export function composeAiInstructions(
+  items: AiInstructionItem[],
+  useDefaultIfEmpty = true
+): string {
+  const active = (Array.isArray(items) ? items : [])
+    .filter((it) => it && it.enabled !== false && String(it.text || '').trim().length > 0)
+    .map((it) => String(it.text).trim());
+  if (active.length === 0) {
+    return useDefaultIfEmpty ? DEFAULT_AI_INBOX_INSTRUCTIONS : '';
+  }
+  if (active.length === 1) {
+    return active[0];
+  }
+  return active.map((txt, idx) => `${idx + 1}. ${txt}`).join('\n');
+}
+
+function parseAiInstructionItems(
+  rawItems: unknown,
+  legacyInstructions?: string
+): AiInstructionItem[] {
+  if (Array.isArray(rawItems)) {
+    const out: AiInstructionItem[] = [];
+    const seenIds = new Set<string>();
+    for (const entry of rawItems.slice(0, 50)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const cleanText = String((entry as any).text || '').trim().slice(0, 2000);
+      if (!cleanText) continue;
+      let item = makeAiInstructionItem(cleanText, (entry as any).enabled !== false, entry as any);
+      if (seenIds.has(item.id)) {
+        item = { ...item, id: crypto.randomBytes(6).toString('hex') };
+      }
+      seenIds.add(item.id);
+      out.push(item);
+    }
+    return out;
+  }
+  const legacy = String(legacyInstructions || '').trim() || DEFAULT_AI_INBOX_INSTRUCTIONS;
+  return [makeAiInstructionItem(legacy, true, { id: 'default_rule' })];
+}
+
 export function readAiInboxConfig(): AiInboxConfig {
+  const defaultItems = [makeAiInstructionItem(DEFAULT_AI_INBOX_INSTRUCTIONS, true, { id: 'default_rule' })];
   const defaults: AiInboxConfig = {
     enabled: true,
     instructions: DEFAULT_AI_INBOX_INSTRUCTIONS,
+    instructionItems: defaultItems,
     fallbackMessage: DEFAULT_AI_INBOX_FALLBACK,
     connections: {},
     updatedAt: null
@@ -178,9 +246,12 @@ export function readAiInboxConfig(): AiInboxConfig {
         };
       }
     }
+    const instructionItems = parseAiInstructionItems(parsed.instructionItems, parsed.instructions);
+    const instructions = composeAiInstructions(instructionItems, true);
     return {
       enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
-      instructions: String(parsed.instructions || '').trim() || DEFAULT_AI_INBOX_INSTRUCTIONS,
+      instructions,
+      instructionItems,
       fallbackMessage: String(parsed.fallbackMessage || '').trim() || DEFAULT_AI_INBOX_FALLBACK,
       connections,
       updatedAt: parsed.updatedAt ? String(parsed.updatedAt) : null
@@ -192,12 +263,28 @@ export function readAiInboxConfig(): AiInboxConfig {
 
 export function saveAiInboxConfig(patch: Partial<AiInboxConfig>): AiInboxConfig {
   const cur = readAiInboxConfig();
+  let nextItems = cur.instructionItems;
+
+  if (Array.isArray(patch.instructionItems)) {
+    nextItems = parseAiInstructionItems(patch.instructionItems);
+  } else if (patch.instructions !== undefined) {
+    const clean = String(patch.instructions || '').trim().slice(0, 4000);
+    if (clean) {
+      nextItems = [
+        makeAiInstructionItem(clean.slice(0, 2000), true, {
+          id: cur.instructionItems[0]?.id || 'default_rule',
+          createdAt: cur.instructionItems[0]?.createdAt
+        })
+      ];
+    } else {
+      nextItems = [];
+    }
+  }
+
   const next: AiInboxConfig = {
     enabled: typeof patch.enabled === 'boolean' ? patch.enabled : cur.enabled,
-    instructions:
-      patch.instructions !== undefined
-        ? String(patch.instructions || '').trim() || DEFAULT_AI_INBOX_INSTRUCTIONS
-        : cur.instructions,
+    instructions: composeAiInstructions(nextItems, true),
+    instructionItems: nextItems,
     fallbackMessage:
       patch.fallbackMessage !== undefined
         ? String(patch.fallbackMessage || '').trim() || DEFAULT_AI_INBOX_FALLBACK
@@ -210,6 +297,65 @@ export function saveAiInboxConfig(patch: Partial<AiInboxConfig>): AiInboxConfig 
   fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), 'utf8');
   fs.renameSync(tmpPath, AI_INBOX_CONFIG_PATH);
   return next;
+}
+
+export function addAiInstructionItem(
+  text: string,
+  enabled = true
+): { config: AiInboxConfig; item: AiInstructionItem } {
+  const cur = readAiInboxConfig();
+  const item = makeAiInstructionItem(text, enabled);
+  const nextItems = [...cur.instructionItems.slice(0, 49), item];
+  const config = saveAiInboxConfig({ instructionItems: nextItems });
+  return { config, item };
+}
+
+export function updateAiInstructionItem(
+  id: string,
+  updates: { text?: string; enabled?: boolean }
+): { config: AiInboxConfig; item: AiInstructionItem | null } {
+  const cur = readAiInboxConfig();
+  const targetId = String(id || '').trim();
+  const idx = cur.instructionItems.findIndex((it) => it.id === targetId);
+  if (idx === -1) {
+    return { config: cur, item: null };
+  }
+  const existing = cur.instructionItems[idx];
+  const nextText =
+    updates.text !== undefined ? String(updates.text || '').trim().slice(0, 2000) : existing.text;
+  const nextEnabled = updates.enabled !== undefined ? Boolean(updates.enabled) : existing.enabled;
+  const updatedItem: AiInstructionItem = {
+    ...existing,
+    text: nextText || existing.text,
+    enabled: nextEnabled,
+    updatedAt: new Date().toISOString()
+  };
+  const nextItems = cur.instructionItems.slice();
+  nextItems[idx] = updatedItem;
+  const config = saveAiInboxConfig({ instructionItems: nextItems });
+  return { config, item: updatedItem };
+}
+
+export function deleteAiInstructionItem(id: string): { config: AiInboxConfig; deleted: boolean } {
+  const cur = readAiInboxConfig();
+  const targetId = String(id || '').trim();
+  const nextItems = cur.instructionItems.filter((it) => it.id !== targetId);
+  if (nextItems.length === cur.instructionItems.length) {
+    return { config: cur, deleted: false };
+  }
+  const config = saveAiInboxConfig({ instructionItems: nextItems });
+  return { config, deleted: true };
+}
+
+export function clearAiInstructionItems(): AiInboxConfig {
+  return saveAiInboxConfig({ instructionItems: [] });
+}
+
+export function resetAiInstructionItems(): AiInboxConfig {
+  return saveAiInboxConfig({
+    instructionItems: [makeAiInstructionItem(DEFAULT_AI_INBOX_INSTRUCTIONS, true, { id: 'default_rule' })],
+    fallbackMessage: DEFAULT_AI_INBOX_FALLBACK
+  });
 }
 
 export function upsertBusinessConnection(record: {
