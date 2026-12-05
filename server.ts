@@ -20,11 +20,16 @@ import {
   hashPassword,
   verifyPassword,
   hashSessionToken,
+  DEFAULT_AI_INBOX_INSTRUCTIONS,
+  DEFAULT_AI_INBOX_FALLBACK,
+  readAiInboxConfig,
+  saveAiInboxConfig,
   type AdminPermissionKey,
   type AdminPermissions
 } from './server/db.ts';
 import {
   startTelegramBot,
+  stopTelegramBot,
   getBotInstance,
   registerForceSubEntry,
   dlRawCacheDb
@@ -1294,6 +1299,93 @@ async function createServer() {
     }
   });
 
+  // AI Management API (shared directly with Telegram Inbox AI & /ai Admin Agent)
+  function buildAiManagePayload() {
+    const cfg = readAiInboxConfig();
+    const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+    const hasGeminiKey = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+    const connectedBusinessAccounts = Object.values(cfg.connections || {}).filter(
+      (c) => c && c.isEnabled && (ADMIN_IDS.size === 0 || isEnvAdmin(c.userId))
+    ).length;
+    return {
+      enabled: cfg.enabled,
+      instructions: cfg.instructions,
+      defaultInstructions: DEFAULT_AI_INBOX_INSTRUCTIONS,
+      fallbackMessage: cfg.fallbackMessage,
+      hasGeminiKey,
+      connectedBusinessAccounts,
+      updatedAt: cfg.updatedAt
+    };
+  }
+
+  app.get('/api/ai-manage', requirePermission('admins'), (_req, res) => {
+    try {
+      res.json(buildAiManagePayload());
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load AI configuration' });
+    }
+  });
+
+  app.put('/api/ai-manage', requirePermission('admins'), (req, res) => {
+    try {
+      const hasEnabled = typeof req.body?.enabled === 'boolean';
+      const hasInstructions = req.body?.instructions !== undefined;
+      const hasFallback = req.body?.fallbackMessage !== undefined;
+
+      if (!hasEnabled && !hasInstructions && !hasFallback) {
+        res.status(400).json({ error: 'No AI settings provided to update' });
+        return;
+      }
+
+      const patch: { enabled?: boolean; instructions?: string; fallbackMessage?: string } = {};
+
+      if (hasEnabled) {
+        patch.enabled = Boolean(req.body.enabled);
+      }
+
+      if (hasInstructions) {
+        const trimmed = String(req.body.instructions ?? '').trim();
+        if (!trimmed) {
+          res.status(400).json({ error: 'AI Instruction / Prompt cannot be empty' });
+          return;
+        }
+        if (trimmed.length > 4000) {
+          res.status(400).json({ error: 'AI Instruction / Prompt cannot exceed 4000 characters' });
+          return;
+        }
+        patch.instructions = trimmed;
+      }
+
+      if (hasFallback) {
+        const fb = String(req.body.fallbackMessage ?? '').trim();
+        if (fb.length > 1000) {
+          res.status(400).json({ error: 'Fallback message cannot exceed 1000 characters' });
+          return;
+        }
+        if (fb) {
+          patch.fallbackMessage = fb;
+        }
+      }
+
+      saveAiInboxConfig(patch);
+      res.json({ ok: true, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to save AI configuration' });
+    }
+  });
+
+  app.post('/api/ai-manage/reset', requirePermission('admins'), (_req, res) => {
+    try {
+      saveAiInboxConfig({
+        instructions: DEFAULT_AI_INBOX_INSTRUCTIONS,
+        fallbackMessage: DEFAULT_AI_INBOX_FALLBACK
+      });
+      res.json({ ok: true, ...buildAiManagePayload() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to reset AI instructions' });
+    }
+  });
+
   // Safe server-side preview proxy for Telegram custom/premium emoji thumbnails
   const emojiCacheDir = path.resolve(__dirname, 'data', 'emoji_cache');
   app.get('/api/custom-emoji-preview/:customEmojiId', requireAuth, async (req, res) => {
@@ -1410,12 +1502,7 @@ async function createServer() {
   });
 
   const shutdown = (sig: string) => {
-    const bot = getBotInstance();
-    if (bot) {
-      try {
-        bot.stop(sig);
-      } catch (_) {}
-    }
+    stopTelegramBot(sig);
     server.close(() => {
       try {
         db.close();

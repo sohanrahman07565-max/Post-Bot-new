@@ -562,6 +562,14 @@ export default function App() {
     buildAllPermsMap(true)
   );
 
+  // AI Management state
+  const [aiEnabled, setAiEnabled] = useState(true);
+  const [aiInstructionsInput, setAiInstructionsInput] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiNotice, setAiNotice] = useState('');
+  const [aiError, setAiError] = useState('');
+
   // Design palette state
   const [customPals, setCustomPals] = useState<PaletteItem[]>(readStoredCustomPals);
   const [selPal, setSelPal] = useState<number>(readStoredPalIdx);
@@ -580,6 +588,7 @@ export default function App() {
   const cidFieldRef = useRef<HTMLInputElement | null>(null);
   const adminIdFieldRef = useRef<HTMLInputElement | null>(null);
   const msgTaRef = useRef<HTMLTextAreaElement | null>(null);
+  const aiTaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const dragStateRef = useRef<{
     x: number;
@@ -856,6 +865,21 @@ export default function App() {
     } catch {}
   }, [apiFetch]);
 
+  const fetchAiManage = useCallback(async () => {
+    setAiLoading(true);
+    try {
+      const r = await apiFetch('/api/ai-manage');
+      if (!r.ok) return;
+      const data = await r.json();
+      setAiEnabled(typeof data.enabled === 'boolean' ? data.enabled : true);
+      if (typeof data.instructions === 'string') {
+        setAiInstructionsInput(data.instructions);
+      }
+    } catch {} finally {
+      setAiLoading(false);
+    }
+  }, [apiFetch]);
+
   const fetchBotInfo = useCallback(async () => {
     try {
       const r = await apiFetch('/api/bot-info');
@@ -886,7 +910,10 @@ export default function App() {
       fetchMsgTemplates();
       fetchBtnTemplates();
     }
-    if (canAdmins) fetchAdmins();
+    if (canAdmins) {
+      fetchAdmins();
+      fetchAiManage();
+    }
 
     const pollTimer = setInterval(() => {
       if (canDash) fetchDashboard();
@@ -916,7 +943,8 @@ export default function App() {
     fetchEms,
     fetchMsgTemplates,
     fetchBtnTemplates,
-    fetchAdmins
+    fetchAdmins,
+    fetchAiManage
   ]);
 
   const view = useCallback((p: number, t: string, n: number) => {
@@ -1503,6 +1531,106 @@ export default function App() {
     }
   };
 
+  // AI Management handlers
+  const handleToggleAiEnabled = async () => {
+    const nextEnabled = !aiEnabled;
+    setAiSaving(true);
+    setAiError('');
+    setAiNotice('');
+    try {
+      const r = await apiFetch('/api/ai-manage', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextEnabled })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiError(data.error || 'Could not update Auto-Reply setting');
+        return;
+      }
+      setAiEnabled(Boolean(data.enabled));
+      setAiNotice(data.enabled ? 'AI Auto-Reply turned ON' : 'AI Auto-Reply turned OFF');
+    } catch {
+      setAiError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleSaveAiInstructions = async () => {
+    const trimmed = aiInstructionsInput.trim();
+    if (!trimmed) {
+      setAiError('AI Instruction / Prompt cannot be empty (or tap Reset for default)');
+      setAiNotice('');
+      aiTaRef.current?.focus();
+      return;
+    }
+    if (trimmed.length > 4000) {
+      setAiError('AI Instruction / Prompt cannot exceed 4000 characters');
+      setAiNotice('');
+      return;
+    }
+    setAiSaving(true);
+    setAiError('');
+    setAiNotice('');
+    try {
+      const r = await apiFetch('/api/ai-manage', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: aiEnabled,
+          instructions: trimmed
+        })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiError(data.error || 'Could not save AI instruction');
+        return;
+      }
+      setAiEnabled(Boolean(data.enabled));
+      if (typeof data.instructions === 'string') {
+        setAiInstructionsInput(data.instructions);
+      }
+      setAiNotice('AI Instruction saved');
+    } catch {
+      setAiError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleClearAiInstructions = () => {
+    setAiInstructionsInput('');
+    setAiError('');
+    setAiNotice('');
+    requestAnimationFrame(() => aiTaRef.current?.focus());
+  };
+
+  const handleResetAiInstructions = async () => {
+    setAiSaving(true);
+    setAiError('');
+    setAiNotice('');
+    try {
+      const r = await apiFetch('/api/ai-manage/reset', {
+        method: 'POST'
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setAiError(data.error || 'Could not reset AI instruction');
+        return;
+      }
+      setAiEnabled(Boolean(data.enabled));
+      if (typeof data.instructions === 'string') {
+        setAiInstructionsInput(data.instructions);
+      }
+      setAiNotice('Reset to default AI instruction');
+    } catch {
+      setAiError('Network error');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
   // Design palette helpers
   const openCreatePalette = () => {
     const baseCols = (allPals[selPal] || allPals[0]).v.slice(0, 4);
@@ -1711,6 +1839,10 @@ export default function App() {
           </symbol>
           <symbol id="logout" viewBox="0 0 24 24">
             <path d="M10 17l-5-5 5-5M5 12h11M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3" />
+          </symbol>
+          <symbol id="bot" viewBox="0 0 24 24">
+            <rect x="4" y="7" width="16" height="12" rx="4" />
+            <path d="M12 3v4M9 12.5h.01M15 12.5h.01M9.5 16h5" />
           </symbol>
         </defs>
       </svg>
@@ -2037,6 +2169,30 @@ export default function App() {
                 </div>
                 <div className="tx">
                   <b>Admin</b>
+                </div>
+                <span className="arr">
+                  <Icon name="chev" />
+                </span>
+              </div>
+            ) : null}
+            {can('admins') ? (
+              <div
+                className="g row"
+                id="goAi"
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  setAiNotice('');
+                  setAiError('');
+                  fetchAiManage();
+                  view(10, 'AI Management', 3);
+                }}
+              >
+                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
+                  <Icon name="bot" />
+                </div>
+                <div className="tx">
+                  <b>AI Management</b>
                 </div>
                 <span className="arr">
                   <Icon name="chev" />
@@ -2464,6 +2620,87 @@ export default function App() {
                 ) : (
                   <div className="empty">No admins yet</div>
                 )}
+                </div>
+              </>
+            )}
+          </section>
+
+          {/* Page 10: AI Management */}
+          <section className={`pg${cur === 10 ? ' on' : ''}`} id="p10">
+            {!can('admins') ? (
+              <div className="empty">Access restricted for this admin</div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="g row ai-toggle-row"
+                  id="aiAutoToggle"
+                  disabled={aiSaving}
+                  onClick={handleToggleAiEnabled}
+                >
+                  <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
+                    <Icon name="bot" />
+                  </div>
+                  <div className="tx">
+                    <b>AI Auto-Reply</b>
+                    <small>{aiEnabled ? 'Enabled for inbox replies' : 'Paused for inbox replies'}</small>
+                  </div>
+                  <span className={`sw-pill${aiEnabled ? ' on' : ''}`} />
+                </button>
+
+                <div className="g ai-card">
+                  <div className="ai-card-head">
+                    <b>AI Instruction / Prompt</b>
+                    <small>{aiInstructionsInput.length} / 4000</small>
+                  </div>
+                  <textarea
+                    ref={aiTaRef}
+                    className="ai-ta"
+                    id="aiPromptInput"
+                    maxLength={4000}
+                    disabled={aiLoading && !aiInstructionsInput}
+                    value={aiInstructionsInput}
+                    onChange={(e) => {
+                      setAiInstructionsInput(e.target.value);
+                      if (aiError) setAiError('');
+                      if (aiNotice) setAiNotice('');
+                    }}
+                    placeholder="Write custom AI instructions or prompt rules for inbox auto-replies and /ai mode..."
+                  />
+                  <span className="ai-hint">
+                    Saved instructions guide both Business Inbox auto-replies and the /ai admin agent.
+                  </span>
+                  {aiError ? <span className="ai-msg err">{aiError}</span> : null}
+                  {!aiError && aiNotice ? <span className="ai-msg ok">{aiNotice}</span> : null}
+                  <div className="ai-act">
+                    <button
+                      type="button"
+                      className="go sec"
+                      id="aiClearBtn"
+                      disabled={aiSaving}
+                      onClick={handleClearAiInstructions}
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      className="go sec"
+                      id="aiResetBtn"
+                      disabled={aiSaving}
+                      onClick={handleResetAiInstructions}
+                    >
+                      Reset
+                    </button>
+                    <button
+                      type="button"
+                      className="go"
+                      id="aiSaveBtn"
+                      disabled={aiSaving}
+                      onClick={handleSaveAiInstructions}
+                    >
+                      {aiSaving ? 'Saving...' : 'Save'}
+                    </button>
+                  </div>
                 </div>
               </>
             )}

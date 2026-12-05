@@ -304,4 +304,16 @@ nav .pill{will-change:transform}
 .more-prof-role-box{flex:none;align-self:center;margin-left:auto;padding:5px 12px;border-radius:14px;background:var(--in);border:1px solid var(--edge);box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 3px 10px rgba(20,30,70,.08);font-size:12px;font-weight:700;color:var(--t);line-height:1.15;white-space:nowrap}
 .row.add-admin-top{width:100%;text-align:left;color:inherit;font:inherit;cursor:pointer}
 
-
+/* ================= AI Management Page ================= */
+.ai-toggle-row{width:100%;text-align:left;color:inherit;font:inherit;cursor:pointer}
+.ai-card{padding:16px;border-radius:24px;margin-bottom:12px}
+.ai-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.ai-card-head b{font-size:15px;font-weight:700;color:var(--t)}
+.ai-card-head small{font-size:12px;font-weight:600;color:var(--t2)}
+.ai-ta{display:block;width:100%;min-height:190px;max-height:360px;resize:vertical;border-radius:18px;padding:12px 14px;background:var(--in);border:1px solid var(--edge);color:var(--t);font:inherit;font-size:14.5px;line-height:1.5;outline:0;margin-bottom:10px}
+.ai-ta:focus{border-color:var(--a)}
+.ai-hint{display:block;font-size:12px;line-height:1.45;color:var(--t2);margin-bottom:12px}
+.ai-msg{display:block;font-size:12.5px;font-weight:600;margin-bottom:10px}
+.ai-msg.err{color:var(--c)}
+.ai-msg.ok{color:var(--a)}
+.ai-act{display:grid;grid-template-columns:1fr 1fr 1.6fr;gap:8px}
