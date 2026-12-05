@@ -39,6 +39,127 @@ export interface AudioInlineInput {
   data: string;
 }
 
+export type AiActivityPhase = 'working' | 'thinking' | 'writing';
+
+export interface AiActivityEvent {
+  phase: AiActivityPhase;
+  detail?: string;
+  toolName?: string;
+}
+
+export interface LiveAiActivitySnapshot {
+  active: boolean;
+  phase: AiActivityPhase | 'idle';
+  label: string;
+  detail: string;
+  source: 'telegram_ai' | 'business_inbox' | null;
+  updatedAt: number;
+}
+
+export function formatAiActivityLabel(phase: AiActivityPhase): string {
+  if (phase === 'working') return '⚙️ Working...';
+  if (phase === 'writing') return '✍️ Writing...';
+  return '🧠 Thinking...';
+}
+
+export function describeAiToolAction(toolName?: string): string {
+  switch (String(toolName || '').trim()) {
+    case 'audio':
+      return 'Processing voice audio';
+    case 'search_activity_logs':
+      return 'Checking activity logs';
+    case 'get_bot_overview_stats':
+    case 'list_users':
+    case 'list_force_sub_chats':
+    case 'list_managed_channels':
+    case 'list_message_templates':
+    case 'list_bot_settings':
+    case 'list_emoji_mappings':
+    case 'get_ai_inbox_settings':
+    case 'get_ap_config':
+      return 'Reading bot data';
+    case 'update_ap_config':
+      return 'Updating /ap link settings';
+    case 'toggle_inbox_ai':
+    case 'set_owner_presence':
+    case 'add_ai_instruction_item':
+    case 'update_ai_instruction_item':
+    case 'delete_ai_instruction_item':
+    case 'set_ai_instructions':
+    case 'reset_ai_instructions':
+    case 'clear_ai_instructions':
+      return 'Updating AI settings';
+    case 'ban_user':
+    case 'unban_user':
+    case 'set_admin_permissions':
+    case 'remove_admin':
+      return 'Updating user permissions';
+    case 'create_or_update_post_draft':
+    case 'clear_post_draft':
+    case 'send_message_to_chat':
+      return 'Preparing post or message';
+    case 'add_force_sub_chat':
+    case 'remove_force_sub_chat':
+    case 'update_message_template':
+    case 'set_bot_setting':
+    case 'delete_bot_setting':
+      return 'Updating bot configuration';
+    default:
+      return toolName ? `Running ${toolName}` : 'Executing action';
+  }
+}
+
+let currentLiveAiActivity: LiveAiActivitySnapshot = {
+  active: false,
+  phase: 'idle',
+  label: '',
+  detail: '',
+  source: null,
+  updatedAt: Date.now()
+};
+
+export function setLiveAiActivity(params: {
+  active: boolean;
+  phase: AiActivityPhase | 'idle';
+  label?: string;
+  detail?: string;
+  source?: 'telegram_ai' | 'business_inbox' | null;
+}) {
+  const phase = params.active ? params.phase : 'idle';
+  currentLiveAiActivity = {
+    active: Boolean(params.active),
+    phase,
+    label:
+      params.active && phase !== 'idle'
+        ? params.label || formatAiActivityLabel(phase)
+        : '',
+    detail: params.active ? String(params.detail || '').trim() : '',
+    source: params.active ? params.source ?? currentLiveAiActivity.source : null,
+    updatedAt: Date.now()
+  };
+}
+
+export function clearLiveAiActivity(source?: 'telegram_ai' | 'business_inbox') {
+  if (source && currentLiveAiActivity.source && currentLiveAiActivity.source !== source) {
+    return;
+  }
+  currentLiveAiActivity = {
+    active: false,
+    phase: 'idle',
+    label: '',
+    detail: '',
+    source: null,
+    updatedAt: Date.now()
+  };
+}
+
+export function getLiveAiActivitySnapshot(): LiveAiActivitySnapshot {
+  if (currentLiveAiActivity.active && Date.now() - currentLiveAiActivity.updatedAt > 90_000) {
+    clearLiveAiActivity();
+  }
+  return { ...currentLiveAiActivity };
+}
+
 export const TELEGRAM_REACTION_EMOJIS = [
   '👍', '👎', '❤️', '🔥', '🥰', '👏', '😁', '🤔', '🤯', '😱',
   '🤬', '😢', '🎉', '🤩', '🤮', '💩', '🙏', '👌', '🕊', '🤡',
@@ -771,6 +892,7 @@ export async function runMultiProviderAgentTurn(params: {
   audioInput: AudioInlineInput | null;
   toolDeclarations: FunctionDeclaration[];
   executeTool: (name: string, args: any) => Promise<any>;
+  onActivity?: (event: AiActivityEvent) => void;
 }): Promise<{
   text: string;
   exited: boolean;
@@ -844,6 +966,7 @@ export async function runMultiProviderAgentTurn(params: {
               userContent = buildOpenAiInputAudioContent(effectiveText, params.audioInput);
             } else {
               if (!cachedTranscript) {
+                params.onActivity?.({ phase: 'working', toolName: 'audio', detail: 'Transcribing voice message' });
                 cachedTranscript =
                   (await transcribeAudioViaWhisperEndpoint(
                     XKIRO_AUDIO_TRANSCRIPTION_ENDPOINT,
@@ -885,6 +1008,10 @@ export async function runMultiProviderAgentTurn(params: {
             toolsExecutedInThisAttempt = 0;
 
             for (let step = 0; step < 6; step++) {
+              params.onActivity?.({
+                phase: step === 0 ? 'thinking' : 'writing',
+                detail: step === 0 ? 'Analyzing request' : 'Composing reply'
+              });
               const res = await callOpenAiCompatibleChat({
                 endpoint: XKIRO_CHAT_ENDPOINT,
                 apiKey: cred.apiKey,
@@ -911,6 +1038,11 @@ export async function runMultiProviderAgentTurn(params: {
 
                 for (const tc of res.toolCalls) {
                   toolsExecutedInThisAttempt += 1;
+                  params.onActivity?.({
+                    phase: 'working',
+                    toolName: tc.name,
+                    detail: describeAiToolAction(tc.name)
+                  });
                   let resultObj: any;
                   try {
                     resultObj = await params.executeTool(tc.name, tc.args || {});
@@ -929,6 +1061,7 @@ export async function runMultiProviderAgentTurn(params: {
                 continue;
               }
 
+              params.onActivity?.({ phase: 'writing', detail: 'Drafting reply' });
               finalReply = res.contentText;
               break;
             }
@@ -975,7 +1108,11 @@ export async function runMultiProviderAgentTurn(params: {
         let finalReply = '';
         let exited = false;
         for (let step = 0; step < 6; step++) {
-          const response: any = await ai.models.generateContent({
+          params.onActivity?.({
+            phase: 'thinking',
+            detail: step === 0 ? 'Analyzing request' : 'Evaluating results'
+          });
+          const stream = await ai.models.generateContentStream({
             model: modelName,
             contents,
             config: {
@@ -987,17 +1124,64 @@ export async function runMultiProviderAgentTurn(params: {
             }
           });
 
-          const functionCalls = response.functionCalls;
-          const previousContent = response.candidates?.[0]?.content;
+          const collectedParts: any[] = [];
+          const functionCalls: any[] = [];
+          const textChunks: string[] = [];
+          let emittedWriting = false;
 
-          if (functionCalls && functionCalls.length > 0 && previousContent) {
-            contents.push(previousContent);
+          for await (const chunk of stream) {
+            const parts = chunk.candidates?.[0]?.content?.parts || [];
+            for (const part of parts) {
+              if (
+                part &&
+                typeof part.text === 'string' &&
+                !part.thought &&
+                !part.functionCall &&
+                !part.thoughtSignature &&
+                collectedParts.length > 0
+              ) {
+                const prev = collectedParts[collectedParts.length - 1];
+                if (
+                  prev &&
+                  typeof prev.text === 'string' &&
+                  !prev.thought &&
+                  !prev.functionCall &&
+                  !prev.thoughtSignature
+                ) {
+                  prev.text += part.text;
+                } else {
+                  collectedParts.push({ ...part });
+                }
+              } else if (part) {
+                collectedParts.push(part);
+              }
+
+              if (part?.functionCall) {
+                functionCalls.push(part.functionCall);
+              } else if (part?.text && !part.thought) {
+                if (!emittedWriting) {
+                  emittedWriting = true;
+                  params.onActivity?.({ phase: 'writing', detail: 'Drafting reply' });
+                }
+                textChunks.push(part.text);
+              }
+            }
+          }
+
+          if (functionCalls.length > 0 && collectedParts.length > 0) {
+            contents.push({ role: 'model', parts: collectedParts });
             const fnResponses = [];
             for (const fc of functionCalls) {
               toolsExecutedInThisAttempt += 1;
+              const toolName = String(fc.name || '');
+              params.onActivity?.({
+                phase: 'working',
+                toolName,
+                detail: describeAiToolAction(toolName)
+              });
               let resultObj: any;
               try {
-                resultObj = await params.executeTool(String(fc.name || ''), fc.args || {});
+                resultObj = await params.executeTool(toolName, fc.args || {});
               } catch (toolErr: any) {
                 resultObj = { ok: false, error: String(toolErr?.message || toolErr || 'Tool failed') };
               }
@@ -1016,7 +1200,7 @@ export async function runMultiProviderAgentTurn(params: {
             continue;
           }
 
-          finalReply = String(response.text || '').trim();
+          finalReply = textChunks.join('').trim();
           break;
         }
 
@@ -1036,6 +1220,7 @@ export async function runMultiProviderAgentTurn(params: {
         if (!cachedTranscript) {
           const whisperKey = cred.provider === 'openai' ? cred.apiKey : openAiKeyForWhisper;
           if (whisperKey && params.audioInput) {
+            params.onActivity?.({ phase: 'working', toolName: 'audio', detail: 'Transcribing voice message' });
             cachedTranscript = await transcribeAudioViaWhisperEndpoint(
               'https://api.openai.com/v1/audio/transcriptions',
               whisperKey,
@@ -1070,6 +1255,10 @@ export async function runMultiProviderAgentTurn(params: {
         let finalReply = '';
         let exited = false;
         for (let step = 0; step < 6; step++) {
+          params.onActivity?.({
+            phase: step === 0 ? 'thinking' : 'writing',
+            detail: step === 0 ? 'Analyzing request' : 'Composing reply'
+          });
           const res = await callOpenAiCompatibleChat({
             endpoint,
             apiKey: cred.apiKey,
@@ -1096,6 +1285,11 @@ export async function runMultiProviderAgentTurn(params: {
 
             for (const tc of res.toolCalls) {
               toolsExecutedInThisAttempt += 1;
+              params.onActivity?.({
+                phase: 'working',
+                toolName: tc.name,
+                detail: describeAiToolAction(tc.name)
+              });
               let resultObj: any;
               try {
                 resultObj = await params.executeTool(tc.name, tc.args || {});
@@ -1114,6 +1308,7 @@ export async function runMultiProviderAgentTurn(params: {
             continue;
           }
 
+          params.onActivity?.({ phase: 'writing', detail: 'Drafting reply' });
           finalReply = res.contentText;
           break;
         }
@@ -1141,6 +1336,10 @@ export async function runMultiProviderAgentTurn(params: {
         let finalReply = '';
         let exited = false;
         for (let step = 0; step < 6; step++) {
+          params.onActivity?.({
+            phase: step === 0 ? 'thinking' : 'writing',
+            detail: step === 0 ? 'Analyzing request' : 'Composing reply'
+          });
           const res = await callAnthropicMessages({
             apiKey: cred.apiKey,
             model,
@@ -1155,6 +1354,11 @@ export async function runMultiProviderAgentTurn(params: {
             const toolResults: any[] = [];
             for (const tc of res.toolCalls) {
               toolsExecutedInThisAttempt += 1;
+              params.onActivity?.({
+                phase: 'working',
+                toolName: tc.name,
+                detail: describeAiToolAction(tc.name)
+              });
               let resultObj: any;
               try {
                 resultObj = await params.executeTool(tc.name, tc.args || {});
@@ -1174,6 +1378,7 @@ export async function runMultiProviderAgentTurn(params: {
             continue;
           }
 
+          params.onActivity?.({ phase: 'writing', detail: 'Drafting reply' });
           finalReply = res.contentText;
           break;
         }

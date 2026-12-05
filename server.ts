@@ -55,7 +55,10 @@ import {
   type AdminPermissionKey,
   type AdminPermissions
 } from './server/db.ts';
-import { buildProviderSafeStatusSummary } from './server/ai.ts';
+import {
+  buildProviderSafeStatusSummary,
+  getLiveAiActivitySnapshot
+} from './server/ai.ts';
 import {
   startTelegramBot,
   stopTelegramBot,
@@ -1486,6 +1489,7 @@ async function createServer() {
       envFallbacks,
       xkiroModels: XKIRO_FREE_MODEL_CHAIN,
       engineSummary: providerSummary,
+      liveActivity: getLiveAiActivitySnapshot(),
       updatedAt: cfg.updatedAt
     };
   }
@@ -1495,6 +1499,14 @@ async function createServer() {
       res.json(buildAiManagePayload());
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to load AI configuration' });
+    }
+  });
+
+  app.get('/api/ai-manage/live-status', requirePermission('admins'), (_req, res) => {
+    try {
+      res.json({ ok: true, liveActivity: getLiveAiActivitySnapshot() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load live AI status' });
     }
   });
 

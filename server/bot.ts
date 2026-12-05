@@ -81,7 +81,12 @@ import {
 import {
   runMultiProviderInboxReply,
   runMultiProviderAgentTurn,
-  buildProviderSafeStatusSummary
+  buildProviderSafeStatusSummary,
+  formatAiActivityLabel,
+  setLiveAiActivity,
+  clearLiveAiActivity,
+  type AiActivityEvent,
+  type AiActivityPhase
 } from './ai.ts';
 import {
   formatMessageTemplate,
@@ -8275,12 +8280,110 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return parts;
   }
 
+  function createTelegramAiStatusTracker(ctx: any, chatId: number) {
+    let statusMsgId: number | null = null;
+    let currentPhase: AiActivityPhase | null = null;
+    let desiredPhase: AiActivityPhase | null = null;
+    let closed = false;
+    let lastTypingAt = 0;
+    let queue: Promise<void> = Promise.resolve();
+
+    const triggerTyping = () => {
+      const now = Date.now();
+      if (now - lastTypingAt >= 3000) {
+        lastTypingAt = now;
+        ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
+      }
+    };
+
+    const enqueue = (fn: () => Promise<void>) => {
+      queue = queue.then(fn).catch(() => {});
+    };
+
+    const setPhase = (phase: AiActivityPhase, detail?: string) => {
+      setLiveAiActivity({
+        active: true,
+        phase,
+        label: formatAiActivityLabel(phase),
+        detail:
+          detail ||
+          (phase === 'working'
+            ? 'Executing action'
+            : phase === 'writing'
+              ? 'Drafting reply'
+              : 'Analyzing request'),
+        source: 'telegram_ai'
+      });
+
+      if (closed) return;
+      triggerTyping();
+      if (desiredPhase === phase) return;
+      desiredPhase = phase;
+
+      enqueue(async () => {
+        if (closed) return;
+        const targetPhase = desiredPhase;
+        if (!targetPhase || currentPhase === targetPhase) return;
+
+        const statusText = formatAiActivityLabel(targetPhase);
+        if (!statusMsgId) {
+          try {
+            const sent = await ctx.telegram.sendMessage(chatId, statusText);
+            if (sent && sent.message_id) {
+              statusMsgId = sent.message_id;
+              currentPhase = targetPhase;
+              if (closed) {
+                const idToDelete = statusMsgId;
+                statusMsgId = null;
+                ctx.telegram.deleteMessage(chatId, idToDelete).catch(() => {});
+              }
+            }
+          } catch {}
+          return;
+        }
+
+        try {
+          await ctx.telegram.editMessageText(chatId, statusMsgId, undefined, statusText);
+          currentPhase = targetPhase;
+        } catch (err: any) {
+          const msg = String(err?.description || err?.message || '').toLowerCase();
+          if (msg.includes('message to edit not found') || msg.includes("message can't be edited")) {
+            statusMsgId = null;
+          }
+        }
+      });
+    };
+
+    const cleanup = () => {
+      closed = true;
+      clearLiveAiActivity('telegram_ai');
+      queue = queue
+        .then(async () => {
+          if (statusMsgId) {
+            const idToDelete = statusMsgId;
+            statusMsgId = null;
+            await ctx.telegram.deleteMessage(chatId, idToDelete).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    };
+
+    return {
+      setPhase,
+      onActivity: (ev: AiActivityEvent) => {
+        setPhase(ev.phase, ev.detail || ev.toolName);
+      },
+      cleanup
+    };
+  }
+
   async function runAdminAiAgentTurn(
     ctx: any,
     userId: number,
     userPrompt: string,
     session: { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> },
-    audioInput: { mimeType: string; data: string } | null = null
+    audioInput: { mimeType: string; data: string } | null = null,
+    onActivity?: (event: AiActivityEvent) => void
   ): Promise<{ text: string; exited: boolean }> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
@@ -8319,7 +8422,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       userPrompt: cleanPrompt,
       audioInput,
       toolDeclarations: aiAgentToolDeclarations,
-      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args)
+      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args),
+      onActivity
     });
 
     if (agentRes.exited) {
@@ -8586,51 +8690,83 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         if (!activeCfg.enabled) return;
         if (getOwnerPauseState().paused || getAiQuotaPauseState().paused) return;
 
-        let audioInput: { mimeType: string; data: string } | null = null;
-        if (voiceOrAudio) {
-          const dl = await downloadTelegramAudioInlineData(
-            ctx,
-            voiceOrAudio,
-            Boolean(bMsg.voice)
-          );
-          if (dl.ok) {
-            audioInput = { mimeType: dl.mimeType, data: dl.data };
-          } else {
-            runInBackground(() => {
-              console.warn('[AI INBOX] Audio download failed:', dl.error);
-            });
+        const sendInboxTyping = () => {
+          ctx.telegram
+            .callApi('sendChatAction', {
+              chat_id: chatId,
+              action: 'typing',
+              business_connection_id: businessConnectionId
+            })
+            .catch(() => {});
+        };
+
+        sendInboxTyping();
+        const typingTimer = setInterval(() => {
+          if (getOwnerPauseState().paused || getAiQuotaPauseState().paused) {
+            clearInterval(typingTimer);
+            return;
           }
-        }
+          sendInboxTyping();
+        }, 4200);
 
-        if (voiceOrAudio && !audioInput && !rawText) {
-          return;
-        }
+        try {
+          let audioInput: { mimeType: string; data: string } | null = null;
+          if (voiceOrAudio) {
+            setLiveAiActivity({
+              active: true,
+              phase: 'working',
+              detail: `Processing inbox voice from ${senderName}`,
+              source: 'business_inbox'
+            });
+            const dl = await downloadTelegramAudioInlineData(
+              ctx,
+              voiceOrAudio,
+              Boolean(bMsg.voice)
+            );
+            if (dl.ok) {
+              audioInput = { mimeType: dl.mimeType, data: dl.data };
+            } else {
+              runInBackground(() => {
+                console.warn('[AI INBOX] Audio download failed:', dl.error);
+              });
+            }
+          }
 
-        ctx.telegram
-          .callApi('sendChatAction', {
-            chat_id: chatId,
-            action: 'typing',
-            business_connection_id: businessConnectionId
-          })
-          .catch(() => {});
+          if (voiceOrAudio && !audioInput && !rawText) {
+            return;
+          }
 
-        const history = aiInboxHistory.get(convKey) || [];
-        const generated = await generateAiInboxReply({
-          senderName,
-          messageText: rawText,
-          audioInput,
-          history,
-          instructions: composeAiInstructions(activeCfg.instructionItems || [], true),
-          fallbackMessage: activeCfg.fallbackMessage
-        });
+          setLiveAiActivity({
+            active: true,
+            phase: 'thinking',
+            detail: `Preparing inbox reply for ${senderName}`,
+            source: 'business_inbox'
+          });
 
-        // Re-check owner pause state right before sending & silently skip if quota exhausted/all failed
-        if (generated.silentSkip || !generated.text || getOwnerPauseState().paused) {
-          return;
-        }
+          const history = aiInboxHistory.get(convKey) || [];
+          const generated = await generateAiInboxReply({
+            senderName,
+            messageText: rawText,
+            audioInput,
+            history,
+            instructions: composeAiInstructions(activeCfg.instructionItems || [], true),
+            fallbackMessage: activeCfg.fallbackMessage
+          });
 
-        const replyText = generated.text;
-        const reactionEmoji = generated.reactionEmoji;
+          // Re-check owner pause state right before sending & silently skip if quota exhausted/all failed
+          if (generated.silentSkip || !generated.text || getOwnerPauseState().paused) {
+            return;
+          }
+
+          setLiveAiActivity({
+            active: true,
+            phase: 'writing',
+            detail: `Sending inbox reply to ${senderName}`,
+            source: 'business_inbox'
+          });
+
+          const replyText = generated.text;
+          const reactionEmoji = generated.reactionEmoji;
 
         if (reactionEmoji && bMsg.message_id) {
           runInBackground(() => {
@@ -8696,6 +8832,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             details: `Replied to ${senderName} via ${generated.providerUsed || 'AI'}${audioInput ? ' (voice)' : ''}${reactionEmoji ? ` · reacted ${reactionEmoji}` : ''}`
           });
         });
+        } finally {
+          clearInterval(typingTimer);
+          clearLiveAiActivity('business_inbox');
+        }
       })
       .catch((err: any) => {
         runInBackground(() => {
@@ -8900,16 +9040,30 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return sent;
     }
 
-    ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
-    const agentRes = await runAdminAiAgentTurn(ctx, userId, rawArgs, session);
-    const sent = await sendApSetupMessage(
-      ctx,
-      chatId,
-      agentRes.text,
-      buildMainKeyboard()
-    );
-    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
-    return sent;
+    const statusTracker = createTelegramAiStatusTracker(ctx, chatId);
+    statusTracker.setPhase('thinking', 'Analyzing request');
+    try {
+      const agentRes = await runAdminAiAgentTurn(
+        ctx,
+        userId,
+        rawArgs,
+        session,
+        null,
+        statusTracker.onActivity
+      );
+      const sent = await sendApSetupMessage(
+        ctx,
+        chatId,
+        agentRes.text,
+        buildMainKeyboard()
+      );
+      statusTracker.cleanup();
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return sent;
+    } catch (err) {
+      statusTracker.cleanup();
+      throw err;
+    }
   });
 
   bot.command(['exit', 'stop'], async (ctx: any) => {
@@ -10891,43 +11045,52 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           deleteMsgBackground(ctx, chatId, msg.message_id);
           return res;
         }
-        ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
-
-        let audioInput: { mimeType: string; data: string } | null = null;
-        if (voiceOrAudio) {
-          const dl = await downloadTelegramAudioInlineData(
-            ctx,
-            voiceOrAudio,
-            Boolean(msg.voice)
-          );
-          if (!dl.ok) {
-            const errRes = await sendApSetupMessage(
+        const statusTracker = createTelegramAiStatusTracker(ctx, chatId);
+        try {
+          let audioInput: { mimeType: string; data: string } | null = null;
+          if (voiceOrAudio) {
+            statusTracker.setPhase('working', 'Processing voice audio');
+            const dl = await downloadTelegramAudioInlineData(
               ctx,
-              chatId,
-              dl.error,
-              buildMainKeyboard()
+              voiceOrAudio,
+              Boolean(msg.voice)
             );
-            deleteMsgBackground(ctx, chatId, msg.message_id);
-            return errRes;
+            if (!dl.ok) {
+              statusTracker.cleanup();
+              const errRes = await sendApSetupMessage(
+                ctx,
+                chatId,
+                dl.error,
+                buildMainKeyboard()
+              );
+              deleteMsgBackground(ctx, chatId, msg.message_id);
+              return errRes;
+            }
+            audioInput = { mimeType: dl.mimeType, data: dl.data };
           }
-          audioInput = { mimeType: dl.mimeType, data: dl.data };
-        }
 
-        const agentRes = await runAdminAiAgentTurn(
-          ctx,
-          userId,
-          rawAgentText,
-          aiAgentSession,
-          audioInput
-        );
-        const res = await sendApSetupMessage(
-          ctx,
-          chatId,
-          agentRes.text,
-          buildMainKeyboard()
-        );
-        deleteMsgBackground(ctx, chatId, msg.message_id);
-        return res;
+          statusTracker.setPhase('thinking', 'Analyzing request');
+          const agentRes = await runAdminAiAgentTurn(
+            ctx,
+            userId,
+            rawAgentText,
+            aiAgentSession,
+            audioInput,
+            statusTracker.onActivity
+          );
+          const res = await sendApSetupMessage(
+            ctx,
+            chatId,
+            agentRes.text,
+            buildMainKeyboard()
+          );
+          statusTracker.cleanup();
+          deleteMsgBackground(ctx, chatId, msg.message_id);
+          return res;
+        } catch (err) {
+          statusTracker.cleanup();
+          throw err;
+        }
       }
     }
 

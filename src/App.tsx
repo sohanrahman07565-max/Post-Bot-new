@@ -208,6 +208,15 @@ interface EnvAiFallbackAvailability {
   xai: boolean;
 }
 
+interface LiveAiActivityView {
+  active: boolean;
+  phase: 'working' | 'thinking' | 'writing' | 'idle';
+  label: string;
+  detail: string;
+  source: 'telegram_ai' | 'business_inbox' | null;
+  updatedAt: number;
+}
+
 interface AiProviderCatalogItem {
   provider: AiProviderKind;
   name: string;
@@ -732,6 +741,14 @@ export default function App() {
   const [aiError, setAiError] = useState('');
   const [aiProvNotice, setAiProvNotice] = useState('');
   const [aiProvError, setAiProvError] = useState('');
+  const [aiLiveActivity, setAiLiveActivity] = useState<LiveAiActivityView>({
+    active: false,
+    phase: 'idle',
+    label: '',
+    detail: '',
+    source: null,
+    updatedAt: 0
+  });
 
   // /ap Link Setup state
   const [apMessage, setApMessage] = useState('');
@@ -1080,6 +1097,9 @@ export default function App() {
     } else if (typeof data.hasGeminiKey === 'boolean') {
       setAiHasAnyKey(data.hasGeminiKey);
     }
+    if (data.liveActivity && typeof data.liveActivity === 'object') {
+      setAiLiveActivity(data.liveActivity as LiveAiActivityView);
+    }
   }, []);
 
   const fetchAiManage = useCallback(async () => {
@@ -1093,6 +1113,17 @@ export default function App() {
       setAiLoading(false);
     }
   }, [apiFetch, applyAiPayload]);
+
+  const fetchAiLiveStatus = useCallback(async () => {
+    try {
+      const r = await apiFetch('/api/ai-manage/live-status');
+      if (!r.ok) return;
+      const data = await r.json();
+      if (data?.liveActivity && typeof data.liveActivity === 'object') {
+        setAiLiveActivity(data.liveActivity as LiveAiActivityView);
+      }
+    } catch {}
+  }, [apiFetch]);
 
   const applyApPayload = useCallback((data: Record<string, unknown>) => {
     const cfg =
@@ -1203,8 +1234,14 @@ export default function App() {
     const aiPoll = setInterval(() => {
       fetchAiManage();
     }, 5000);
-    return () => clearInterval(aiPoll);
-  }, [authenticated, authAdmin, cur, fetchAiManage]);
+    const livePoll = setInterval(() => {
+      fetchAiLiveStatus();
+    }, 1000);
+    return () => {
+      clearInterval(aiPoll);
+      clearInterval(livePoll);
+    };
+  }, [authenticated, authAdmin, cur, fetchAiManage, fetchAiLiveStatus]);
 
   const view = useCallback((p: number, t: string, n: number) => {
     setCur(p);
@@ -3438,6 +3475,39 @@ export default function App() {
                   </button>
                 </div>
 
+                {aiLiveActivity.active ? (
+                  <div className="g ai-live-banner" role="status" aria-live="polite">
+                    <div className="ai-live-top">
+                      <span className="ai-live-label">{aiLiveActivity.label || '🧠 Thinking...'}</span>
+                      <span className="ai-live-meta">
+                        {aiLiveActivity.source === 'business_inbox'
+                          ? 'Business Inbox'
+                          : '/ai Admin Agent'}
+                      </span>
+                    </div>
+                    {aiLiveActivity.detail ? (
+                      <div className="ai-live-detail">{aiLiveActivity.detail}</div>
+                    ) : null}
+                    <div className="ai-live-steps">
+                      <div
+                        className={`ai-live-step${aiLiveActivity.phase === 'thinking' ? ' on' : ''}`}
+                      >
+                        🧠 Thinking
+                      </div>
+                      <div
+                        className={`ai-live-step${aiLiveActivity.phase === 'working' ? ' on' : ''}`}
+                      >
+                        ⚙️ Working
+                      </div>
+                      <div
+                        className={`ai-live-step${aiLiveActivity.phase === 'writing' ? ' on' : ''}`}
+                      >
+                        ✍️ Writing
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+
                 {aiSubSection === 'overview' ? (
                   <>
                     <button
@@ -3453,15 +3523,17 @@ export default function App() {
                       <div className="tx">
                         <b>AI Auto-Reply</b>
                         <small>
-                          {!aiEnabled
-                            ? 'Disabled manually for inbox replies'
-                            : aiOwnerPresence?.paused
-                              ? 'Silently paused — Owner is online'
-                              : aiQuotaPause?.paused
-                                ? 'Silently paused — All AI quotas exhausted'
-                                : aiHasAnyKey
-                                  ? `Active (${aiEnginePrimaryLabel || 'Configured AI'})`
-                                  : 'No active AI API key configured'}
+                          {aiLiveActivity.active
+                            ? `${aiLiveActivity.label} · ${aiLiveActivity.detail || 'Processing'}`
+                            : !aiEnabled
+                              ? 'Disabled manually for inbox replies'
+                              : aiOwnerPresence?.paused
+                                ? 'Silently paused — Owner is online'
+                                : aiQuotaPause?.paused
+                                  ? 'Silently paused — All AI quotas exhausted'
+                                  : aiHasAnyKey
+                                    ? `Active (${aiEnginePrimaryLabel || 'Configured AI'})`
+                                    : 'No active AI API key configured'}
                         </small>
                       </div>
                       <span className={`sw-pill${aiEnabled ? ' on' : ''}`} />
