@@ -187,7 +187,7 @@ export interface BusinessConnectionRecord {
   updatedAt: string;
 }
 
-export type AiProviderKind = 'xkiro' | 'gemini' | 'openai' | 'anthropic' | 'xai';
+export type AiProviderKind = 'xkiro' | 'gemini' | 'openai' | 'anthropic' | 'groq' | 'xai';
 export type OwnerManualStatus = 'auto' | 'online' | 'offline';
 
 export const XKIRO_API_BASE_URL = 'https://api.xkiro.com/v1';
@@ -199,6 +199,16 @@ export const XKIRO_FREE_MODEL_CHAIN = [
   'qwen/qwen3.7-flash:free',
   'qwen/qwen3.6-plus:free',
   'qwen/qwen3.5-omni-flash:free'
+] as const;
+
+export const GROQ_API_BASE_URL = 'https://api.groq.com/openai/v1';
+export const GROQ_CHAT_ENDPOINT = `${GROQ_API_BASE_URL}/chat/completions`;
+export const GROQ_AUDIO_TRANSCRIPTION_ENDPOINT = `${GROQ_API_BASE_URL}/audio/transcriptions`;
+export const GROQ_MODEL_CHAIN = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant'
 ] as const;
 
 export interface AiProviderCatalogEntry {
@@ -247,6 +257,15 @@ export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
     models: ['claude-3-5-haiku-latest', 'claude-3-7-sonnet-latest', 'claude-sonnet-4-20250514'],
     supportsMultiModelFallback: false,
     description: 'Claude Haiku & Sonnet models for replies and admin tasks'
+  },
+  {
+    provider: 'groq',
+    name: 'Groq (Fast Inference)',
+    badge: 'Groq',
+    defaultModel: GROQ_MODEL_CHAIN[0],
+    models: [...GROQ_MODEL_CHAIN],
+    supportsMultiModelFallback: true,
+    description: 'High-speed Groq API (openai/gpt-oss-120b, Llama 3.3) with automatic model fallback & Whisper voice'
   },
   {
     provider: 'xai',
@@ -324,7 +343,7 @@ export interface AiInboxConfig {
   updatedAt: string | null;
 }
 
-const VALID_AI_PROVIDERS = new Set<AiProviderKind>(['xkiro', 'gemini', 'openai', 'anthropic', 'xai']);
+const VALID_AI_PROVIDERS = new Set<AiProviderKind>(['xkiro', 'gemini', 'openai', 'anthropic', 'groq', 'xai']);
 
 export function sanitizeAiProviderKind(raw: unknown): AiProviderKind {
   const s = String(raw || '')
@@ -333,6 +352,7 @@ export function sanitizeAiProviderKind(raw: unknown): AiProviderKind {
   if (s === 'xkiro' || s === 'xkiro.com' || s === 'kiro') return 'xkiro';
   if (s === 'openai' || s === 'chatgpt' || s === 'gpt') return 'openai';
   if (s === 'anthropic' || s === 'claude') return 'anthropic';
+  if (s === 'groq') return 'groq';
   if (s === 'xai' || s === 'grok') return 'xai';
   return 'gemini';
 }
@@ -345,6 +365,8 @@ export function getDefaultLabelForProvider(provider: AiProviderKind): string {
       return 'OpenAI / ChatGPT';
     case 'anthropic':
       return 'Anthropic / Claude';
+    case 'groq':
+      return 'Groq';
     case 'xai':
       return 'xAI / Grok';
     default:
@@ -360,6 +382,8 @@ export function getDefaultModelForProvider(provider: AiProviderKind, mode: 'inbo
       return 'gpt-4o-mini';
     case 'anthropic':
       return 'claude-3-5-haiku-latest';
+    case 'groq':
+      return GROQ_MODEL_CHAIN[0];
     case 'xai':
       return 'grok-3-mini-fast';
     default:
@@ -404,6 +428,41 @@ export function resolveXkiroModelChain(primaryModel?: string, preferOmniForAudio
     if (!baseList.includes(m)) baseList.push(m);
   }
   const active = baseList.filter((m) => !isXkiroModelInCooldown(m));
+  return active.length > 0 ? active : baseList;
+}
+
+const groqModelCooldowns = new Map<string, number>();
+
+export function clearGroqModelCooldowns(): void {
+  groqModelCooldowns.clear();
+}
+
+export function markGroqModelCooldown(model: string, cooldownMs = 2 * 60_000): void {
+  const clean = String(model || '').trim();
+  if (!clean) return;
+  groqModelCooldowns.set(clean, Date.now() + Math.max(15_000, cooldownMs));
+}
+
+export function isGroqModelInCooldown(model: string, nowMs = Date.now()): boolean {
+  const until = groqModelCooldowns.get(String(model || '').trim()) || 0;
+  if (!until) return false;
+  if (until <= nowMs) {
+    groqModelCooldowns.delete(String(model || '').trim());
+    return false;
+  }
+  return true;
+}
+
+export function resolveGroqModelChain(primaryModel?: string): string[] {
+  const custom = String(primaryModel || '').trim();
+  const baseList: string[] = [];
+  if (custom) {
+    baseList.push(custom);
+  }
+  for (const m of GROQ_MODEL_CHAIN) {
+    if (!baseList.includes(m)) baseList.push(m);
+  }
+  const active = baseList.filter((m) => !isGroqModelInCooldown(m));
   return active.length > 0 ? active : baseList;
 }
 
@@ -479,6 +538,8 @@ export function getEnvApiKeyForProvider(provider: AiProviderKind): string | null
     val = String(process.env.OPENAI_API_KEY || '').trim();
   } else if (provider === 'anthropic') {
     val = String(process.env.ANTHROPIC_API_KEY || '').trim();
+  } else if (provider === 'groq') {
+    val = String(process.env.GROQ_API_KEY || '').trim();
   } else if (provider === 'xai') {
     val = String(process.env.XAI_API_KEY || '').trim();
   }
@@ -491,6 +552,7 @@ export function getEnvAiFallbackAvailability(): Record<AiProviderKind, boolean> 
     gemini: Boolean(getEnvApiKeyForProvider('gemini')),
     openai: Boolean(getEnvApiKeyForProvider('openai')),
     anthropic: Boolean(getEnvApiKeyForProvider('anthropic')),
+    groq: Boolean(getEnvApiKeyForProvider('groq')),
     xai: Boolean(getEnvApiKeyForProvider('xai'))
   };
 }
@@ -1032,7 +1094,7 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
   }
 
   // Always include available .env provider keys as seamless automatic fallbacks unless disabled explicitly
-  const defaultOrder: AiProviderKind[] = ['xkiro', 'gemini', 'openai', 'anthropic', 'xai'];
+  const defaultOrder: AiProviderKind[] = ['xkiro', 'gemini', 'openai', 'anthropic', 'groq', 'xai'];
   for (const prov of defaultOrder) {
     if (coveredProvidersWithoutCustom.has(prov)) continue;
     const envKey = getEnvApiKeyForProvider(prov);
@@ -1193,6 +1255,8 @@ export function setAiProviderAsPrimary(id: string): {
   list.unshift(promoted);
   if (promoted.provider === 'xkiro') {
     clearXkiroModelCooldowns();
+  } else if (promoted.provider === 'groq') {
+    clearGroqModelCooldowns();
   }
   const config = saveAiInboxConfig({
     providers: list.map((p, pIdx) => ({ ...p, priority: pIdx })),
@@ -1205,6 +1269,7 @@ export function setAiProviderAsPrimary(id: string): {
 export function clearAllAiCooldowns(): AiInboxConfig {
   const cur = readAiInboxConfig();
   clearXkiroModelCooldowns();
+  clearGroqModelCooldowns();
   try {
     db.prepare(`DELETE FROM bot_settings WHERE setting_key LIKE 'ai_env_cd_%'`).run();
   } catch {}

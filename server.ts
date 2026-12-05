@@ -1639,8 +1639,8 @@ async function createServer() {
       const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined;
       const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : true;
 
-      if (!['xkiro', 'gemini', 'openai', 'anthropic', 'xai'].includes(provider)) {
-        res.status(400).json({ error: 'Select a valid AI provider (xKiro, Gemini, OpenAI, Anthropic, or xAI)' });
+      if (!['xkiro', 'gemini', 'openai', 'anthropic', 'groq', 'xai'].includes(provider)) {
+        res.status(400).json({ error: 'Select a valid AI provider (xKiro, Gemini, OpenAI, Anthropic, Groq, or xAI)' });
         return;
       }
 

@@ -2,9 +2,13 @@ import { GoogleGenAI, ThinkingLevel, type FunctionDeclaration } from '@google/ge
 import {
   getDefaultModelForProvider,
   getOrderedActiveAiCredentials,
+  GROQ_AUDIO_TRANSCRIPTION_ENDPOINT,
+  GROQ_CHAT_ENDPOINT,
   logActivityEvent,
   markAiProviderExecutionResult,
+  markGroqModelCooldown,
   markXkiroModelCooldown,
+  resolveGroqModelChain,
   resolveXkiroModelChain,
   setAllAiQuotaPaused,
   XKIRO_AUDIO_TRANSCRIPTION_ENDPOINT,
@@ -416,7 +420,8 @@ function isXkiroOmniModel(model: string): boolean {
 async function transcribeAudioViaWhisperEndpoint(
   endpoint: string,
   apiKey: string,
-  audioInput: AudioInlineInput
+  audioInput: AudioInlineInput,
+  whisperModel = 'whisper-1'
 ): Promise<string | null> {
   try {
     const mime = String(audioInput.mimeType || 'audio/ogg').toLowerCase();
@@ -424,7 +429,7 @@ async function transcribeAudioViaWhisperEndpoint(
     const bytes = Buffer.from(audioInput.data, 'base64');
     const form = new FormData();
     form.append('file', new Blob([bytes], { type: mime }), `voice.${ext}`);
-    form.append('model', 'whisper-1');
+    form.append('model', whisperModel);
 
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -650,6 +655,7 @@ export async function runMultiProviderInboxReply(params: {
   let quotaHitCount = 0;
 
   const openAiKeyForWhisper = available.find((c) => c.provider === 'openai')?.apiKey || null;
+  const groqKeyForWhisper = available.find((c) => c.provider === 'groq')?.apiKey || null;
 
   for (const cred of available) {
     try {
@@ -779,6 +785,82 @@ export async function runMultiProviderInboxReply(params: {
         continue;
       }
 
+      if (cred.provider === 'groq') {
+        if (hasAudio && !cachedTranscript && params.audioInput) {
+          cachedTranscript =
+            (await transcribeAudioViaWhisperEndpoint(
+              GROQ_AUDIO_TRANSCRIPTION_ENDPOINT,
+              cred.apiKey,
+              params.audioInput,
+              'whisper-large-v3-turbo'
+            )) ||
+            (openAiKeyForWhisper
+              ? await transcribeAudioViaWhisperEndpoint(
+                  'https://api.openai.com/v1/audio/transcriptions',
+                  openAiKeyForWhisper,
+                  params.audioInput
+                )
+              : null);
+        }
+        if (hasAudio && !cachedTranscript && !cleanMsg) {
+          continue;
+        }
+        const groqPrompt =
+          hasAudio && cachedTranscript
+            ? historyBlock
+              ? `Context:\n${historyBlock}\n\n${params.senderName} sent voice message (transcript: "${cachedTranscript}"${cleanMsg ? `, caption: "${cleanMsg}"` : ''}):`
+              : `${params.senderName} sent voice message (transcript: "${cachedTranscript}"${cleanMsg ? `, caption: "${cleanMsg}"` : ''}):`
+            : promptText;
+
+        const groqChain = resolveGroqModelChain(cred.model);
+        let groqLastErr: any = null;
+        let groqQuotaHits = 0;
+
+        for (const modelName of groqChain) {
+          try {
+            const messages = [
+              { role: 'system', content: strictSystemInstruction },
+              ...recentTurns.map((t) => ({ role: t.role, content: t.text })),
+              { role: 'user', content: groqPrompt }
+            ];
+            const res = await callOpenAiCompatibleChat({
+              endpoint: GROQ_CHAT_ENDPOINT,
+              apiKey: cred.apiKey,
+              model: modelName,
+              messages,
+              maxTokens: 500
+            });
+            const parsed = parseInboxAiResponseWithReaction(res.contentText);
+            if (parsed.replyText) {
+              markAiProviderExecutionResult(cred.id, cred.provider, { ok: true });
+              return {
+                text: parsed.replyText,
+                reactionEmoji: parsed.reactionEmoji,
+                silentSkip: false,
+                allQuotaExhausted: false,
+                providerUsed: `${cred.label} (${modelName})`
+              };
+            }
+          } catch (mErr: any) {
+            groqLastErr = mErr;
+            const mCls = classifyAiApiError(mErr, mErr?.status);
+            if (mCls.isAuth || (mCls.isQuota && mCls.cooldownMs >= 15 * 60_000)) {
+              throw mErr;
+            }
+            if (mCls.isQuota) groqQuotaHits += 1;
+            markGroqModelCooldown(modelName, mCls.cooldownMs || 90_000);
+          }
+        }
+
+        if (groqLastErr) {
+          throw groqLastErr;
+        }
+        if (groqQuotaHits > 0) {
+          throw Object.assign(new Error('All Groq models rate-limited'), { status: 429 });
+        }
+        continue;
+      }
+
       // Non-Gemini provider (OpenAI, Anthropic, xAI)
       let effectiveUserPrompt = promptText;
       if (hasAudio) {
@@ -789,6 +871,13 @@ export async function runMultiProviderInboxReply(params: {
               'https://api.openai.com/v1/audio/transcriptions',
               whisperKey,
               params.audioInput
+            );
+          } else if (groqKeyForWhisper && params.audioInput) {
+            cachedTranscript = await transcribeAudioViaWhisperEndpoint(
+              GROQ_AUDIO_TRANSCRIPTION_ENDPOINT,
+              groqKeyForWhisper,
+              params.audioInput,
+              'whisper-large-v3-turbo'
             );
           }
         }
@@ -946,6 +1035,7 @@ export async function runMultiProviderAgentTurn(params: {
 
   let cachedTranscript: string | null = null;
   const openAiKeyForWhisper = available.find((c) => c.provider === 'openai')?.apiKey || null;
+  const groqKeyForWhisper = available.find((c) => c.provider === 'groq')?.apiKey || null;
   let quotaHitCount = 0;
 
   for (const cred of available) {
@@ -1214,6 +1304,138 @@ export async function runMultiProviderAgentTurn(params: {
         };
       }
 
+      if (cred.provider === 'groq') {
+        if (hasAudio && !cachedTranscript && params.audioInput) {
+          params.onActivity?.({ phase: 'working', toolName: 'audio', detail: 'Transcribing voice message' });
+          cachedTranscript =
+            (await transcribeAudioViaWhisperEndpoint(
+              GROQ_AUDIO_TRANSCRIPTION_ENDPOINT,
+              cred.apiKey,
+              params.audioInput,
+              'whisper-large-v3-turbo'
+            )) ||
+            (openAiKeyForWhisper
+              ? await transcribeAudioViaWhisperEndpoint(
+                  'https://api.openai.com/v1/audio/transcriptions',
+                  openAiKeyForWhisper,
+                  params.audioInput
+                )
+              : null);
+        }
+        if (hasAudio && !cachedTranscript && !cleanPrompt) {
+          continue;
+        }
+        const groqPrompt =
+          hasAudio && cachedTranscript
+            ? cleanPrompt
+              ? `[Voice transcript: "${cachedTranscript}"]\nCaption: ${cleanPrompt}`
+              : `[Admin voice message transcript]: "${cachedTranscript}"\nExecute any requested action/query or exit_ai_agent if they asked to exit/cancel/stop, and reply concisely in their language.`
+            : effectiveText;
+
+        const groqChain = resolveGroqModelChain(cred.model);
+        let groqLastErr: any = null;
+
+        for (const modelName of groqChain) {
+          try {
+            const messages: any[] = [
+              { role: 'system', content: params.systemInstruction },
+              ...params.history.slice(-10).map((t) => ({
+                role: t.role === 'model' ? 'assistant' : 'user',
+                content: t.text
+              })),
+              { role: 'user', content: groqPrompt }
+            ];
+
+            let finalReply = '';
+            let exited = false;
+            toolsExecutedInThisAttempt = 0;
+
+            for (let step = 0; step < 6; step++) {
+              params.onActivity?.({
+                phase: step === 0 ? 'thinking' : 'writing',
+                detail: step === 0 ? 'Analyzing request' : 'Composing reply'
+              });
+              const res = await callOpenAiCompatibleChat({
+                endpoint: GROQ_CHAT_ENDPOINT,
+                apiKey: cred.apiKey,
+                model: modelName,
+                messages,
+                tools: openAiTools,
+                maxTokens: 900,
+                temperature: 0.3
+              });
+
+              if (res.toolCalls.length > 0) {
+                messages.push({
+                  role: 'assistant',
+                  content: res.contentText || null,
+                  tool_calls: res.toolCalls.map((tc) => ({
+                    id: tc.id,
+                    type: 'function',
+                    function: {
+                      name: tc.name,
+                      arguments: JSON.stringify(tc.args || {})
+                    }
+                  }))
+                });
+
+                for (const tc of res.toolCalls) {
+                  toolsExecutedInThisAttempt += 1;
+                  params.onActivity?.({
+                    phase: 'working',
+                    toolName: tc.name,
+                    detail: describeAiToolAction(tc.name)
+                  });
+                  let resultObj: any;
+                  try {
+                    resultObj = await params.executeTool(tc.name, tc.args || {});
+                  } catch (toolErr: any) {
+                    resultObj = { ok: false, error: String(toolErr?.message || toolErr || 'Tool failed') };
+                  }
+                  if (resultObj && resultObj.shouldExitAgent) {
+                    exited = true;
+                  }
+                  messages.push({
+                    role: 'tool',
+                    tool_call_id: tc.id,
+                    content: JSON.stringify(resultObj)
+                  });
+                }
+                continue;
+              }
+
+              params.onActivity?.({ phase: 'writing', detail: 'Drafting reply' });
+              finalReply = res.contentText;
+              break;
+            }
+
+            markAiProviderExecutionResult(cred.id, cred.provider, { ok: true });
+            return {
+              text: finalReply,
+              exited,
+              providerUsed: `${cred.label} (${modelName})`,
+              allFailed: false,
+              allQuotaExhausted: false
+            };
+          } catch (mErr: any) {
+            groqLastErr = mErr;
+            const mCls = classifyAiApiError(mErr, mErr?.status);
+            if (mCls.isAuth || (mCls.isQuota && mCls.cooldownMs >= 15 * 60_000)) {
+              throw mErr;
+            }
+            if (toolsExecutedInThisAttempt > 0 && !mCls.isQuota) {
+              throw mErr;
+            }
+            markGroqModelCooldown(modelName, mCls.cooldownMs || 90_000);
+          }
+        }
+
+        if (groqLastErr) {
+          throw groqLastErr;
+        }
+        continue;
+      }
+
       // Voice handling for non-Gemini providers
       let nonGeminiPrompt = effectiveText;
       if (hasAudio) {
@@ -1225,6 +1447,14 @@ export async function runMultiProviderAgentTurn(params: {
               'https://api.openai.com/v1/audio/transcriptions',
               whisperKey,
               params.audioInput
+            );
+          } else if (groqKeyForWhisper && params.audioInput) {
+            params.onActivity?.({ phase: 'working', toolName: 'audio', detail: 'Transcribing voice message' });
+            cachedTranscript = await transcribeAudioViaWhisperEndpoint(
+              GROQ_AUDIO_TRANSCRIPTION_ENDPOINT,
+              groqKeyForWhisper,
+              params.audioInput,
+              'whisper-large-v3-turbo'
             );
           }
         }

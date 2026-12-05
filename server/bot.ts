@@ -5733,6 +5733,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       { kind: 'gemini', icon: '💎' },
       { kind: 'openai', icon: '🟢' },
       { kind: 'anthropic', icon: '🟠' },
+      { kind: 'groq', icon: '🔥' },
       { kind: 'xai', icon: '🚀' }
     ];
     for (let i = 0; i < btnConfigs.length; i += 2) {
