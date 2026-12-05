@@ -29,6 +29,12 @@ import {
   deleteAiInstructionItem,
   clearAiInstructionItems,
   resetAiInstructionItems,
+  AP_CONFIG_PATH,
+  readApConfig,
+  saveApConfig,
+  normalizeAndValidateApUrl,
+  sanitizeApButtonStyle,
+  sanitizeApOpenMode,
   type AiInstructionItem,
   type AdminPermissionKey,
   type AdminPermissions
@@ -1505,6 +1511,101 @@ async function createServer() {
       res.json({ ok: true, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to reset AI instructions' });
+    }
+  });
+
+  // /ap Link Setup API (synced with /addlink & /ap Telegram command)
+  app.get('/api/ap-config', requirePermission('admins'), (_req, res) => {
+    try {
+      const cfg = readApConfig();
+      res.json({
+        configured: Boolean(cfg),
+        config: cfg
+          ? {
+              message: cfg.message,
+              url: cfg.url,
+              buttonText: cfg.buttonText,
+              buttonStyle: cfg.buttonStyle,
+              openMode: cfg.openMode,
+              updatedAt: cfg.updatedAt
+            }
+          : null
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load /ap link configuration' });
+    }
+  });
+
+  app.put('/api/ap-config', requirePermission('admins'), (req, res) => {
+    try {
+      const existing = readApConfig();
+      const message = String(req.body?.message ?? '').trim();
+      const rawUrl = String(req.body?.url ?? '').trim();
+      const buttonText = String(req.body?.buttonText ?? '').trim();
+      const buttonStyle = sanitizeApButtonStyle(req.body?.buttonStyle);
+      const openMode = sanitizeApOpenMode(req.body?.openMode);
+
+      if (!message) {
+        res.status(400).json({ error: 'Message text cannot be empty' });
+        return;
+      }
+      if (message.length > 2000) {
+        res.status(400).json({ error: 'Message text cannot exceed 2000 characters' });
+        return;
+      }
+      const checked = normalizeAndValidateApUrl(rawUrl);
+      if (!checked.ok || !checked.url) {
+        res.status(400).json({ error: 'Enter a valid HTTP/HTTPS or Telegram URL' });
+        return;
+      }
+      if (!buttonText) {
+        res.status(400).json({ error: 'Button label cannot be empty' });
+        return;
+      }
+      if (buttonText.length > 64) {
+        res.status(400).json({ error: 'Button label must be 64 characters or fewer' });
+        return;
+      }
+      if (openMode === 'mini_app' && !/^https:\/\//i.test(checked.url)) {
+        res.status(400).json({ error: 'Telegram Mini App requires an https:// URL' });
+        return;
+      }
+
+      const saved = saveApConfig({
+        message,
+        url: checked.url,
+        buttonText,
+        buttonStyle,
+        openMode,
+        entities: existing && existing.message === message ? existing.entities : [],
+        updatedBy: (req as any).adminSession?.adminId || null
+      });
+
+      res.json({
+        ok: true,
+        configured: true,
+        config: {
+          message: saved.message,
+          url: saved.url,
+          buttonText: saved.buttonText,
+          buttonStyle: saved.buttonStyle,
+          openMode: saved.openMode,
+          updatedAt: saved.updatedAt
+        }
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to save /ap link configuration' });
+    }
+  });
+
+  app.delete('/api/ap-config', requirePermission('admins'), (_req, res) => {
+    try {
+      if (fs.existsSync(AP_CONFIG_PATH)) {
+        fs.unlinkSync(AP_CONFIG_PATH);
+      }
+      res.json({ ok: true, configured: false, config: null });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to clear /ap link configuration' });
     }
   });
 

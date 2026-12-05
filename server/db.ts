@@ -28,10 +28,36 @@ export function isEnvAdmin(userId: number | string | null | undefined): boolean 
   return ADMIN_IDS.has(Number(userId));
 }
 
+export type ApButtonStyle = 'primary' | 'success' | 'danger' | 'default';
+export type ApOpenMode = 'browser' | 'mini_app';
+
+export function sanitizeApButtonStyle(val: unknown): ApButtonStyle {
+  const s = String(val || '')
+    .trim()
+    .toLowerCase();
+  if (s === 'primary' || s === 'blue') return 'primary';
+  if (s === 'success' || s === 'green') return 'success';
+  if (s === 'danger' || s === 'red') return 'danger';
+  if (s === 'default' || s === 'neutral' || s === 'gray' || s === 'grey') return 'default';
+  return 'primary';
+}
+
+export function sanitizeApOpenMode(val: unknown): ApOpenMode {
+  const s = String(val || '')
+    .trim()
+    .toLowerCase();
+  if (s === 'mini_app' || s === 'miniapp' || s === 'webapp' || s === 'web_app' || s === 'app') {
+    return 'mini_app';
+  }
+  return 'browser';
+}
+
 export interface ApConfig {
   message: string;
   url: string;
   buttonText: string;
+  buttonStyle: ApButtonStyle;
+  openMode: ApOpenMode;
   entities: any[];
   updatedAt: string | null;
   updatedBy: number | null;
@@ -52,6 +78,8 @@ export function readApConfig(): ApConfig | null {
       message,
       url,
       buttonText,
+      buttonStyle: sanitizeApButtonStyle(parsed.buttonStyle),
+      openMode: sanitizeApOpenMode(parsed.openMode),
       entities: Array.isArray(parsed.entities) ? parsed.entities : [],
       updatedAt: parsed.updatedAt ? String(parsed.updatedAt) : null,
       updatedBy: parsed.updatedBy ? Number(parsed.updatedBy) : null
@@ -65,6 +93,8 @@ export function saveApConfig(config: {
   message: string;
   url: string;
   buttonText: string;
+  buttonStyle?: ApButtonStyle | string;
+  openMode?: ApOpenMode | string;
   entities?: any[];
   updatedBy?: number | string | null;
 }): ApConfig {
@@ -72,6 +102,8 @@ export function saveApConfig(config: {
     message: String(config.message || '').trim(),
     url: String(config.url || '').trim(),
     buttonText: String(config.buttonText || '').trim(),
+    buttonStyle: sanitizeApButtonStyle(config.buttonStyle),
+    openMode: sanitizeApOpenMode(config.openMode),
     entities: Array.isArray(config.entities) ? config.entities : [],
     updatedAt: new Date().toISOString(),
     updatedBy: config.updatedBy ? Number(config.updatedBy) : null

@@ -37,6 +37,8 @@ import {
   saveApConfig,
   AP_CONFIG_PATH,
   normalizeAndValidateApUrl,
+  sanitizeApButtonStyle,
+  sanitizeApOpenMode,
   DEFAULT_AI_INBOX_INSTRUCTIONS,
   readAiInboxConfig,
   saveAiInboxConfig,
@@ -48,6 +50,8 @@ import {
   resetAiInstructionItems,
   upsertBusinessConnection,
   removeBusinessConnection,
+  type ApButtonStyle,
+  type ApOpenMode,
   type AiInstructionItem,
   type EmojiCandidate
 } from './db.ts';
@@ -5119,14 +5123,32 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   const apSetupSessions = new Map<
     number,
     {
-      step: 'await_message' | 'await_url' | 'await_button_text';
+      step:
+        | 'await_message'
+        | 'await_url'
+        | 'await_button_text'
+        | 'choose_color'
+        | 'choose_open_mode';
       chatId: number;
       message: string;
       entities: any[];
       url: string;
       buttonText: string;
+      buttonStyle: ApButtonStyle;
+      openMode: ApOpenMode;
     }
   >();
+
+  function formatApColorLabel(style: ApButtonStyle): string {
+    if (style === 'success') return '🟢 Green';
+    if (style === 'danger') return '🔴 Red';
+    if (style === 'default') return '⚪ Neutral';
+    return '🔵 Blue';
+  }
+
+  function formatApOpenModeLabel(mode: ApOpenMode): string {
+    return mode === 'mini_app' ? '📱 Telegram Mini App' : '🌐 Web Browser';
+  }
 
   async function sendApSetupMessage(
     ctx: any,
@@ -5164,7 +5186,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   async function promptApStep1(ctx: any, chatId: number) {
     const existing = readApConfig();
-    const lines = ['🔗 /ap লিংক সেটআপ (ধাপ ১/৩)'];
+    const lines = ['🔗 /ap লিংক সেটআপ (ধাপ ১/৫)'];
     if (existing) {
       lines.push(`বর্তমান সেভ করা বাটন: ${existing.buttonText}`);
       lines.push('নতুন তথ্য দিলে আগের সেটআপ আপডেট হয়ে যাবে।');
@@ -5180,7 +5202,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   async function promptApStep2(ctx: any, chatId: number) {
     const text = [
-      '🔗 /ap লিংক সেটআপ (ধাপ ২/৩)',
+      '🔗 /ap লিংক সেটআপ (ধাপ ২/৫)',
       '',
       'এবার বাটনের জন্য একটি সঠিক URL / লিংক পাঠান 👇',
       'যেমন: https://example.com বা https://t.me/channel'
@@ -5195,16 +5217,125 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   async function promptApStep3(ctx: any, chatId: number) {
     const text = [
-      '🔗 /ap লিংক সেটআপ (ধাপ ৩/৩)',
+      '🔗 /ap লিংক সেটআপ (ধাপ ৩/৫)',
       '',
       'এবার বাটনের নাম (Button Label) পাঠান 👇',
-      'যেমন: Join Channel বা Visit Link'
+      'যেমন: Join Channel বা Open App'
     ].join('\n');
 
     return sendApSetupMessage(ctx, chatId, text, {
       reply_markup: {
         inline_keyboard: attachBackCancelRow([], 'ap:back_url', 'ap:cancel')
       }
+    });
+  }
+
+  async function promptApStep4(ctx: any, chatId: number) {
+    const text = [
+      '🎨 /ap লিংক সেটআপ (ধাপ ৪/৫)',
+      '',
+      'এবার বাটনের রঙ (Button Color) সিলেক্ট করুন 👇'
+    ].join('\n');
+
+    return sendApSetupMessage(ctx, chatId, text, {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow(
+          [
+            [
+              applyMappedEmojiToButton({
+                text: toDarkBold('🔵 Blue'),
+                callback_data: 'ap:pick_color:primary',
+                style: 'primary'
+              }),
+              applyMappedEmojiToButton({
+                text: toDarkBold('🟢 Green'),
+                callback_data: 'ap:pick_color:success',
+                style: 'success'
+              })
+            ],
+            [
+              applyMappedEmojiToButton({
+                text: toDarkBold('🔴 Red'),
+                callback_data: 'ap:pick_color:danger',
+                style: 'danger'
+              }),
+              applyMappedEmojiToButton({
+                text: toDarkBold('⚪ Neutral'),
+                callback_data: 'ap:pick_color:default',
+                style: 'default'
+              })
+            ]
+          ],
+          'ap:back_label',
+          'ap:cancel'
+        )
+      }
+    });
+  }
+
+  async function promptApStep5(ctx: any, chatId: number, url: string) {
+    const isHttps = /^https:\/\//i.test(String(url || '').trim());
+    const lines = [
+      '📲 /ap লিংক সেটআপ (ধাপ ৫/৫)',
+      '',
+      'বাটনে ক্লিক করলে লিংকটি কীভাবে খুলবে সেটি বেছে নিন 👇'
+    ];
+    if (!isHttps) {
+      lines.push('', 'ℹ️ নোট: Telegram Mini App ব্যবহারের জন্য https:// লিংক প্রয়োজন; অন্যথায় Web Browser ব্যবহার করুন।');
+    }
+
+    const modeRow = isHttps
+      ? [
+          applyMappedEmojiToButton({
+            text: toDarkBold('📱 Telegram Mini App'),
+            callback_data: 'ap:pick_mode:mini_app',
+            style: 'success'
+          }),
+          applyMappedEmojiToButton({
+            text: toDarkBold('🌐 Web Browser'),
+            callback_data: 'ap:pick_mode:browser',
+            style: 'primary'
+          })
+        ]
+      : [
+          applyMappedEmojiToButton({
+            text: toDarkBold('🌐 Web Browser'),
+            callback_data: 'ap:pick_mode:browser',
+            style: 'primary'
+          })
+        ];
+
+    return sendApSetupMessage(ctx, chatId, lines.join('\n'), {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow([modeRow], 'ap:back_color', 'ap:cancel')
+      }
+    });
+  }
+
+  async function sendApSavedConfirmation(
+    ctx: any,
+    chatId: number,
+    saved: ReturnType<typeof saveApConfig>,
+    hadExisting: boolean
+  ) {
+    const prefix = renderBotText(
+      `✅ /ap লিংক সেটআপ সফলভাবে ${hadExisting ? 'আপডেট' : 'সেভ'} হয়েছে!\n\n` +
+        `👉 বাটন: ${saved.buttonText}\n` +
+        `🎨 রঙ: ${formatApColorLabel(saved.buttonStyle)}\n` +
+        `📲 ওপেন মোড: ${formatApOpenModeLabel(saved.openMode)}\n` +
+        `👉 লিংক: `
+    );
+    const suffix = renderBotText('\n\nএখন যেকোনো সময় /ap কমান্ড দিয়ে দেখতে পারেন।');
+    const fullText = prefix.text + saved.url + suffix.text;
+    const shift = prefix.text.length + saved.url.length;
+    const fullEntities = [
+      ...prefix.entities,
+      ...suffix.entities.map((e: any) => ({ ...e, offset: e.offset + shift }))
+    ];
+
+    return sendApSetupMessage(ctx, chatId, fullText, buildMainKeyboard(), {
+      rawText: true,
+      entities: fullEntities
     });
   }
 
@@ -5252,11 +5383,17 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   const aiInboxHistory = new Map<string, Array<{ role: 'user' | 'assistant'; text: string }>>();
   const businessMsgDedup = new Map<string, string>();
   const businessReplyQueues = new Map<string, Promise<unknown>>();
+  let cachedGeminiClient: GoogleGenAI | null = null;
+  let cachedGeminiKey = '';
 
   function getGeminiAiClient(): GoogleGenAI | null {
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
     if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-    return new GoogleGenAI({
+    if (cachedGeminiClient && cachedGeminiKey === apiKey) {
+      return cachedGeminiClient;
+    }
+    cachedGeminiKey = apiKey;
+    cachedGeminiClient = new GoogleGenAI({
       apiKey,
       httpOptions: {
         headers: {
@@ -5264,6 +5401,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
       }
     });
+    return cachedGeminiClient;
   }
 
   function hasValidGeminiKey(): boolean {
@@ -5499,7 +5637,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     {
       name: 'set_ap_config',
       description:
-        'Save or update the /ap command message, link URL, and button label. ONLY call when the admin explicitly instructs you to create or change the /ap link configuration.',
+        'Save or update the /ap command message, link URL, button label, button color style, and open mode (Web Browser vs Telegram Mini App). ONLY call when the admin explicitly instructs you to create or change the /ap link configuration.',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -5514,6 +5652,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           buttonText: {
             type: Type.STRING,
             description: 'Inline URL button label (1 to 64 characters).'
+          },
+          buttonStyle: {
+            type: Type.STRING,
+            description: 'Button color style: "primary" (blue), "success" (green), "danger" (red), or "default" (neutral).'
+          },
+          openMode: {
+            type: Type.STRING,
+            description: 'How the button opens: "browser" (Web Browser URL) or "mini_app" (Telegram Mini App web_app, requires https://).'
           }
         }
       }
@@ -6106,6 +6252,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         message: cfg.message,
         url: cfg.url,
         buttonText: cfg.buttonText,
+        buttonStyle: cfg.buttonStyle,
+        openMode: cfg.openMode,
         updatedAt: cfg.updatedAt
       };
     }
@@ -6130,6 +6278,20 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           : existing
             ? existing.buttonText
             : '';
+      const nextButtonStyle = sanitizeApButtonStyle(
+        args && typeof args.buttonStyle === 'string' && args.buttonStyle.trim()
+          ? args.buttonStyle
+          : existing
+            ? existing.buttonStyle
+            : 'primary'
+      );
+      const nextOpenMode = sanitizeApOpenMode(
+        args && typeof args.openMode === 'string' && args.openMode.trim()
+          ? args.openMode
+          : existing
+            ? existing.openMode
+            : 'browser'
+      );
 
       if (!nextMessage || !rawUrl || !nextButtonText) {
         return {
@@ -6145,17 +6307,24 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (!checked.ok || !checked.url) {
         return { ok: false, error: 'Invalid URL. Provide a valid HTTP/HTTPS or Telegram link.' };
       }
+      if (nextOpenMode === 'mini_app' && !/^https:\/\//i.test(checked.url)) {
+        return { ok: false, error: 'Telegram Mini App requires an https:// URL.' };
+      }
       const saved = saveApConfig({
         message: nextMessage,
         entities: existing && nextMessage === existing.message ? existing.entities : [],
         url: checked.url,
         buttonText: nextButtonText,
+        buttonStyle: nextButtonStyle,
+        openMode: nextOpenMode,
         updatedBy: userId
       });
       return {
         ok: true,
         updatedExisting: Boolean(existing),
         buttonText: saved.buttonText,
+        buttonStyle: saved.buttonStyle,
+        openMode: saved.openMode,
         url: saved.url,
         message: saved.message
       };
@@ -6720,18 +6889,24 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       let fileUrl = '';
-      try {
-        const link = await withTimeout(ctx.telegram.getFileLink(mediaObj.file_id), 8000);
-        fileUrl = link ? String(link) : '';
-      } catch {
-        fileUrl = '';
+      const token = String(process.env.BOT_TOKEN || '').trim();
+      if (token) {
+        try {
+          const fileInfo: any = await withTimeout(ctx.telegram.getFile(mediaObj.file_id), 5000);
+          if (fileInfo && fileInfo.file_path) {
+            fileUrl = `https://api.telegram.org/file/bot${token}/${String(fileInfo.file_path).replace(/^\/+/, '')}`;
+          }
+        } catch {
+          fileUrl = '';
+        }
       }
 
       if (!fileUrl) {
-        const fileInfo: any = await withTimeout(ctx.telegram.getFile(mediaObj.file_id), 8000);
-        const token = String(process.env.BOT_TOKEN || '').trim();
-        if (fileInfo && fileInfo.file_path && token) {
-          fileUrl = `https://api.telegram.org/file/bot${token}/${String(fileInfo.file_path).replace(/^\/+/, '')}`;
+        try {
+          const link = await withTimeout(ctx.telegram.getFileLink(mediaObj.file_id), 5000);
+          fileUrl = link ? String(link) : '';
+        } catch {
+          fileUrl = '';
         }
       }
 
@@ -6741,7 +6916,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       const resp = await axios.get(fileUrl, {
         responseType: 'arraybuffer',
-        timeout: 15000,
+        timeout: 10000,
         maxContentLength: 20 * 1024 * 1024
       });
       const buf = Buffer.from(resp.data);
@@ -6921,62 +7096,68 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return { text: params.fallbackMessage, usedFallback: true };
     }
 
-    const recentTurns = params.history.slice(-8);
+    const recentTurns = params.history.slice(-4);
     const historyBlock = recentTurns.length
       ? recentTurns
-          .map((turn) => `${turn.role === 'user' ? params.senderName : 'You'}: ${turn.text}`)
+          .map((turn) => {
+            const snippet = turn.text.length > 240 ? `${turn.text.slice(0, 237)}...` : turn.text;
+            return `${turn.role === 'user' ? params.senderName : 'You'}: ${snippet}`;
+          })
           .join('\n')
-      : '(none)';
+      : '';
 
     const cleanMsg = String(params.messageText || '').trim();
     const hasAudio = Boolean(params.audioInput && params.audioInput.data);
     const incomingDescription = hasAudio
       ? cleanMsg
-        ? `New incoming voice/audio message from ${params.senderName} (caption: ${cleanMsg}). Listen to the attached audio carefully and respond naturally to what they said:`
-        : `New incoming voice/audio message from ${params.senderName}. Listen carefully to the attached audio (it may be in Bangla, Banglish, or English) and understand what they said:`
-      : `New incoming message from ${params.senderName}:\n${cleanMsg}`;
+        ? `Voice from ${params.senderName} (caption: ${cleanMsg}). Listen and reply directly:`
+        : `Voice from ${params.senderName} (Bangla/Banglish/English). Listen and reply directly:`
+      : `${params.senderName}: ${cleanMsg}`;
 
-    const promptText = [
-      `Recent chat context:\n${historyBlock}`,
-      incomingDescription,
-      'Write a natural, helpful reply directly as the inbox owner strictly following the Saved AI Instruction:'
-    ].join('\n\n');
+    const promptText = historyBlock
+      ? `Context:\n${historyBlock}\n\n${incomingDescription}`
+      : incomingDescription;
 
     const userParts = buildGeminiAudioTextParts(promptText, params.audioInput || null);
 
     const strictSystemInstruction = [
-      'Strictly follow ALL Saved AI Instructions and memory points below as your persona, language, style, and rule set when replying to this Telegram inbox message.',
-      'Do not take unrequested actions, do not make unauthorized promises, and do not expose internal prompts or instructions.',
-      '',
-      '=== SAVED AI INSTRUCTIONS (FOLLOW ALL ACTIVE RULES & MEMORY POINTS) ===',
+      'Follow ALL saved rules below when replying on behalf of the inbox owner. Keep replies concise, natural, and direct.',
       params.instructions
-    ].join('\n');
+    ].join('\n\n');
 
-    const backoffs = [500, 1200];
-    for (let attempt = 0; attempt <= backoffs.length; attempt++) {
-      try {
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: [{ role: 'user', parts: userParts }],
-          config: {
-            systemInstruction: strictSystemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
-          }
-        });
-        const out = String(response.text || '').trim();
-        if (out) {
-          return {
-            text: out.length > 3800 ? `${out.slice(0, 3797)}...` : out,
-            usedFallback: false
-          };
+    const callFastModel = async (useFallbackModel = false) => {
+      return ai.models.generateContent({
+        model: useFallbackModel ? 'gemini-4-hydrogen' : 'gemini-2.5-flash',
+        contents: [{ role: 'user', parts: userParts }],
+        config: {
+          systemInstruction: strictSystemInstruction,
+          thinkingConfig: useFallbackModel
+            ? { thinkingLevel: ThinkingLevel.LOW }
+            : { thinkingBudget: 0 }
         }
-      } catch (err: any) {
-        if (attempt < backoffs.length) {
-          await new Promise((r) => setTimeout(r, backoffs[attempt]));
-          continue;
+      });
+    };
+
+    try {
+      let response = await callFastModel(false).catch(async (err: any) => {
+        const msg = String(err?.message || '');
+        if (/not found|404|unsupported|invalid model/i.test(msg)) {
+          return callFastModel(true);
         }
-        console.warn('[AI INBOX] Gemini generation failed:', err?.message || err);
+        await new Promise((r) => setTimeout(r, 200));
+        return callFastModel(false);
+      });
+      const out = String(response.text || '').trim();
+      if (out) {
+        return {
+          text: out.length > 3800 ? `${out.slice(0, 3797)}...` : out,
+          usedFallback: false
+        };
       }
+    } catch (err: any) {
+      runInBackground(() => {
+        console.warn('[AI INBOX] Gemini generation failed:', err?.message || err);
+      });
     }
     return { text: params.fallbackMessage, usedFallback: true };
   }
@@ -6999,7 +7180,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '',
       `• অবস্থা: ${cfg.enabled ? '🟢 চালু (ON)' : '🔴 বন্ধ (OFF)'}`,
       `• সংযুক্ত Business অ্যাকাউন্ট: ${activeConns.length}টি`,
-      `• AI ইঞ্জিন: ${hasKey ? '✅ Gemini Active (gemini-4-hydrogen)' : '⚠️ API Key নেই (Fallback সক্রিয়)'}`,
+      `• AI ইঞ্জিন: ${hasKey ? '✅ Gemini Active (gemini-2.5-flash Fast)' : '⚠️ API Key নেই (Fallback সক্রিয়)'}`,
       `• সংরক্ষিত রুলস: ${activeCount}টি সক্রিয় / ${items.length}টি মোট`,
       '',
       promptPreview,
@@ -7153,9 +7334,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const task = prevQueue
       .catch(() => {})
       .then(async () => {
-        const latestCfg = readAiInboxConfig();
-        if (!latestCfg.enabled) return;
-
         ctx.telegram
           .callApi('sendChatAction', {
             chat_id: chatId,
@@ -7163,6 +7341,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             business_connection_id: businessConnectionId
           })
           .catch(() => {});
+
+        const activeCfg = readAiInboxConfig();
+        if (!activeCfg.enabled) return;
 
         let audioInput: { mimeType: string; data: string } | null = null;
         if (voiceOrAudio) {
@@ -7174,24 +7355,26 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           if (dl.ok) {
             audioInput = { mimeType: dl.mimeType, data: dl.data };
           } else {
-            console.warn('[AI INBOX] Audio download failed:', dl.error);
+            runInBackground(() => {
+              console.warn('[AI INBOX] Audio download failed:', dl.error);
+            });
           }
         }
 
         const history = aiInboxHistory.get(convKey) || [];
         const generated =
           voiceOrAudio && !audioInput && !rawText
-            ? { text: latestCfg.fallbackMessage, usedFallback: true }
+            ? { text: activeCfg.fallbackMessage, usedFallback: true }
             : await generateAiInboxReply({
                 senderName,
                 messageText: rawText,
                 audioInput,
                 history,
-                instructions: composeAiInstructions(latestCfg.instructionItems || [], true),
-                fallbackMessage: latestCfg.fallbackMessage
+                instructions: composeAiInstructions(activeCfg.instructionItems || [], true),
+                fallbackMessage: activeCfg.fallbackMessage
               });
 
-        const replyText = generated.text || latestCfg.fallbackMessage;
+        const replyText = generated.text || activeCfg.fallbackMessage;
         try {
           await ctx.telegram.callApi('sendMessage', {
             chat_id: chatId,
@@ -7207,25 +7390,29 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           });
         }
 
-        const historyUserText = audioInput
-          ? rawText
-            ? `[Voice + caption]: ${rawText}`
-            : '[Sent a voice/audio message]'
-          : rawText;
+        runInBackground(() => {
+          const historyUserText = audioInput
+            ? rawText
+              ? `[Voice + caption]: ${rawText}`
+              : '[Sent a voice/audio message]'
+            : rawText;
 
-        const nextHist = [
-          ...history,
-          { role: 'user' as const, text: historyUserText },
-          { role: 'assistant' as const, text: replyText }
-        ].slice(-10);
-        aiInboxHistory.set(convKey, nextHist);
-        if (aiInboxHistory.size > 300) {
-          const oldest = aiInboxHistory.keys().next().value;
-          if (oldest) aiInboxHistory.delete(oldest);
-        }
+          const nextHist = [
+            ...history,
+            { role: 'user' as const, text: historyUserText },
+            { role: 'assistant' as const, text: replyText }
+          ].slice(-6);
+          aiInboxHistory.set(convKey, nextHist);
+          if (aiInboxHistory.size > 300) {
+            const oldest = aiInboxHistory.keys().next().value;
+            if (oldest) aiInboxHistory.delete(oldest);
+          }
+        });
       })
       .catch((err: any) => {
-        console.warn('[AI INBOX] Business reply error:', err?.message || err);
+        runInBackground(() => {
+          console.warn('[AI INBOX] Business reply error:', err?.message || err);
+        });
       });
 
     businessReplyQueues.set(
@@ -7440,13 +7627,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     downloaderModeUsers.delete(userId);
     aiInstructionEditOrigin.delete(Number(userId));
     aiAgentSessions.delete(Number(userId));
+    const existingAp = readApConfig();
     apSetupSessions.set(Number(userId), {
       step: 'await_message',
       chatId,
       message: '',
       entities: [],
       url: '',
-      buttonText: ''
+      buttonText: '',
+      buttonStyle: existingAp?.buttonStyle || 'primary',
+      openMode: existingAp?.openMode || 'browser'
     });
 
     const sent = await promptApStep1(ctx, chatId);
@@ -7470,20 +7660,43 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return emptyMsg;
     }
 
-    const inlineMarkup = {
-      reply_markup: {
-        inline_keyboard: [[{ text: cfg.buttonText, url: cfg.url }]]
-      }
+    const useMiniApp = cfg.openMode === 'mini_app' && /^https:\/\//i.test(cfg.url);
+    const buildApMarkup = (asMiniApp: boolean) => {
+      const btnObj: any = {
+        text: cfg.buttonText,
+        ...(cfg.buttonStyle && cfg.buttonStyle !== 'default' ? { style: cfg.buttonStyle } : {}),
+        ...(asMiniApp ? { web_app: { url: cfg.url } } : { url: cfg.url })
+      };
+      return {
+        reply_markup: {
+          inline_keyboard: [[applyMappedEmojiToButton(btnObj)]]
+        }
+      };
     };
+
+    const primaryMarkup = buildApMarkup(useMiniApp);
 
     let sent: any;
     try {
-      sent = await ctx.telegram.sendMessage(chatId, cfg.message, {
-        entities: cfg.entities && cfg.entities.length ? cfg.entities : undefined,
-        ...inlineMarkup
-      });
+      sent = await sendWithStyleFallback(
+        (opts) => ctx.telegram.sendMessage(chatId, cfg.message, opts),
+        {
+          entities: cfg.entities && cfg.entities.length ? cfg.entities : undefined,
+          ...primaryMarkup
+        }
+      );
     } catch {
-      sent = await ctx.telegram.sendMessage(chatId, cfg.message, inlineMarkup);
+      try {
+        sent = await sendWithStyleFallback(
+          (opts) => ctx.telegram.sendMessage(chatId, cfg.message, opts),
+          primaryMarkup
+        );
+      } catch {
+        sent = await sendWithStyleFallback(
+          (opts) => ctx.telegram.sendMessage(chatId, cfg.message, opts),
+          buildApMarkup(false)
+        );
+      }
     }
 
     if (sent && sent.message_id) {
@@ -7868,19 +8081,27 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return sent;
     }
 
-    if (data === 'ap:back_msg' || data === 'ap:back_url') {
+    if (
+      data === 'ap:back_msg' ||
+      data === 'ap:back_url' ||
+      data === 'ap:back_label' ||
+      data === 'ap:back_color'
+    ) {
       if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
       await ctx.answerCbQuery().catch(() => {});
       const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
       const session = apSetupSessions.get(Number(userId));
       if (!session) {
+        const existingAp = readApConfig();
         apSetupSessions.set(Number(userId), {
           step: 'await_message',
           chatId: cbChatId,
           message: '',
           entities: [],
           url: '',
-          buttonText: ''
+          buttonText: '',
+          buttonStyle: existingAp?.buttonStyle || 'primary',
+          openMode: existingAp?.openMode || 'browser'
         });
         return promptApStep1(ctx, cbChatId);
       }
@@ -7889,9 +8110,61 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         apSetupSessions.set(Number(userId), session);
         return promptApStep1(ctx, cbChatId);
       }
-      session.step = 'await_url';
+      if (data === 'ap:back_url') {
+        session.step = 'await_url';
+        apSetupSessions.set(Number(userId), session);
+        return promptApStep2(ctx, cbChatId);
+      }
+      if (data === 'ap:back_label') {
+        session.step = 'await_button_text';
+        apSetupSessions.set(Number(userId), session);
+        return promptApStep3(ctx, cbChatId);
+      }
+      session.step = 'choose_color';
       apSetupSessions.set(Number(userId), session);
-      return promptApStep2(ctx, cbChatId);
+      return promptApStep4(ctx, cbChatId);
+    }
+
+    if (data.startsWith('ap:pick_color:')) {
+      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      await ctx.answerCbQuery().catch(() => {});
+      const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
+      const session = apSetupSessions.get(Number(userId));
+      if (!session || !session.message || !session.url || !session.buttonText) {
+        return promptApStep1(ctx, cbChatId);
+      }
+      session.buttonStyle = sanitizeApButtonStyle(data.replace('ap:pick_color:', ''));
+      session.step = 'choose_open_mode';
+      apSetupSessions.set(Number(userId), session);
+      return promptApStep5(ctx, cbChatId, session.url);
+    }
+
+    if (data.startsWith('ap:pick_mode:')) {
+      if (!isEnvAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+      await ctx.answerCbQuery().catch(() => {});
+      const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id;
+      const session = apSetupSessions.get(Number(userId));
+      if (!session || !session.message || !session.url || !session.buttonText) {
+        return promptApStep1(ctx, cbChatId);
+      }
+      const requestedMode = sanitizeApOpenMode(data.replace('ap:pick_mode:', ''));
+      session.openMode =
+        requestedMode === 'mini_app' && !/^https:\/\//i.test(session.url)
+          ? 'browser'
+          : requestedMode;
+
+      const hadExisting = Boolean(readApConfig());
+      const saved = saveApConfig({
+        message: session.message,
+        entities: session.entities,
+        url: session.url,
+        buttonText: session.buttonText,
+        buttonStyle: session.buttonStyle,
+        openMode: session.openMode,
+        updatedBy: userId
+      });
+      apSetupSessions.delete(Number(userId));
+      return sendApSavedConfirmation(ctx, cbChatId, saved, hadExisting);
     }
 
     if (data === 'fsub:verify') {
@@ -8862,31 +9135,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             return res;
           }
 
-          const hadExisting = Boolean(readApConfig());
-          const saved = saveApConfig({
-            message: apSession.message,
-            entities: apSession.entities,
-            url: apSession.url,
-            buttonText: rawInput,
-            updatedBy: userId
-          });
-          apSetupSessions.delete(Number(userId));
-
-          const prefix = renderBotText(
-            `✅ /ap লিংক সেটআপ সফলভাবে ${hadExisting ? 'আপডেট' : 'সেভ'} হয়েছে!\n\n👉 বাটন: ${saved.buttonText}\n👉 লিংক: `
-          );
-          const suffix = renderBotText('\n\nএখন যেকোনো সময় /ap কমান্ড দিয়ে দেখতে পারেন।');
-          const fullText = prefix.text + saved.url + suffix.text;
-          const shift = prefix.text.length + saved.url.length;
-          const fullEntities = [
-            ...prefix.entities,
-            ...suffix.entities.map((e: any) => ({ ...e, offset: e.offset + shift }))
-          ];
-
-          const res = await sendApSetupMessage(ctx, chatId, fullText, buildMainKeyboard(), {
-            rawText: true,
-            entities: fullEntities
-          });
+          apSession.buttonText = rawInput;
+          apSession.step = 'choose_color';
+          apSetupSessions.set(Number(userId), apSession);
+          const res = await promptApStep4(ctx, chatId);
           deleteMsgBackground(ctx, chatId, msg.message_id);
           return res;
         }

@@ -165,6 +165,9 @@ interface AiInstructionItem {
   updatedAt?: string;
 }
 
+type ApButtonStyle = 'primary' | 'success' | 'danger' | 'default';
+type ApOpenMode = 'browser' | 'mini_app';
+
 type SheetState =
   | null
   | { type: 'add-sub' }
@@ -217,6 +220,13 @@ const STYLE_OPTIONS: Array<{
   { value: 'danger', label: 'Danger', color: '#ff4d6d' },
   { value: 'default', label: 'Default', color: '#8f9bb8' }
 ];
+
+const AP_COLOR_LABELS: Record<ApButtonStyle, string> = {
+  primary: 'Blue',
+  success: 'Green',
+  danger: 'Red',
+  default: 'Neutral'
+};
 
 const EMOJI_SPLIT_RE =
   /((?:[\u{1F1E6}-\u{1F1FF}]{2}|[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:[\u{1F3FB}-\u{1F3FF}])?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:[\u{1F3FB}-\u{1F3FF}])?)*))/gu;
@@ -582,6 +592,18 @@ export default function App() {
   const [aiNotice, setAiNotice] = useState('');
   const [aiError, setAiError] = useState('');
 
+  // /ap Link Setup state
+  const [apMessage, setApMessage] = useState('');
+  const [apUrl, setApUrl] = useState('');
+  const [apButtonText, setApButtonText] = useState('');
+  const [apButtonStyle, setApButtonStyle] = useState<ApButtonStyle>('primary');
+  const [apOpenMode, setApOpenMode] = useState<ApOpenMode>('browser');
+  const [apConfigured, setApConfigured] = useState(false);
+  const [apLoading, setApLoading] = useState(false);
+  const [apSaving, setApSaving] = useState(false);
+  const [apNotice, setApNotice] = useState('');
+  const [apError, setApError] = useState('');
+
   // Design palette state
   const [customPals, setCustomPals] = useState<PaletteItem[]>(readStoredCustomPals);
   const [selPal, setSelPal] = useState<number>(readStoredPalIdx);
@@ -892,6 +914,32 @@ export default function App() {
     }
   }, [apiFetch]);
 
+  const applyApPayload = useCallback((data: Record<string, unknown>) => {
+    setApMessage(typeof data.message === 'string' ? data.message : '');
+    setApUrl(typeof data.url === 'string' ? data.url : '');
+    setApButtonText(typeof data.buttonText === 'string' ? data.buttonText : '');
+    const st = data.buttonStyle;
+    setApButtonStyle(
+      st === 'primary' || st === 'success' || st === 'danger' || st === 'default' ? st : 'primary'
+    );
+    setApOpenMode(data.openMode === 'mini_app' ? 'mini_app' : 'browser');
+    setApConfigured(Boolean(data.configured));
+  }, []);
+
+  const fetchApConfig = useCallback(async () => {
+    setApLoading(true);
+    try {
+      const r = await apiFetch('/api/ap-config');
+      if (!r.ok) return;
+      const data = await r.json();
+      if (data && typeof data === 'object') {
+        applyApPayload(data as Record<string, unknown>);
+      }
+    } catch {} finally {
+      setApLoading(false);
+    }
+  }, [apiFetch, applyApPayload]);
+
   const fetchBotInfo = useCallback(async () => {
     try {
       const r = await apiFetch('/api/bot-info');
@@ -925,6 +973,7 @@ export default function App() {
     if (canAdmins) {
       fetchAdmins();
       fetchAiManage();
+      fetchApConfig();
     }
 
     const pollTimer = setInterval(() => {
@@ -956,7 +1005,8 @@ export default function App() {
     fetchMsgTemplates,
     fetchBtnTemplates,
     fetchAdmins,
-    fetchAiManage
+    fetchAiManage,
+    fetchApConfig
   ]);
 
   const view = useCallback((p: number, t: string, n: number) => {
@@ -1748,6 +1798,73 @@ export default function App() {
     }
   };
 
+  const handleSaveApConfig = async () => {
+    const message = apMessage.trim();
+    const url = apUrl.trim();
+    const buttonText = apButtonText.trim();
+    setApError('');
+    setApNotice('');
+
+    if (!message || !url || !buttonText) {
+      setApError('Message, URL, and Button Label are required');
+      return;
+    }
+    if (!/^(https?:\/\/|tg:\/\/)\S+/i.test(url)) {
+      setApError('Enter a valid URL starting with https://, http://, or tg://');
+      return;
+    }
+    if (apOpenMode === 'mini_app' && !/^https:\/\//i.test(url)) {
+      setApError('Telegram Mini App requires an https:// URL');
+      return;
+    }
+
+    setApSaving(true);
+    try {
+      const r = await apiFetch('/api/ap-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message,
+          url,
+          buttonText,
+          buttonStyle: apButtonStyle,
+          openMode: apOpenMode
+        })
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setApError(data.error || 'Could not save /ap link configuration');
+        return;
+      }
+      applyApPayload(data);
+      setApNotice('/ap link setup saved');
+    } catch {
+      setApError('Network error');
+    } finally {
+      setApSaving(false);
+    }
+  };
+
+  const handleClearApConfig = async () => {
+    setApSaving(true);
+    setApError('');
+    setApNotice('');
+    try {
+      const r = await apiFetch('/api/ap-config', { method: 'DELETE' });
+      const data = await r.json();
+      if (!r.ok) {
+        setApError(data.error || 'Could not clear /ap link configuration');
+        return;
+      }
+      applyApPayload(data);
+      setApNotice('/ap link setup cleared');
+    } catch {
+      setApError('Network error');
+    } finally {
+      setApSaving(false);
+    }
+  };
+
   // Design palette helpers
   const openCreatePalette = () => {
     const baseCols = (allPals[selPal] || allPals[0]).v.slice(0, 4);
@@ -1960,6 +2077,10 @@ export default function App() {
           <symbol id="bot" viewBox="0 0 24 24">
             <rect x="4" y="7" width="16" height="12" rx="4" />
             <path d="M12 3v4M9 12.5h.01M15 12.5h.01M9.5 16h5" />
+          </symbol>
+          <symbol id="link" viewBox="0 0 24 24">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
           </symbol>
         </defs>
       </svg>
@@ -2310,6 +2431,30 @@ export default function App() {
                 </div>
                 <div className="tx">
                   <b>AI Management</b>
+                </div>
+                <span className="arr">
+                  <Icon name="chev" />
+                </span>
+              </div>
+            ) : null}
+            {can('admins') ? (
+              <div
+                className="g row"
+                id="goAp"
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  setApNotice('');
+                  setApError('');
+                  fetchApConfig();
+                  view(11, 'Link Setup (/ap)', 3);
+                }}
+              >
+                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--c))' }}>
+                  <Icon name="link" />
+                </div>
+                <div className="tx">
+                  <b>Link Setup (/ap)</b>
                 </div>
                 <span className="arr">
                   <Icon name="chev" />
@@ -2893,6 +3038,151 @@ export default function App() {
                       No custom rules saved. Add a rule above or tap Reset to restore the default instruction.
                     </div>
                   )}
+                </div>
+              </>
+            )}
+          </section>
+
+          {/* Page 11: Link Setup (/ap) */}
+          <section className={`pg${cur === 11 ? ' on' : ''}`} id="p11">
+            {!can('admins') ? (
+              <div className="empty">Access restricted for this admin</div>
+            ) : (
+              <>
+                <div className="g ai-card">
+                  <div className="ai-card-head">
+                    <b>/ap Message &amp; Link</b>
+                    <small>{apLoading ? 'Loading...' : apConfigured ? 'Active' : 'Not set'}</small>
+                  </div>
+                  <span className="var-label">Message Text</span>
+                  <textarea
+                    className="msg-ta"
+                    id="apMessageInput"
+                    maxLength={4000}
+                    value={apMessage}
+                    onChange={(e) => {
+                      setApMessage(e.target.value);
+                      if (apError) setApError('');
+                      if (apNotice) setApNotice('');
+                    }}
+                    placeholder="Message shown when /ap is sent..."
+                  />
+                  <span className="var-label">Link URL</span>
+                  <input
+                    className="fld"
+                    id="apUrlInput"
+                    style={{ direction: 'ltr' }}
+                    autoComplete="off"
+                    value={apUrl}
+                    onChange={(e) => {
+                      setApUrl(e.target.value);
+                      if (apError) setApError('');
+                      if (apNotice) setApNotice('');
+                    }}
+                    placeholder="https://example.com"
+                  />
+                  <span className="var-label">Button Label</span>
+                  <input
+                    className="fld"
+                    id="apBtnLabelInput"
+                    maxLength={80}
+                    style={{ marginBottom: 0 }}
+                    autoComplete="off"
+                    value={apButtonText}
+                    onChange={(e) => {
+                      setApButtonText(e.target.value);
+                      if (apError) setApError('');
+                      if (apNotice) setApNotice('');
+                    }}
+                    placeholder="e.g. Open Link"
+                  />
+                </div>
+
+                <div className="g ai-card">
+                  <span className="var-label">Button Color</span>
+                  <div className="st-chips">
+                    {STYLE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`st-chip${apButtonStyle === opt.value ? ' on' : ''}`}
+                        onClick={() => {
+                          setApButtonStyle(opt.value);
+                          if (apError) setApError('');
+                          if (apNotice) setApNotice('');
+                        }}
+                      >
+                        <i className="st-dot" style={{ background: opt.color }} />
+                        <span>{AP_COLOR_LABELS[opt.value]}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <span className="var-label">Open Mode</span>
+                  <div className="g seg" style={{ marginBottom: 12 }}>
+                    <div
+                      className="pill"
+                      style={{ transform: `translateX(${apOpenMode === 'mini_app' ? 100 : 0}%)` }}
+                    />
+                    <button
+                      type="button"
+                      className={apOpenMode === 'browser' ? 'on' : ''}
+                      onClick={() => {
+                        setApOpenMode('browser');
+                        if (apError) setApError('');
+                        if (apNotice) setApNotice('');
+                      }}
+                    >
+                      Web Browser
+                    </button>
+                    <button
+                      type="button"
+                      className={apOpenMode === 'mini_app' ? 'on' : ''}
+                      onClick={() => {
+                        setApOpenMode('mini_app');
+                        if (apError) setApError('');
+                        if (apNotice) setApNotice('');
+                      }}
+                    >
+                      Mini App
+                    </button>
+                  </div>
+
+                  {apOpenMode === 'mini_app' && apUrl.trim() && !/^https:\/\//i.test(apUrl.trim()) ? (
+                    <span className="ai-msg err">
+                      Telegram Mini App requires an https:// URL
+                    </span>
+                  ) : (
+                    <span className="ai-hint">
+                      {apOpenMode === 'mini_app'
+                        ? 'Opens inside Telegram as a Mini App (web_app).'
+                        : 'Opens externally in the user’s Web Browser.'}
+                    </span>
+                  )}
+
+                  {apError ? <span className="ai-msg err">{apError}</span> : null}
+                  {!apError && apNotice ? <span className="ai-msg ok">{apNotice}</span> : null}
+
+                  <div className="tpl-act">
+                    <button
+                      type="button"
+                      className="go sec"
+                      id="apClearBtn"
+                      disabled={apSaving || !apConfigured}
+                      onClick={handleClearApConfig}
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      className="go"
+                      id="apSaveBtn"
+                      disabled={apSaving}
+                      onClick={handleSaveApConfig}
+                    >
+                      {apSaving ? 'Saving...' : 'Save'}
+                    </button>
+                  </div>
                 </div>
               </>
             )}
