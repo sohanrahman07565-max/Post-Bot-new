@@ -276,7 +276,10 @@ export function parseInboxAiResponseWithReaction(rawText: string): {
   };
 }
 
-interface ErrorClassification {
+export interface ErrorClassification {
+  isHardQuota: boolean;
+  isRateLimit: boolean;
+  isTransient: boolean;
   isQuota: boolean;
   isAuth: boolean;
   isModelUnsupported: boolean;
@@ -298,42 +301,63 @@ export function classifyAiApiError(err: unknown, httpStatus?: number): ErrorClas
       lower
     );
 
+  // Hard quota: ONLY explicit account-level credit/billing exhaustion or daily/monthly quota reached
   const isHardQuota =
     status === 402 ||
-    /insufficient_quota|credit balance|billing|exceeded your current quota|quota exceeded|resource_exhausted|usage limit|monthly limit|plan limit/i.test(
+    /insufficient_quota|credit balance is too low|credit balance|exceeded your current quota|out of credits|billing account|monthly limit|daily request limit|daily quota|plan limit|account is deactivated|quota has been exceeded for your current plan/i.test(
       lower
     );
 
+  // Rate limit: brief RPM/burst limits (429/529) that clear in seconds
   const isRateLimit =
-    status === 429 ||
-    status === 529 ||
-    /rate.?limit|too many requests|tokens per min|requests per min|overloaded|capacity|try again later/i.test(
+    !isHardQuota &&
+    (status === 429 ||
+      status === 529 ||
+      /rate.?limit|too many requests|tokens per min|requests per min|rpm|tpm|resource_exhausted/i.test(
+        lower
+      ));
+
+  // Transient errors: 500/502/503/504, network drops, timeouts
+  const isTransient =
+    status >= 500 ||
+    status === 408 ||
+    /econnreset|etimedout|socket hang up|timeout|service unavailable|bad gateway|internal server error|overloaded|temporarily unavailable|server error|busy|network error/i.test(
       lower
     );
 
-  const isQuota = isHardQuota || isRateLimit;
+  // Backward-compatible alias for true quota exhaustion
+  const isQuota = isHardQuota;
+
   const isModelUnsupported =
-    !isQuota && !isAuth && (status === 404 || /not found|unsupported|invalid model|does not exist/i.test(lower));
+    !isQuota &&
+    !isRateLimit &&
+    !isAuth &&
+    (status === 404 || /not found|unsupported|invalid model|does not exist/i.test(lower));
 
   let cooldownMs = 0;
   let summary = 'Provider temporarily unavailable';
+
   if (isHardQuota) {
-    cooldownMs = 20 * 60_000;
-    summary = 'Quota or credit limit reached';
+    cooldownMs = 15 * 60_000;
+    summary = 'Account quota/credit exhausted';
   } else if (isRateLimit) {
-    cooldownMs = 2 * 60_000;
-    summary = 'Rate limit reached (429)';
+    cooldownMs = 15_000; // 15 seconds brief RPM backoff
+    summary = 'Rate limit reached (429 - brief RPM backoff)';
   } else if (isAuth) {
     cooldownMs = 10 * 60_000;
     summary = 'Authentication or API key error';
   } else if (isModelUnsupported) {
+    cooldownMs = 0;
     summary = 'Model unsupported';
+  } else if (isTransient) {
+    cooldownMs = 0; // Transient server errors do NOT put provider into cooldown
+    summary = raw.slice(0, 110) || 'Transient server error';
   } else {
-    cooldownMs = 60_000;
+    cooldownMs = 0;
     summary = raw.slice(0, 110);
   }
 
-  return { isQuota, isAuth, isModelUnsupported, cooldownMs, summary };
+  return { isHardQuota, isRateLimit, isTransient, isQuota, isAuth, isModelUnsupported, cooldownMs, summary };
 }
 
 function convertSchemaToJsonSchema(schema: any): any {
@@ -586,14 +610,14 @@ function recordFailoverAudit(
 }
 
 function recordAllQuotaPausedAudit(mode: 'inbox' | 'agent') {
-  const paused = setAllAiQuotaPaused(15 * 60_000);
+  const paused = setAllAiQuotaPaused(5 * 60_000);
   if (paused.transitioned) {
     logActivityEvent({
       actorRole: 'ai',
       actorName: 'Multi-Provider Router',
       actionType: 'ai_quota_paused',
       targetType: mode,
-      details: 'All configured AI providers reached quota/rate limits; Business Inbox AI silently paused'
+      details: 'All configured AI providers exhausted account quota/credits; AI paused'
     });
   }
 }
@@ -652,7 +676,7 @@ export async function runMultiProviderInboxReply(params: {
   ].join('\n\n');
 
   let cachedTranscript: string | null = null;
-  let quotaHitCount = 0;
+  let hardQuotaHitCount = 0;
 
   const openAiKeyForWhisper = available.find((c) => c.provider === 'openai')?.apiKey || null;
   const groqKeyForWhisper = available.find((c) => c.provider === 'groq')?.apiKey || null;
@@ -701,7 +725,6 @@ export async function runMultiProviderInboxReply(params: {
       if (cred.provider === 'xkiro') {
         const modelChain = resolveXkiroModelChain(cred.model, hasAudio && !cachedTranscript);
         let xkiroLastErr: any = null;
-        let xkiroQuotaHits = 0;
 
         for (const modelName of modelChain) {
           let userMessageContent: any = promptText;
@@ -768,19 +791,16 @@ export async function runMultiProviderInboxReply(params: {
           } catch (mErr: any) {
             xkiroLastErr = mErr;
             const mCls = classifyAiApiError(mErr, mErr?.status);
-            if (mCls.isAuth || (mCls.isQuota && mCls.cooldownMs >= 15 * 60_000)) {
+            if (mCls.isAuth) {
               throw mErr;
             }
-            if (mCls.isQuota) xkiroQuotaHits += 1;
-            markXkiroModelCooldown(modelName, mCls.cooldownMs || 90_000);
+            // Mark model cooldown but continue trying next model in chain
+            markXkiroModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 15_000);
           }
         }
 
         if (xkiroLastErr) {
           throw xkiroLastErr;
-        }
-        if (xkiroQuotaHits > 0) {
-          throw Object.assign(new Error('All xKiro models rate-limited'), { status: 429 });
         }
         continue;
       }
@@ -814,7 +834,6 @@ export async function runMultiProviderInboxReply(params: {
 
         const groqChain = resolveGroqModelChain(cred.model);
         let groqLastErr: any = null;
-        let groqQuotaHits = 0;
 
         for (const modelName of groqChain) {
           try {
@@ -844,19 +863,15 @@ export async function runMultiProviderInboxReply(params: {
           } catch (mErr: any) {
             groqLastErr = mErr;
             const mCls = classifyAiApiError(mErr, mErr?.status);
-            if (mCls.isAuth || (mCls.isQuota && mCls.cooldownMs >= 15 * 60_000)) {
+            if (mCls.isAuth) {
               throw mErr;
             }
-            if (mCls.isQuota) groqQuotaHits += 1;
-            markGroqModelCooldown(modelName, mCls.cooldownMs || 90_000);
+            markGroqModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 15_000);
           }
         }
 
         if (groqLastErr) {
           throw groqLastErr;
-        }
-        if (groqQuotaHits > 0) {
-          throw Object.assign(new Error('All Groq models rate-limited'), { status: 429 });
         }
         continue;
       }
@@ -950,9 +965,11 @@ export async function runMultiProviderInboxReply(params: {
       }
     } catch (err: any) {
       const cls = classifyAiApiError(err, err?.status);
-      if (cls.isQuota) quotaHitCount += 1;
+      if (cls.isHardQuota) hardQuotaHitCount += 1;
       markAiProviderExecutionResult(cred.id, cred.provider, {
         ok: false,
+        isHardQuota: cls.isHardQuota,
+        isRateLimit: cls.isRateLimit,
         isQuota: cls.isQuota,
         cooldownMs: cls.cooldownMs,
         errorSummary: cls.summary
@@ -961,15 +978,16 @@ export async function runMultiProviderInboxReply(params: {
     }
   }
 
-  // All providers failed or hit quota -> silently skip (NO error or fallback message sent!)
-  if (quotaHitCount > 0 || inCooldownCount > 0) {
+  // All providers failed. ONLY trigger account-wide quota pause if ALL attempted providers suffered hard quota exhaustion!
+  const allProvidersHitHardQuota = available.length > 0 && hardQuotaHitCount >= available.length;
+  if (allProvidersHitHardQuota) {
     recordAllQuotaPausedAudit('inbox');
   }
   return {
     text: '',
     reactionEmoji: null,
     silentSkip: true,
-    allQuotaExhausted: quotaHitCount > 0 || inCooldownCount > 0,
+    allQuotaExhausted: allProvidersHitHardQuota,
     providerUsed: null
   };
 }
@@ -1036,7 +1054,7 @@ export async function runMultiProviderAgentTurn(params: {
   let cachedTranscript: string | null = null;
   const openAiKeyForWhisper = available.find((c) => c.provider === 'openai')?.apiKey || null;
   const groqKeyForWhisper = available.find((c) => c.provider === 'groq')?.apiKey || null;
-  let quotaHitCount = 0;
+  let hardQuotaHitCount = 0;
 
   for (const cred of available) {
     let toolsExecutedInThisAttempt = 0;
@@ -1167,13 +1185,13 @@ export async function runMultiProviderAgentTurn(params: {
           } catch (mErr: any) {
             xkiroLastErr = mErr;
             const mCls = classifyAiApiError(mErr, mErr?.status);
-            if (mCls.isAuth || (mCls.isQuota && mCls.cooldownMs >= 15 * 60_000)) {
+            if (mCls.isAuth) {
               throw mErr;
             }
-            if (toolsExecutedInThisAttempt > 0 && !mCls.isQuota) {
+            if (toolsExecutedInThisAttempt > 0 && !mCls.isHardQuota && !mCls.isRateLimit) {
               throw mErr;
             }
-            markXkiroModelCooldown(modelName, mCls.cooldownMs || 90_000);
+            markXkiroModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 15_000);
           }
         }
 
@@ -1420,13 +1438,13 @@ export async function runMultiProviderAgentTurn(params: {
           } catch (mErr: any) {
             groqLastErr = mErr;
             const mCls = classifyAiApiError(mErr, mErr?.status);
-            if (mCls.isAuth || (mCls.isQuota && mCls.cooldownMs >= 15 * 60_000)) {
+            if (mCls.isAuth) {
               throw mErr;
             }
-            if (toolsExecutedInThisAttempt > 0 && !mCls.isQuota) {
+            if (toolsExecutedInThisAttempt > 0 && !mCls.isHardQuota && !mCls.isRateLimit) {
               throw mErr;
             }
-            markGroqModelCooldown(modelName, mCls.cooldownMs || 90_000);
+            markGroqModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 15_000);
           }
         }
 
@@ -1624,15 +1642,17 @@ export async function runMultiProviderAgentTurn(params: {
       }
     } catch (err: any) {
       const cls = classifyAiApiError(err, err?.status);
-      if (cls.isQuota) quotaHitCount += 1;
+      if (cls.isHardQuota) hardQuotaHitCount += 1;
       markAiProviderExecutionResult(cred.id, cred.provider, {
         ok: false,
+        isHardQuota: cls.isHardQuota,
+        isRateLimit: cls.isRateLimit,
         isQuota: cls.isQuota,
         cooldownMs: cls.cooldownMs,
         errorSummary: cls.summary
       });
       recordFailoverAudit(cred.label, cred.provider, cls.summary, 'agent');
-      if (toolsExecutedInThisAttempt > 0 && !cls.isQuota) {
+      if (toolsExecutedInThisAttempt > 0 && !cls.isHardQuota && !cls.isRateLimit) {
         return {
           text: '⚠️ টুল চালানোর পর AI রেসপন্স সম্পূর্ণ হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
           exited: false,
@@ -1644,10 +1664,11 @@ export async function runMultiProviderAgentTurn(params: {
     }
   }
 
-  if (quotaHitCount > 0 || inCooldownCount > 0) {
+  const allProvidersHitHardQuota = available.length > 0 && hardQuotaHitCount >= available.length;
+  if (allProvidersHitHardQuota) {
     recordAllQuotaPausedAudit('agent');
     return {
-      text: '⚠️ সব AI Provider-এর quota/limit শেষ হয়েছে। Panel -> More -> AI Management থেকে নতুন API key যোগ করুন বা কিছুক্ষণ পর আবার চেষ্টা করুন।',
+      text: '⚠️ সব AI Provider-এর ব্যালেন্স/কোটা শেষ হয়েছে। Panel -> More -> AI Management থেকে নতুন API key যোগ করুন বা ব্যালেন্স রিচার্জ করুন।',
       exited: false,
       providerUsed: null,
       allFailed: true,
@@ -1656,7 +1677,7 @@ export async function runMultiProviderAgentTurn(params: {
   }
 
   return {
-    text: '⚠️ এই মুহূর্তে কোনো AI Provider উত্তর দিতে পারেনি। AI Management থেকে API key যাচাই করুন।',
+    text: '⚠️ এই মুহূর্তে AI Provider উত্তর দিতে পারেনি (সার্ভার ব্যস্ত বা সাময়িক রেট লিমিট)। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।',
     exited: false,
     providerUsed: null,
     allFailed: true,

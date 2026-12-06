@@ -762,7 +762,7 @@ function transformPostEmojis(
   };
 }
 
-function renderBotText(text: string, incomingEntities: any[] = []) {
+function applyPremiumEmojis(text: string, incomingEntities: any[] = []) {
   const normalizedDots = String(text || '').replace(/^(\s*)•(\s+)/gm, '$1👉$2');
   const bolded = toDarkBold(normalizedDots);
   const baseEntities = Array.isArray(incomingEntities) ? incomingEntities.map((e) => ({ ...e })) : [];
@@ -830,6 +830,10 @@ function renderBotText(text: string, incomingEntities: any[] = []) {
   );
 
   return { text: output, entities: finalEntities };
+}
+
+function renderBotText(text: string, incomingEntities: any[] = []) {
+  return applyPremiumEmojis(text, incomingEntities);
 }
 
 async function importEmojisFromMessage(ctx: any, msg: any) {
@@ -6338,6 +6342,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
     },
     {
+      name: 'clear_ai_cooldowns',
+      description:
+        'Instantly clear and reset all AI provider rate-limit/quota cooldowns and remove any active Quota Pause lock so AI chatting and replies resume immediately without waiting.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {}
+      }
+    },
+    {
       name: 'list_force_sub_chats',
       description: 'List all configured Force Sub channels/groups required for users to join.',
       parameters: {
@@ -6986,6 +6999,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       set_inbox_ai_enabled: 'admins',
       set_owner_presence: 'admins',
       update_ai_instruction: 'admins',
+      clear_ai_cooldowns: 'admins',
       read_bot_config: 'admins',
       patch_bot_config: 'admins',
       list_force_sub_chats: 'force_sub',
@@ -7656,6 +7670,22 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       return { ok: false, error: 'Provide instruction, ruleNumber/ruleId, fallbackMessage, or resetToDefault=true.' };
+    }
+
+    if (name === 'clear_ai_cooldowns') {
+      clearAllAiCooldowns();
+      logActivityEvent({
+        actorRole: 'ai',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx?.from),
+        actionType: 'ai_provider_updated',
+        targetType: 'ai_provider',
+        details: 'Cleared all AI provider cooldowns and quota pause lock via /ai Agent'
+      });
+      return {
+        ok: true,
+        message: 'All AI provider cooldowns and quota pauses cleared immediately. Chatting is active.'
+      };
     }
 
     if (name === 'list_force_sub_chats') {

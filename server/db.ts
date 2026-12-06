@@ -397,10 +397,10 @@ export function clearXkiroModelCooldowns(): void {
   xkiroModelCooldowns.clear();
 }
 
-export function markXkiroModelCooldown(model: string, cooldownMs = 2 * 60_000): void {
+export function markXkiroModelCooldown(model: string, cooldownMs = 15_000): void {
   const clean = String(model || '').trim();
   if (!clean) return;
-  xkiroModelCooldowns.set(clean, Date.now() + Math.max(15_000, cooldownMs));
+  xkiroModelCooldowns.set(clean, Date.now() + Math.max(5_000, cooldownMs));
 }
 
 export function isXkiroModelInCooldown(model: string, nowMs = Date.now()): boolean {
@@ -437,10 +437,10 @@ export function clearGroqModelCooldowns(): void {
   groqModelCooldowns.clear();
 }
 
-export function markGroqModelCooldown(model: string, cooldownMs = 2 * 60_000): void {
+export function markGroqModelCooldown(model: string, cooldownMs = 15_000): void {
   const clean = String(model || '').trim();
   if (!clean) return;
-  groqModelCooldowns.set(clean, Date.now() + Math.max(15_000, cooldownMs));
+  groqModelCooldowns.set(clean, Date.now() + Math.max(5_000, cooldownMs));
 }
 
 export function isGroqModelInCooldown(model: string, nowMs = Date.now()): boolean {
@@ -1279,14 +1279,22 @@ export function clearAllAiCooldowns(): AiInboxConfig {
       quotaCooldownUntil: null,
       lastError: null
     })),
-    allQuotaPausedUntil: null
+    allQuotaPausedUntil: null,
+    allQuotaLastTriggeredAt: null
   });
 }
 
 export function markAiProviderExecutionResult(
   credId: string,
   provider: AiProviderKind,
-  result: { ok: boolean; isQuota?: boolean; cooldownMs?: number; errorSummary?: string }
+  result: {
+    ok: boolean;
+    isHardQuota?: boolean;
+    isRateLimit?: boolean;
+    isQuota?: boolean;
+    cooldownMs?: number;
+    errorSummary?: string;
+  }
 ): void {
   const nowIso = new Date().toISOString();
   if (credId.startsWith('env:')) {
@@ -1296,9 +1304,9 @@ export function markAiProviderExecutionResult(
         db.prepare(`DELETE FROM bot_settings WHERE setting_key = ?`).run(key);
         const cur = readAiInboxConfig();
         if (cur.allQuotaPausedUntil) {
-          saveAiInboxConfig({ allQuotaPausedUntil: null });
+          saveAiInboxConfig({ allQuotaPausedUntil: null, allQuotaLastTriggeredAt: null });
         }
-      } else if (result.cooldownMs && result.cooldownMs > 0) {
+      } else if ((result.isHardQuota || result.isRateLimit) && result.cooldownMs && result.cooldownMs > 0) {
         const untilIso = new Date(Date.now() + result.cooldownMs).toISOString();
         db.prepare(
           `INSERT INTO bot_settings (setting_key, setting_value, category, updated_at)
@@ -1322,12 +1330,14 @@ export function markAiProviderExecutionResult(
       lastError: null,
       lastSuccessAt: nowIso
     };
-    saveAiInboxConfig({ providers: list, allQuotaPausedUntil: null });
+    saveAiInboxConfig({ providers: list, allQuotaPausedUntil: null, allQuotaLastTriggeredAt: null });
   } else {
-    const untilIso =
-      result.cooldownMs && result.cooldownMs > 0
-        ? new Date(Date.now() + result.cooldownMs).toISOString()
-        : existing.quotaCooldownUntil;
+    // Only put provider into cooldown if it was a true hard quota or rate-limit backoff, NEVER for transient server errors
+    const shouldCooldown =
+      (result.isHardQuota || result.isRateLimit) && result.cooldownMs && result.cooldownMs > 0;
+    const untilIso = shouldCooldown
+      ? new Date(Date.now() + (result.cooldownMs || 0)).toISOString()
+      : null;
     list[idx] = {
       ...existing,
       quotaCooldownUntil: untilIso,
@@ -1344,9 +1354,11 @@ export function getAiQuotaPauseState(nowMs = Date.now()): {
 } {
   const cfg = readAiInboxConfig();
   const creds = getOrderedActiveAiCredentials(nowMs);
+  // If any provider is available right now, chatting is NOT paused!
   if (creds.available.length > 0) {
     return { paused: false, until: null, remainingSeconds: 0 };
   }
+  // Only paused if all providers are in cooldown AND allQuotaPausedUntil is explicitly active in the future
   if (creds.totalConfiguredCount > 0 && creds.inCooldownCount >= creds.totalConfiguredCount) {
     const untilMs = cfg.allQuotaPausedUntil ? Date.parse(cfg.allQuotaPausedUntil) : 0;
     if (untilMs && Number.isFinite(untilMs) && untilMs > nowMs) {
@@ -1356,12 +1368,11 @@ export function getAiQuotaPauseState(nowMs = Date.now()): {
         remainingSeconds: Math.max(1, Math.ceil((untilMs - nowMs) / 1000))
       };
     }
-    return { paused: true, until: null, remainingSeconds: 60 };
   }
   return { paused: false, until: null, remainingSeconds: 0 };
 }
 
-export function setAllAiQuotaPaused(durationMs = 15 * 60_000): {
+export function setAllAiQuotaPaused(durationMs = 5 * 60_000): {
   until: string;
   transitioned: boolean;
 } {
