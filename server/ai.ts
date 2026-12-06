@@ -382,10 +382,20 @@ export function classifyAiApiError(err: unknown, httpStatus?: number): ErrorClas
   // Backward-compatible alias for true quota exhaustion
   const isQuota = isHardQuota;
 
+  const isToolValidationError =
+    !isQuota &&
+    !isRateLimit &&
+    !isAuth &&
+    (Boolean((err as any)?.isToolValidationError) ||
+      /could not execute tool|tool_use_failed|tool call validation failed|expected (?:boolean|integer|number|array|object)|<value#/i.test(
+        lower
+      ));
+
   const isModelUnsupported =
     !isQuota &&
     !isRateLimit &&
     !isAuth &&
+    !isToolValidationError &&
     (status === 404 || /not found|unsupported|invalid model|does not exist/i.test(lower));
 
   let cooldownMs = 0;
@@ -400,6 +410,9 @@ export function classifyAiApiError(err: unknown, httpStatus?: number): ErrorClas
   } else if (isAuth) {
     cooldownMs = 2 * 60_000;
     summary = 'Authentication or API key error';
+  } else if (isToolValidationError) {
+    cooldownMs = 0;
+    summary = 'Tool argument formatting glitch';
   } else if (isModelUnsupported) {
     cooldownMs = 0;
     summary = 'Model unsupported';
@@ -526,61 +539,386 @@ async function transcribeAudioViaWhisperEndpoint(
   }
 }
 
+export function stripInjectedValueTags(input: string): string {
+  return String(input)
+    .replace(/<\/?value(?:#[a-zA-Z0-9_-]+)?>/gi, '')
+    .replace(/<\|[^|<>]{1,40}\|>/g, '');
+}
+
+export function coerceBooleanArg(val: unknown): boolean | undefined {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return undefined;
+    return val !== 0;
+  }
+  if (typeof val === 'string') {
+    const cleaned = stripInjectedValueTags(val)
+      .replace(/^["'`\s]+|["'`\s]+$/g, '')
+      .toLowerCase();
+    if (!cleaned) return undefined;
+    if (cleaned === 'true' || cleaned === '1' || cleaned === 'yes' || cleaned === 'on') {
+      return true;
+    }
+    if (cleaned === 'false' || cleaned === '0' || cleaned === 'no' || cleaned === 'off') {
+      return false;
+    }
+  }
+  return undefined;
+}
+
+export function coerceNumberArg(val: unknown, integerOnly = false): number | undefined {
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return undefined;
+    return integerOnly ? Math.trunc(val) : val;
+  }
+  if (typeof val === 'string') {
+    const cleaned = stripInjectedValueTags(val)
+      .replace(/^["'`\s]+|["'`\s]+$/g, '')
+      .trim();
+    if (!cleaned) return undefined;
+    const n = Number(cleaned);
+    if (Number.isFinite(n)) {
+      return integerOnly ? Math.trunc(n) : n;
+    }
+  }
+  return undefined;
+}
+
+function parseJsonLenient(rawText: string): any {
+  const raw = String(rawText || '').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // Strip unquoted <value#...> / <|...|> tags that break JSON syntax
+    const cleaned = stripInjectedValueTags(raw).trim();
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function coerceToolValueBySchema(val: unknown, schema?: any): unknown {
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+
+  const schemaType = schema && schema.type !== undefined ? String(schema.type).toLowerCase() : '';
+
+  if (schemaType === 'boolean') {
+    return coerceBooleanArg(val);
+  }
+
+  if (schemaType === 'integer' || schemaType === 'number') {
+    return coerceNumberArg(val, schemaType === 'integer');
+  }
+
+  if (schemaType === 'string') {
+    if (typeof val === 'string') {
+      return stripInjectedValueTags(val);
+    }
+    if (typeof val === 'boolean' || typeof val === 'number') {
+      return String(val);
+    }
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return String(val);
+    }
+  }
+
+  if (schemaType === 'array') {
+    let arr: unknown[] | null = null;
+    if (Array.isArray(val)) {
+      arr = val;
+    } else if (typeof val === 'string') {
+      const cleaned = stripInjectedValueTags(val).trim();
+      if (!cleaned) return [];
+      const parsed = parseJsonLenient(cleaned);
+      if (Array.isArray(parsed)) {
+        arr = parsed;
+      } else if (cleaned.includes(',')) {
+        arr = cleaned
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      } else {
+        arr = [cleaned];
+      }
+    }
+    if (!arr) return [];
+    const itemSchema = schema?.items;
+    return arr
+      .map((item) => coerceToolValueBySchema(item, itemSchema))
+      .filter((item) => item !== undefined);
+  }
+
+  if (schemaType === 'object' || (schema && schema.properties && typeof schema.properties === 'object')) {
+    let obj: Record<string, any> | null = null;
+    if (typeof val === 'string') {
+      const parsed = parseJsonLenient(val);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed;
+      }
+    } else if (typeof val === 'object' && !Array.isArray(val)) {
+      obj = val as Record<string, any>;
+    }
+    if (!obj) return {};
+    const out: Record<string, any> = {};
+    const props = schema?.properties && typeof schema.properties === 'object' ? schema.properties : {};
+    for (const [k, rawPropVal] of Object.entries(obj)) {
+      const propSchema = props[k];
+      const coerced = coerceToolValueBySchema(rawPropVal, propSchema);
+      if (coerced !== undefined) {
+        out[k] = coerced;
+      }
+    }
+    return out;
+  }
+
+  // Fallback recursive sanitization when no schema node is available
+  if (typeof val === 'string') {
+    return stripInjectedValueTags(val);
+  }
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => coerceToolValueBySchema(item, undefined))
+      .filter((item) => item !== undefined);
+  }
+  if (typeof val === 'object') {
+    const out: Record<string, any> = {};
+    for (const [k, rawPropVal] of Object.entries(val as Record<string, any>)) {
+      const coerced = coerceToolValueBySchema(rawPropVal, undefined);
+      if (coerced !== undefined) {
+        out[k] = coerced;
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
+export function sanitizeAndCoerceToolArgs(rawArgs: unknown, toolSchema?: any): Record<string, any> {
+  let baseObj: unknown = rawArgs;
+  if (typeof rawArgs === 'string') {
+    baseObj = parseJsonLenient(rawArgs) ?? {};
+  }
+  if (!baseObj || typeof baseObj !== 'object' || Array.isArray(baseObj)) {
+    return {};
+  }
+  const effectiveSchema =
+    toolSchema && typeof toolSchema === 'object'
+      ? toolSchema
+      : { type: 'object', properties: {} };
+  const coerced = coerceToolValueBySchema(baseObj, effectiveSchema);
+  return coerced && typeof coerced === 'object' && !Array.isArray(coerced)
+    ? (coerced as Record<string, any>)
+    : {};
+}
+
+function isUpstreamToolValidationError(status: number, errObj: any, msg: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const code = String(errObj?.code || errObj?.type || '').toLowerCase();
+  const full = `${code} ${msg} ${String(errObj?.failed_generation || errObj?.failedGeneration || '')}`.toLowerCase();
+  return /tool_use_failed|could not execute tool|tool call validation failed|expected (?:boolean|integer|number|array|object)|<value#/i.test(
+    full
+  );
+}
+
+function extractRecoveredToolCallsFromFailedGeneration(
+  failedGenRaw: unknown,
+  toolSchemaMap?: Map<string, any>
+): Array<{ id: string; name: string; args: any }> {
+  const raw = String(failedGenRaw || '').trim();
+  if (!raw) return [];
+  const recovered: Array<{ id: string; name: string; args: any }> = [];
+  let idx = 0;
+
+  // Format 1: <function=tool_name>{"arg": ...}</function> or <function=tool_name({...})></function>
+  const fnTagRegex = /<function[=/]\s*([a-zA-Z0-9_.-]+)\s*(?:\(([\s\S]*?)\)\s*>|>([\s\S]*?))<\/function>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = fnTagRegex.exec(raw)) !== null) {
+    const fnName = String(m[1] || '').trim();
+    const argBody = String(m[2] || m[3] || '{}').trim();
+    if (!fnName || (toolSchemaMap && !toolSchemaMap.has(fnName))) continue;
+    const schema = toolSchemaMap?.get(fnName);
+    recovered.push({
+      id: `recovered_${idx++}`,
+      name: fnName,
+      args: sanitizeAndCoerceToolArgs(argBody, schema)
+    });
+  }
+  if (recovered.length > 0) return recovered;
+
+  // Format 2: <tool_call>{"name": "...", "arguments": {...}}</tool_call>
+  const tcTagRegex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  while ((m = tcTagRegex.exec(raw)) !== null) {
+    const parsed = parseJsonLenient(m[1]);
+    const fnName = String(parsed?.name || parsed?.function?.name || '').trim();
+    if (!fnName || (toolSchemaMap && !toolSchemaMap.has(fnName))) continue;
+    const rawArgs = parsed?.arguments ?? parsed?.parameters ?? parsed?.args ?? parsed?.function?.arguments ?? {};
+    recovered.push({
+      id: `recovered_${idx++}`,
+      name: fnName,
+      args: sanitizeAndCoerceToolArgs(rawArgs, toolSchemaMap?.get(fnName))
+    });
+  }
+  if (recovered.length > 0) return recovered;
+
+  // Format 3: Bare JSON object {"name": "...", "arguments": {...}}
+  const parsedBare = parseJsonLenient(raw);
+  if (parsedBare && typeof parsedBare === 'object') {
+    const list = Array.isArray(parsedBare) ? parsedBare : [parsedBare];
+    for (const entry of list) {
+      const fnName = String(entry?.name || entry?.function?.name || '').trim();
+      if (!fnName || (toolSchemaMap && !toolSchemaMap.has(fnName))) continue;
+      const rawArgs = entry?.arguments ?? entry?.parameters ?? entry?.args ?? entry?.function?.arguments ?? {};
+      recovered.push({
+        id: `recovered_${idx++}`,
+        name: fnName,
+        args: sanitizeAndCoerceToolArgs(rawArgs, toolSchemaMap?.get(fnName))
+      });
+    }
+  }
+
+  return recovered;
+}
+
+function relaxSchemaNodeForRetry(node: any): any {
+  if (!node || typeof node !== 'object') return node;
+  const out: Record<string, any> = { ...node };
+  if (typeof out.type === 'string') {
+    const t = out.type.toLowerCase();
+    if (t === 'boolean' || t === 'integer' || t === 'number') {
+      out.type = [t, 'string'];
+    }
+  }
+  if (out.properties && typeof out.properties === 'object') {
+    const props: Record<string, any> = {};
+    for (const [k, v] of Object.entries(out.properties)) {
+      props[k] = relaxSchemaNodeForRetry(v);
+    }
+    out.properties = props;
+  }
+  if (out.items) {
+    out.items = relaxSchemaNodeForRetry(out.items);
+  }
+  return out;
+}
+
+function relaxOpenAiToolSchemas(tools?: any[]): any[] | undefined {
+  if (!tools || !tools.length) return tools;
+  return tools.map((t) => {
+    if (!t || typeof t !== 'object' || !t.function) return t;
+    return {
+      ...t,
+      function: {
+        ...t.function,
+        parameters: relaxSchemaNodeForRetry(t.function.parameters)
+      }
+    };
+  });
+}
+
 async function callOpenAiCompatibleChat(params: {
   endpoint: string;
   apiKey: string;
   model: string;
   messages: any[];
   tools?: any[];
+  toolSchemaMap?: Map<string, any>;
   maxTokens?: number;
   temperature?: number;
 }): Promise<{ contentText: string; toolCalls: Array<{ id: string; name: string; args: any }> }> {
-  const body: Record<string, any> = {
-    model: params.model,
-    messages: params.messages,
-    max_tokens: params.maxTokens || 700,
-    temperature: params.temperature ?? 0.5
+  const runRequest = async (messagesPayload: any[], toolsOverride?: any[]) => {
+    const activeTools = toolsOverride ?? params.tools;
+    const body: Record<string, any> = {
+      model: params.model,
+      messages: messagesPayload,
+      max_tokens: params.maxTokens || 700,
+      temperature: params.temperature ?? 0.5
+    };
+    if (activeTools && activeTools.length > 0) {
+      body.tools = activeTools;
+      body.tool_choice = 'auto';
+    }
+
+    const res = await fetch(params.endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(45_000)
+    });
+
+    const data: any = await res.json().catch(() => ({}));
+    return { res, data };
   };
-  if (params.tools && params.tools.length > 0) {
-    body.tools = params.tools;
-    body.tool_choice = 'auto';
-  }
 
-  const res = await fetch(params.endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${params.apiKey}`
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(45_000)
-  });
-
-  const data: any = await res.json().catch(() => ({}));
+  let { res, data } = await runRequest(params.messages);
   if (!res.ok) {
-    const msg = data?.error?.message || data?.message || `HTTP ${res.status}`;
-    const err: any = new Error(msg);
-    err.status = res.status;
-    throw err;
+    const errObj = data?.error || data || {};
+    const msg = errObj?.message || data?.message || `HTTP ${res.status}`;
+    if (isUpstreamToolValidationError(res.status, errObj, msg)) {
+      const recovered = extractRecoveredToolCallsFromFailedGeneration(
+        errObj?.failed_generation || errObj?.failedGeneration,
+        params.toolSchemaMap
+      );
+      if (recovered.length > 0) {
+        return { contentText: '', toolCalls: recovered };
+      }
+
+      // Retry once with an explicit formatting reminder + relaxed union schemas so local coercer handles any stringified/tagged value
+      const retryMessages = [
+        ...params.messages,
+        {
+          role: 'system',
+          content:
+            'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Always pass native JSON booleans (true or false without quotes), integers, arrays, and strings.'
+        }
+      ];
+      const retryAttempt = await runRequest(retryMessages, relaxOpenAiToolSchemas(params.tools));
+      res = retryAttempt.res;
+      data = retryAttempt.data;
+      if (!res.ok) {
+        const rErrObj = data?.error || data || {};
+        const rMsg = rErrObj?.message || data?.message || `HTTP ${res.status}`;
+        const rRecovered = extractRecoveredToolCallsFromFailedGeneration(
+          rErrObj?.failed_generation || rErrObj?.failedGeneration,
+          params.toolSchemaMap
+        );
+        if (rRecovered.length > 0) {
+          return { contentText: '', toolCalls: rRecovered };
+        }
+        const err: any = new Error(rMsg);
+        err.status = res.status;
+        if (isUpstreamToolValidationError(res.status, rErrObj, rMsg)) {
+          err.isToolValidationError = true;
+        }
+        throw err;
+      }
+    } else {
+      const err: any = new Error(msg);
+      err.status = res.status;
+      throw err;
+    }
   }
 
   const choiceMsg = data?.choices?.[0]?.message || {};
   const contentText = typeof choiceMsg.content === 'string' ? choiceMsg.content.trim() : '';
   const rawCalls = Array.isArray(choiceMsg.tool_calls) ? choiceMsg.tool_calls : [];
   const toolCalls = rawCalls.map((tc: any, idx: number) => {
-    let parsedArgs: any = {};
-    try {
-      parsedArgs =
-        typeof tc.function?.arguments === 'string'
-          ? JSON.parse(tc.function.arguments || '{}')
-          : tc.function?.arguments || {};
-    } catch {
-      parsedArgs = {};
-    }
+    const fnName = String(tc.function?.name || '');
+    const schema = params.toolSchemaMap?.get(fnName);
+    const coercedArgs = sanitizeAndCoerceToolArgs(tc.function?.arguments ?? {}, schema);
     return {
       id: String(tc.id || `call_${idx}`),
-      name: String(tc.function?.name || ''),
-      args: parsedArgs
+      name: fnName,
+      args: coercedArgs
     };
   });
 
@@ -593,6 +931,7 @@ async function callAnthropicMessages(params: {
   system: string;
   messages: any[];
   tools?: any[];
+  toolSchemaMap?: Map<string, any>;
   maxTokens?: number;
 }): Promise<{
   contentText: string;
@@ -635,10 +974,12 @@ async function callAnthropicMessages(params: {
     if (b?.type === 'text' && b.text) {
       textParts.push(String(b.text));
     } else if (b?.type === 'tool_use') {
+      const fnName = String(b.name || '');
+      const schema = params.toolSchemaMap?.get(fnName);
       toolCalls.push({
         id: String(b.id || ''),
-        name: String(b.name || ''),
-        args: b.input && typeof b.input === 'object' ? b.input : {}
+        name: fnName,
+        args: sanitizeAndCoerceToolArgs(b.input ?? {}, schema)
       });
     }
   }
@@ -1189,6 +1530,17 @@ export async function runMultiProviderAgentTurn(params: {
       ? 'Listen carefully to this voice/audio message from the admin (it may be in Bangla, Banglish, or English). Understand what they said, execute any requested admin tool action or query, call exit_ai_agent if they asked to exit/cancel/stop AI Mode, and reply concisely in their language.'
       : '');
 
+  const toolSchemaMap = new Map<string, any>();
+  for (const fd of params.toolDeclarations) {
+    if (fd?.name) {
+      toolSchemaMap.set(fd.name, convertSchemaToJsonSchema(fd.parameters));
+    }
+  }
+  // Alias for broadcastMessage if called with camelCase name
+  if (toolSchemaMap.has('broadcast_message') && !toolSchemaMap.has('broadcastMessage')) {
+    toolSchemaMap.set('broadcastMessage', toolSchemaMap.get('broadcast_message'));
+  }
+
   const openAiTools = params.toolDeclarations.map((fd) => ({
     type: 'function',
     function: {
@@ -1290,6 +1642,7 @@ export async function runMultiProviderAgentTurn(params: {
                 model: modelName,
                 messages,
                 tools: openAiTools,
+                toolSchemaMap,
                 maxTokens: 900,
                 temperature: 0.3
               });
@@ -1479,9 +1832,10 @@ export async function runMultiProviderAgentTurn(params: {
                 toolName,
                 detail: describeAiToolAction(toolName)
               });
+              const cleanArgs = sanitizeAndCoerceToolArgs(fc.args || {}, toolSchemaMap.get(toolName));
               let resultObj: any;
               try {
-                resultObj = await params.executeTool(toolName, fc.args || {});
+                resultObj = await params.executeTool(toolName, cleanArgs);
               } catch (toolErr: any) {
                 resultObj = { ok: false, error: String(toolErr?.message || toolErr || 'Tool failed') };
               }
@@ -1572,6 +1926,7 @@ export async function runMultiProviderAgentTurn(params: {
                 model: modelName,
                 messages,
                 tools: openAiTools,
+                toolSchemaMap,
                 maxTokens: 900,
                 temperature: 0.3
               });
@@ -1714,6 +2069,7 @@ export async function runMultiProviderAgentTurn(params: {
             model,
             messages,
             tools: openAiTools,
+            toolSchemaMap,
             maxTokens: 900,
             temperature: 0.3
           });
@@ -1795,6 +2151,7 @@ export async function runMultiProviderAgentTurn(params: {
             system: params.systemInstruction,
             messages,
             tools: anthropicTools,
+            toolSchemaMap,
             maxTokens: 900
           });
 

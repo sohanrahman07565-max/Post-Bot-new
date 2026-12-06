@@ -86,6 +86,9 @@ import {
   formatAiActivityLabel,
   setLiveAiActivity,
   clearLiveAiActivity,
+  coerceBooleanArg,
+  coerceNumberArg,
+  sanitizeAndCoerceToolArgs,
   type AiActivityEvent,
   type AiActivityPhase
 } from './ai.ts';
@@ -7147,17 +7150,29 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return false;
   }
 
+  const aiToolSchemaLookup = new Map<string, any>();
+  for (const fd of aiAgentToolDeclarations) {
+    if (fd?.name) {
+      aiToolSchemaLookup.set(fd.name, fd.parameters);
+    }
+  }
+  if (aiToolSchemaLookup.has('broadcast_message') && !aiToolSchemaLookup.has('broadcastMessage')) {
+    aiToolSchemaLookup.set('broadcastMessage', aiToolSchemaLookup.get('broadcast_message'));
+  }
+
   async function executeAdminAiTool(
     ctx: any,
     userId: number,
     name: string,
-    args: any,
+    rawArgs: any,
     onActivity?: (event: AiActivityEvent) => void
   ): Promise<any> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
       return { ok: false, error: 'Unauthorized: strictly restricted to authorized bot admins.' };
     }
+
+    const args = sanitizeAndCoerceToolArgs(rawArgs, aiToolSchemaLookup.get(name));
 
     const TOOL_PERMISSION_MAP: Record<string, AdminPermissionKey | AdminPermissionKey[]> = {
       get_bot_status: ['dashboard', 'admins'],
@@ -7401,7 +7416,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (name === 'set_user_ban') {
-      const banned = Boolean(args && args.banned);
+      const coercedBan = coerceBooleanArg(args && args.banned);
+      if (coercedBan === undefined) {
+        return { ok: false, error: 'Provide boolean banned=true or banned=false.' };
+      }
+      const banned = coercedBan;
       const rawId = String((args && args.userId) || '').trim();
       const rawUsername = String((args && args.username) || '')
         .trim()
@@ -7614,7 +7633,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (name === 'list_ai_instructions') {
       const cfg = readAiInboxConfig();
-      const includeDisabled = !(args && args.includeDisabled === false);
+      const incFlag = coerceBooleanArg(args && args.includeDisabled);
+      const includeDisabled = incFlag === undefined ? true : incFlag;
       const allItems = cfg.instructionItems || [];
       const mapped = allItems
         .map((it, idx) => ({
@@ -7635,7 +7655,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (name === 'set_inbox_ai_enabled') {
-      const enabled = Boolean(args && args.enabled);
+      const coercedEnabled = coerceBooleanArg(args && args.enabled);
+      if (coercedEnabled === undefined) {
+        return { ok: false, error: 'Provide boolean enabled=true or enabled=false.' };
+      }
+      const enabled = coercedEnabled;
       const saved = saveAiInboxConfig({ enabled });
       logActivityEvent({
         actorRole: 'ai',
