@@ -657,6 +657,167 @@ async function createServer() {
     }
   });
 
+  function verifyTelegramWebAppInitData(
+    rawInitData: string,
+    botToken: string
+  ): {
+    ok: true;
+    user: { id: number; first_name?: string; last_name?: string; username?: string };
+    authDate: number;
+  } | { ok: false; error: string } {
+    const cleanInit = String(rawInitData || '').trim();
+    const cleanToken = String(botToken || '').trim();
+    if (!cleanInit || !cleanToken) {
+      return { ok: false, error: 'Missing Telegram Mini App verification data' };
+    }
+    const params = new URLSearchParams(cleanInit);
+    const hashHex = String(params.get('hash') || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(hashHex)) {
+      return { ok: false, error: 'Invalid Telegram Mini App signature' };
+    }
+
+    const pairs: Array<[string, string]> = [];
+    for (const [k, v] of params.entries()) {
+      if (k === 'hash') continue;
+      pairs.push([k, v]);
+    }
+    pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    const dataCheckString = pairs.map(([k, v]) => `${k}=${v}`).join('\n');
+
+    const secretKey = crypto.createHmac('sha256', 'WebAppData').update(cleanToken).digest();
+    const computedHex = crypto
+      .createHmac('sha256', secretKey)
+      .update(dataCheckString)
+      .digest('hex');
+
+    const aBuf = Buffer.from(computedHex, 'hex');
+    const bBuf = Buffer.from(hashHex, 'hex');
+    if (aBuf.length !== bBuf.length || !crypto.timingSafeEqual(aBuf, bBuf)) {
+      return { ok: false, error: 'Invalid Telegram Mini App signature' };
+    }
+
+    const authDate = Number(params.get('auth_date') || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(authDate) || authDate <= 0 || nowSec - authDate > 24 * 60 * 60 || authDate - nowSec > 300) {
+      return { ok: false, error: 'Telegram Mini App session expired. Please reopen from Telegram.' };
+    }
+
+    const userRaw = params.get('user');
+    if (!userRaw) {
+      return { ok: false, error: 'Missing Telegram user payload' };
+    }
+    try {
+      const userObj = JSON.parse(userRaw);
+      const uid = Number(userObj?.id || 0);
+      if (!Number.isSafeInteger(uid) || uid <= 0) {
+        return { ok: false, error: 'Invalid Telegram user ID' };
+      }
+      return {
+        ok: true,
+        user: {
+          id: uid,
+          first_name: typeof userObj.first_name === 'string' ? userObj.first_name : undefined,
+          last_name: typeof userObj.last_name === 'string' ? userObj.last_name : undefined,
+          username: typeof userObj.username === 'string' ? userObj.username : undefined
+        },
+        authDate
+      };
+    } catch {
+      return { ok: false, error: 'Invalid Telegram user payload' };
+    }
+  }
+
+  app.post('/api/auth/telegram-webapp', async (req, res) => {
+    try {
+      if (!verifyCsrf(req)) {
+        res.status(403).json({ ok: false, accessDenied: true, error: 'Invalid request origin' });
+        return;
+      }
+
+      const initData = String(req.body?.initData || '').trim();
+      const botToken = String(process.env.BOT_TOKEN || '').trim();
+      if (!botToken) {
+        res.status(503).json({
+          ok: false,
+          accessDenied: true,
+          error: 'Bot token is not configured on the server.'
+        });
+        return;
+      }
+
+      const verified = verifyTelegramWebAppInitData(initData, botToken);
+      if (!verified.ok) {
+        clearSessionCookie(req, res);
+        res.status(403).json({
+          ok: false,
+          accessDenied: true,
+          error: verified.error
+        });
+        return;
+      }
+
+      const tgUid = verified.user.id;
+      const access = getAdminAccess(tgUid);
+      if (!access.isAdmin) {
+        clearSessionCookie(req, res);
+        res.status(403).json({
+          ok: false,
+          accessDenied: true,
+          telegramUserId: String(tgUid),
+          error: 'Access Denied: Your Telegram account is not an authorized admin.'
+        });
+        return;
+      }
+
+      const adminId = access.adminId || String(tgUid);
+      const tgName =
+        [verified.user.first_name, verified.user.last_name].filter(Boolean).join(' ').trim() ||
+        (verified.user.username ? String(verified.user.username).replace(/^@/, '') : '');
+      const tgUsername = verified.user.username
+        ? `@${String(verified.user.username).replace(/^@/, '')}`
+        : '';
+
+      const existingRow = db
+        .prepare(`SELECT name, username FROM admin_accounts WHERE admin_id = ?`)
+        .get(adminId) as { name?: string; username?: string | null } | undefined;
+
+      const resolvedName = tgName || (existingRow?.name ? String(existingRow.name) : `Admin ${adminId}`);
+      const resolvedUsername =
+        tgUsername || (existingRow?.username ? String(existingRow.username) : '');
+
+      if (existingRow) {
+        db.prepare(
+          `UPDATE admin_accounts SET name = ?, username = COALESCE(?, username), updated_at = datetime('now') WHERE admin_id = ?`
+        ).run(resolvedName, resolvedUsername || null, adminId);
+      }
+
+      const sessionToken = createSessionForAdmin(req, res, adminId, true);
+      logActivityEvent({
+        actorRole: access.isSuper ? 'owner' : 'admin',
+        actorId: adminId,
+        actorName: resolvedName,
+        actionType: 'admin_panel_login',
+        targetType: 'admin_panel',
+        details: `Admin auto-logged in via Telegram Mini App (${resolvedName})`
+      });
+
+      res.json({
+        ok: true,
+        ephemeral: false,
+        sessionToken,
+        admin: {
+          adminId,
+          name: resolvedName,
+          username: resolvedUsername,
+          isSuper: access.isSuper,
+          permissions: access.permissions
+        }
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, accessDenied: true, error: err?.message || 'Telegram login failed' });
+    }
+  });
+
   app.post('/api/auth/logout', (req, res) => {
     try {
       const cookies = parseCookies(req);
@@ -1553,8 +1714,10 @@ async function createServer() {
             res.status(400).json({ error: 'Each instruction item cannot exceed 2000 characters' });
             return;
           }
+          const rawLabel = typeof entry.label === 'string' ? entry.label.trim().slice(0, 80) : '';
           cleanedItems.push({
             id: String(entry.id || '').trim() || crypto.randomBytes(6).toString('hex'),
+            ...(rawLabel ? { label: rawLabel } : {}),
             text: txt,
             enabled: entry.enabled !== false,
             createdAt:
@@ -1637,6 +1800,7 @@ async function createServer() {
       const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
       const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
       const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined;
+      const baseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined;
       const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : true;
 
       if (!['xkiro', 'gemini', 'openai', 'anthropic', 'groq', 'xai'].includes(provider)) {
@@ -1648,6 +1812,7 @@ async function createServer() {
         provider,
         label,
         model,
+        baseUrl,
         apiKey,
         enabled
       });
@@ -1685,6 +1850,7 @@ async function createServer() {
         provider: req.body?.provider ? String(req.body.provider) : existing.provider,
         label: typeof req.body?.label === 'string' ? req.body.label : existing.label,
         model: typeof req.body?.model === 'string' ? req.body.model : existing.model,
+        baseUrl: typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : existing.baseUrl,
         apiKey: typeof req.body?.apiKey === 'string' && req.body.apiKey.trim() ? req.body.apiKey.trim() : undefined,
         enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : existing.enabled
       });
@@ -1766,6 +1932,15 @@ async function createServer() {
         return;
       }
       reorderAiProvidersConfig(orderedIds);
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'ai_provider_updated',
+        targetType: 'ai_provider',
+        details: `Reordered AI fallback priority (${orderedIds.length} providers)`
+      });
       res.json({ ok: true, ...buildAiManagePayload() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to reorder AI providers' });
@@ -1807,7 +1982,8 @@ async function createServer() {
         return;
       }
       const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : true;
-      const { item } = addAiInstructionItem(text, enabled);
+      const label = typeof req.body?.label === 'string' ? req.body.label.trim().slice(0, 80) : '';
+      const { item } = addAiInstructionItem(text, enabled, label || undefined);
       logActivityEvent({
         actionType: 'ai_instruction_updated',
         actorId: (req as any).authAdmin?.adminId,
@@ -1830,7 +2006,7 @@ async function createServer() {
         res.status(400).json({ error: 'Instruction item ID is required' });
         return;
       }
-      const updates: { text?: string; enabled?: boolean } = {};
+      const updates: { text?: string; enabled?: boolean; label?: string } = {};
       if (req.body?.text !== undefined) {
         const cleanText = String(req.body.text ?? '').trim();
         if (!cleanText) {
@@ -1843,11 +2019,14 @@ async function createServer() {
         }
         updates.text = cleanText;
       }
+      if (req.body?.label !== undefined) {
+        updates.label = String(req.body.label ?? '').trim().slice(0, 80);
+      }
       if (typeof req.body?.enabled === 'boolean') {
         updates.enabled = req.body.enabled;
       }
-      if (updates.text === undefined && updates.enabled === undefined) {
-        res.status(400).json({ error: 'Provide text or enabled state to update' });
+      if (updates.text === undefined && updates.enabled === undefined && updates.label === undefined) {
+        res.status(400).json({ error: 'Provide text, label, or enabled state to update' });
         return;
       }
       const { item } = updateAiInstructionItem(id, updates);

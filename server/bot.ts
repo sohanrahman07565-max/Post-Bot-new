@@ -22,6 +22,7 @@ import {
   getAdminAccess,
   getAdminPermissions,
   isAuthorizedAdmin,
+  isSqliteCorruptError,
   getDefaultCategory,
   normKey,
   exactPostMapIndex,
@@ -412,7 +413,7 @@ function getSimilarityGroupSet(emoji: string): Set<string> {
 
 function findOrdinaryEmojiSpans(text: string, existingEntities: any[] = []) {
   const covered = existingEntities
-    .filter((e) => e.type === 'custom_emoji')
+    .filter((e) => e && (e.type === 'custom_emoji' || e.type === 'code' || e.type === 'pre'))
     .map((e) => ({ start: e.offset, end: e.offset + e.length }));
 
   const isCovered = (start: number, end: number) =>
@@ -447,6 +448,15 @@ function getMatchedCandidatesForStandardEmoji(standardEmoji: string): EmojiCandi
     seen.add(item.custom_emoji_id);
     matched.push(item);
   };
+
+  // Prioritize explicit Admin Panel Emoji mapping if present
+  const directBotMap = getBotManualMapping(standardEmoji);
+  if (directBotMap && directBotMap.custom_emoji_id) {
+    pushUnique({
+      custom_emoji_id: String(directBotMap.custom_emoji_id),
+      fallback_emoji: directBotMap.fallback_emoji || directBotMap.standard_emoji || standardEmoji
+    });
+  }
 
   const directPost = exactPostMapIndex.get(norm);
   if (directPost) {
@@ -499,17 +509,27 @@ function getBotManualMapping(standardEmoji: string) {
   ensureEmojiCacheReady();
   const key = normKey(standardEmoji);
   if (!key) return null;
-  return botEmojiMemoryMap.get(key) || null;
+  const direct = botEmojiMemoryMap.get(key);
+  if (direct) return direct;
+  const baseNoTone = key.replace(/[\u{1F3FB}-\u{1F3FF}]/gu, '').trim();
+  if (baseNoTone && baseNoTone !== key) {
+    return botEmojiMemoryMap.get(baseNoTone) || null;
+  }
+  return null;
 }
 
 function getBotManualMappingByKey(key: string) {
-  if (!key) return null;
+  const normalized = normKey(key);
+  if (!normalized) return null;
   return (
     db
       .prepare(
-        `SELECT standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji FROM bot_emoji_mappings WHERE standard_emoji_key = ?`
+        `SELECT standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji
+         FROM bot_emoji_mappings
+         WHERE standard_emoji_key = ?
+            OR REPLACE(REPLACE(standard_emoji, char(65039), ''), char(65038), '') = ?`
       )
-      .get(String(key)) || null
+      .get(normalized, normalized) || null
   );
 }
 
@@ -762,12 +782,56 @@ function transformPostEmojis(
   };
 }
 
-function applyPremiumEmojis(text: string, incomingEntities: any[] = []) {
-  const normalizedDots = String(text || '').replace(/^(\s*)•(\s+)/gm, '$1👉$2');
-  const bolded = toDarkBold(normalizedDots);
+function resolveBotEmojiMapping(standardEmoji: string) {
+  const cleanKey = normKey(standardEmoji);
+  const direct =
+    getBotManualMapping(standardEmoji) ||
+    (cleanKey ? getBotManualMappingByKey(cleanKey) : null) ||
+    (cleanKey ? getBotManualMapping(cleanKey) : null);
+  if (direct?.custom_emoji_id) return direct;
+  return null;
+}
+
+export function applyPremiumEmojis(
+  text: string,
+  incomingEntities: any[] = [],
+  options: { darkBold?: boolean; normalizeBullets?: boolean; parseMode?: string } = {}
+) {
+  const rawInput = String(text || '');
+  if (!rawInput) return { text: rawInput, entities: Array.isArray(incomingEntities) ? incomingEntities : [] };
+
+  const parseModeLower = String(options.parseMode || '').trim().toLowerCase();
+  if (parseModeLower === 'html') {
+    const htmlTokenRegex = /(<tg-emoji\b[^>]*>[\s\S]*?<\/tg-emoji>|<[^>]+>)/gi;
+    const parts = rawInput.split(htmlTokenRegex);
+    const out = parts
+      .map((part) => {
+        if (!part) return '';
+        if (part.startsWith('<') && part.endsWith('>')) return part;
+        EMOJI_SEQUENCE_REGEX.lastIndex = 0;
+        return part.replace(EMOJI_SEQUENCE_REGEX, (emojiMatch) => {
+          const mapped = resolveBotEmojiMapping(emojiMatch);
+          if (!mapped?.custom_emoji_id) return emojiMatch;
+          const surface = mapped.fallback_emoji || emojiMatch;
+          return `<tg-emoji emoji-id="${String(mapped.custom_emoji_id)}">${surface}</tg-emoji>`;
+        });
+      })
+      .join('');
+    return { text: out, entities: Array.isArray(incomingEntities) ? incomingEntities : [] };
+  }
+
   const baseEntities = Array.isArray(incomingEntities) ? incomingEntities.map((e) => ({ ...e })) : [];
-  const spans = findOrdinaryEmojiSpans(bolded, baseEntities);
-  if (!spans.length) return { text: bolded, entities: baseEntities };
+  const shouldTransformText = baseEntities.length === 0;
+  let working = rawInput;
+  if (shouldTransformText && options.normalizeBullets) {
+    working = working.replace(/^(\s*)•(\s+)/gm, '$1👉$2');
+  }
+  if (shouldTransformText && options.darkBold) {
+    working = toDarkBold(working);
+  }
+
+  const spans = findOrdinaryEmojiSpans(working, baseEntities);
+  if (!spans.length) return { text: working, entities: baseEntities };
 
   let output = '';
   let cursor = 0;
@@ -775,13 +839,9 @@ function applyPremiumEmojis(text: string, incomingEntities: any[] = []) {
   const emojiEntities: any[] = [];
 
   for (const sp of spans) {
-    output += bolded.slice(cursor, sp.start);
+    output += working.slice(cursor, sp.start);
     const newStart = output.length;
-    const cleanKey = normKey(sp.emoji);
-    const mapped =
-      getBotManualMapping(sp.emoji) ||
-      (cleanKey ? getBotManualMappingByKey(cleanKey) : null) ||
-      (cleanKey ? getBotManualMapping(cleanKey) : null);
+    const mapped = resolveBotEmojiMapping(sp.emoji);
 
     if (mapped?.custom_emoji_id) {
       const surface = mapped.fallback_emoji || sp.emoji;
@@ -799,7 +859,7 @@ function applyPremiumEmojis(text: string, incomingEntities: any[] = []) {
     }
     cursor = sp.end;
   }
-  output += bolded.slice(cursor);
+  output += working.slice(cursor);
 
   const mapStart = (origPos: number) => {
     let delta = 0;
@@ -833,7 +893,10 @@ function applyPremiumEmojis(text: string, incomingEntities: any[] = []) {
 }
 
 function renderBotText(text: string, incomingEntities: any[] = []) {
-  return applyPremiumEmojis(text, incomingEntities);
+  return applyPremiumEmojis(text, incomingEntities, {
+    darkBold: incomingEntities.length === 0,
+    normalizeBullets: true
+  });
 }
 
 async function importEmojisFromMessage(ctx: any, msg: any) {
@@ -1329,18 +1392,22 @@ async function verifyBotAdminInChat(ctx: any, chatId: string) {
 }
 
 function buildFinalPostContent(draft: any) {
-  const text = draft.rendered_text || draft.raw_text || '';
-  const entities = Array.isArray(draft.rendered_text ? draft.rendered_entities : draft.raw_entities)
+  const rawText = draft.rendered_text || draft.raw_text || '';
+  const rawEntities = Array.isArray(draft.rendered_text ? draft.rendered_entities : draft.raw_entities)
     ? [...(draft.rendered_text ? draft.rendered_entities : draft.raw_entities)]
     : [];
+
+  const converted = rawText
+    ? applyPremiumEmojis(rawText, rawEntities, { darkBold: false, normalizeBullets: false })
+    : { text: rawText, entities: rawEntities };
 
   const layoutPerRow = (draft.btn_draft && draft.btn_draft.layout_per_row) || null;
   const customRows = buildCustomButtonsInlineRows(draft.custom_buttons || [], layoutPerRow);
   const replyMarkup = customRows.length > 0 ? { inline_keyboard: customRows } : undefined;
 
   return {
-    text,
-    entities,
+    text: converted.text,
+    entities: converted.entities,
     replyMarkup
   };
 }
@@ -2837,26 +2904,86 @@ const DL_DNS_CACHE = new Map<string, { ok: boolean; exp: number }>();
 fs.mkdirSync(DL_DIR, { recursive: true });
 fs.mkdirSync(path.dirname(DL_CACHE_DB), { recursive: true });
 
-export const dlRawCacheDb = new DatabaseSync(DL_CACHE_DB);
-dlRawCacheDb.exec(`
-  CREATE TABLE IF NOT EXISTS cache (
-    cache_key TEXT PRIMARY KEY,
-    kind TEXT,
-    file_id TEXT
-  )
-`);
+function initDlCacheDb(targetDb: InstanceType<typeof DatabaseSync>) {
+  targetDb.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
+    CREATE TABLE IF NOT EXISTS cache (
+      cache_key TEXT PRIMARY KEY,
+      kind TEXT,
+      file_id TEXT
+    );
+  `);
+}
+
+function recoverDlCacheDb(err?: unknown) {
+  try {
+    dlRawCacheDb.close();
+  } catch {}
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  for (const suffix of ['', '-wal', '-shm']) {
+    const src = `${DL_CACHE_DB}${suffix}`;
+    const dst = `${DL_CACHE_DB}${suffix}.corrupt.${stamp}.bak`;
+    try {
+      if (fs.existsSync(src)) fs.renameSync(src, dst);
+    } catch {
+      try {
+        if (fs.existsSync(src)) fs.unlinkSync(src);
+      } catch {}
+    }
+  }
+  dlRawCacheDb = new DatabaseSync(DL_CACHE_DB);
+  initDlCacheDb(dlRawCacheDb);
+  console.warn(`[DL CACHE RECOVERY] Recreated cache DB after corruption: ${(err as any)?.message || ''}`);
+}
+
+export let dlRawCacheDb!: InstanceType<typeof DatabaseSync>;
+try {
+  dlRawCacheDb = new DatabaseSync(DL_CACHE_DB);
+  initDlCacheDb(dlRawCacheDb);
+  const qc = dlRawCacheDb.prepare('PRAGMA quick_check').all() as Array<{ quick_check?: string }>;
+  if (String(qc?.[0]?.quick_check || '').toLowerCase() !== 'ok') {
+    throw new Error('database disk image is malformed');
+  }
+} catch (err) {
+  if (isSqliteCorruptError(err)) {
+    recoverDlCacheDb(err);
+  } else {
+    throw err;
+  }
+}
 
 function dlCacheGet(cacheKey: string): [string, string] | null {
-  const row = dlRawCacheDb
-    .prepare('SELECT kind, file_id FROM cache WHERE cache_key = ?')
-    .get(String(cacheKey)) as { kind: string; file_id: string } | undefined;
-  return row ? [row.kind, row.file_id] : null;
+  try {
+    const row = dlRawCacheDb
+      .prepare('SELECT kind, file_id FROM cache WHERE cache_key = ?')
+      .get(String(cacheKey)) as { kind: string; file_id: string } | undefined;
+    return row ? [row.kind, row.file_id] : null;
+  } catch (err) {
+    if (isSqliteCorruptError(err)) {
+      recoverDlCacheDb(err);
+      return null;
+    }
+    throw err;
+  }
 }
 
 function dlCachePut(cacheKey: string, kind: string, fileId: string) {
-  dlRawCacheDb
-    .prepare('INSERT OR REPLACE INTO cache (cache_key, kind, file_id) VALUES (?, ?, ?)')
-    .run(String(cacheKey), String(kind), String(fileId));
+  try {
+    dlRawCacheDb
+      .prepare('INSERT OR REPLACE INTO cache (cache_key, kind, file_id) VALUES (?, ?, ?)')
+      .run(String(cacheKey), String(kind), String(fileId));
+  } catch (err) {
+    if (isSqliteCorruptError(err)) {
+      recoverDlCacheDb(err);
+      try {
+        dlRawCacheDb
+          .prepare('INSERT OR REPLACE INTO cache (cache_key, kind, file_id) VALUES (?, ?, ?)')
+          .run(String(cacheKey), String(kind), String(fileId));
+      } catch {}
+    }
+  }
 }
 
 const dlPending = new Map<string, any>();
@@ -5720,8 +5847,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
     const lines = items.map((it, idx) => {
       const icon = it.enabled ? '✅' : '⏸️';
+      const prefix = it.label ? `[${it.label}] ` : '';
       const txt = it.text.length > 180 ? `${it.text.slice(0, 177)}...` : it.text;
-      return `${idx + 1}. ${icon} ${txt}`;
+      return `${idx + 1}. ${icon} ${prefix}${txt}`;
     });
     const joined = lines.join('\n');
     return joined.length > maxLen ? `${joined.slice(0, maxLen - 3)}...` : joined;
@@ -6303,32 +6431,50 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
     },
     {
+      name: 'list_ai_instructions',
+      description:
+        'List all saved AI Instruction / AI Prompt rules (shared with More -> AI Management -> Instructions / AI Prompt) with ruleNumber, id, optional label, enabled state, and prompt text.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          includeDisabled: {
+            type: Type.BOOLEAN,
+            description: 'Include paused/disabled prompt rules (default true).'
+          }
+        }
+      }
+    },
+    {
       name: 'update_ai_instruction',
       description:
-        'Manage the saved Unified AI Instruction rules (shared with More -> AI Management & Inbox AI). Supports adding a new separate rule/memory note (mode="add", default when adding instruction), editing a rule (mode="edit"), toggling a rule ON/OFF (mode="toggle"), deleting a rule (mode="delete"), replacing all rules (mode="replace"), clearing all rules (mode="clear"), or resetting to default (resetToDefault=true). ONLY call when explicitly instructed by the admin.',
+        'Manage the saved Unified AI Instruction / AI Prompt rules (shared with More -> AI Management & Inbox AI). Supports adding a new separate prompt rule with optional label/title (mode="add", default when adding instruction), editing a rule text/label (mode="edit"), toggling a rule ON/OFF (mode="toggle"), deleting a rule (mode="delete"), replacing all rules (mode="replace"), clearing all rules (mode="clear"), or resetting to default (resetToDefault=true). ONLY call when explicitly instructed by the admin.',
       parameters: {
         type: Type.OBJECT,
         properties: {
           mode: {
             type: Type.STRING,
             description:
-              'Action mode: "add" (append new rule/note without removing existing rules), "edit" (modify rule by ruleNumber or ruleId), "toggle" (enable/disable rule), "delete" (remove one rule), "replace" (overwrite all rules with one), "clear" (remove all rules), or "reset". Defaults to "add" when instruction is given.'
+              'Action mode: "add" (append new prompt rule without removing existing rules), "edit" (modify rule by ruleNumber, ruleId, or label), "toggle" (enable/disable rule), "delete" (remove one rule), "replace" (overwrite all rules with one), "clear" (remove all rules), or "reset". Defaults to "add" when instruction is given.'
           },
           instruction: {
             type: Type.STRING,
-            description: 'Instruction/rule text to add, edit, or replace with.'
+            description: 'AI prompt / instruction text to add, edit, or replace with.'
+          },
+          label: {
+            type: Type.STRING,
+            description: 'Optional short label/title for the AI prompt rule (max 80 chars).'
           },
           ruleNumber: {
             type: Type.INTEGER,
-            description: '1-based index of the rule from get_ai_config for edit/toggle/delete.'
+            description: '1-based index of the rule from list_ai_instructions / get_ai_config for edit/toggle/delete.'
           },
           ruleId: {
             type: Type.STRING,
-            description: 'ID of the rule from get_ai_config for edit/toggle/delete.'
+            description: 'ID of the rule from list_ai_instructions / get_ai_config for edit/toggle/delete.'
           },
           enabled: {
             type: Type.BOOLEAN,
-            description: 'Enable/disable boolean used when mode="toggle" (or adding rule).'
+            description: 'Enable/disable boolean used when mode="toggle" (or adding/editing rule).'
           },
           fallbackMessage: {
             type: Type.STRING,
@@ -6771,7 +6917,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     {
       name: 'broadcast_message',
       description:
-        'Broadcast a message to bot users with flexible target selection ("all" active users excluding banned, or "selected" users filtered by user IDs, usernames, query, or exclusions), with optional inline URL button or copy button. STRICTLY restricted to authorized admins. ONLY call when the admin explicitly instructs a broadcast.',
+        'Broadcast a message (alias: broadcastMessage) to bot users with flexible target selection ("all" active users excluding banned, or "selected" users filtered by user IDs, usernames, names, recent joins/activity, or excludeUserIds), with optional inline URL or copy button. STRICTLY restricted to authorized admins. ONLY call when the admin explicitly instructs a broadcast.',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -6788,17 +6934,38 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             items: { type: Type.STRING },
             description: 'Optional array of specific user IDs or usernames to target when targetMode="selected".'
           },
+          excludeUserIds: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Optional array of user IDs or usernames to exclude from the broadcast.'
+          },
           queryFilter: {
             type: Type.STRING,
             description: 'Optional search filter matching name, username, or user ID when selecting users.'
           },
+          recentHours: {
+            type: Type.INTEGER,
+            description: 'Optional filter for users joined/active within the last N hours (1 to 168).'
+          },
+          recentDays: {
+            type: Type.INTEGER,
+            description: 'Optional filter for users joined/active within the last N days (1 to 30).'
+          },
+          buttonType: {
+            type: Type.STRING,
+            description: 'Optional inline button type: "url" (default when buttonUrl provided) or "copy" (when buttonCopyText provided).'
+          },
           buttonText: {
             type: Type.STRING,
-            description: 'Optional inline URL button label.'
+            description: 'Optional inline button label.'
           },
           buttonUrl: {
             type: Type.STRING,
-            description: 'Optional valid HTTP/HTTPS URL for the inline button.'
+            description: 'Optional valid HTTP/HTTPS/tg:// URL when using a URL button.'
+          },
+          buttonCopyText: {
+            type: Type.STRING,
+            description: 'Optional text to copy when using a copy button.'
           }
         },
         required: ['text']
@@ -6853,6 +7020,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           actorRole: {
             type: Type.STRING,
             description: 'Optional actor role filter: "admin", "ai", "owner", or "system".'
+          },
+          actionType: {
+            type: Type.STRING,
+            description: 'Optional action type filter (e.g., "ap_config_updated", "post_published", "emoji_updated").'
+          },
+          hoursBack: {
+            type: Type.INTEGER,
+            description: 'Optional lookback window in hours (1 to 168).'
           },
           daysBack: {
             type: Type.INTEGER,
@@ -6972,7 +7147,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return false;
   }
 
-  async function executeAdminAiTool(ctx: any, userId: number, name: string, args: any): Promise<any> {
+  async function executeAdminAiTool(
+    ctx: any,
+    userId: number,
+    name: string,
+    args: any,
+    onActivity?: (event: AiActivityEvent) => void
+  ): Promise<any> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
       return { ok: false, error: 'Unauthorized: strictly restricted to authorized bot admins.' };
@@ -6996,6 +7177,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       list_bot_templates: ['templates', 'admins'],
       update_bot_template: ['templates', 'admins'],
       get_ai_config: 'admins',
+      list_ai_instructions: 'admins',
       set_inbox_ai_enabled: 'admins',
       set_owner_presence: 'admins',
       update_ai_instruction: 'admins',
@@ -7421,11 +7603,34 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
               instructionItems: items.map((it, idx) => ({
                 ruleNumber: idx + 1,
                 id: it.id,
+                ...(it.label ? { label: it.label } : {}),
                 enabled: it.enabled,
                 text: it.text
               })),
               savedInstruction: composeAiInstructions(items, true)
             })
+      };
+    }
+
+    if (name === 'list_ai_instructions') {
+      const cfg = readAiInboxConfig();
+      const includeDisabled = !(args && args.includeDisabled === false);
+      const allItems = cfg.instructionItems || [];
+      const mapped = allItems
+        .map((it, idx) => ({
+          ruleNumber: idx + 1,
+          id: it.id,
+          ...(it.label ? { label: it.label } : {}),
+          enabled: it.enabled,
+          text: it.text
+        }))
+        .filter((it) => includeDisabled || it.enabled);
+      return {
+        ok: true,
+        activeCount: allItems.filter((it) => it && it.enabled).length,
+        totalCount: allItems.length,
+        prompts: mapped,
+        instructionItems: mapped
       };
     }
 
@@ -7503,15 +7708,27 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         };
       }
 
+      const cleanRuleLabel =
+        args && typeof (args.label ?? args.title) === 'string'
+          ? String(args.label ?? args.title).trim().slice(0, 80)
+          : undefined;
+
       const resolveRuleId = (): string => {
         if (args && typeof args.ruleId === 'string' && args.ruleId.trim()) {
           return args.ruleId.trim();
         }
         const num = Number(args && args.ruleNumber);
+        const cur = readAiInboxConfig();
         if (Number.isInteger(num) && num >= 1) {
-          const cur = readAiInboxConfig();
           const target = cur.instructionItems[num - 1];
           if (target) return target.id;
+        }
+        if (cleanRuleLabel) {
+          const needle = cleanRuleLabel.toLowerCase();
+          const byLabel = cur.instructionItems.find(
+            (it) => it.label && it.label.trim().toLowerCase() === needle
+          );
+          if (byLabel) return byLabel.id;
         }
         return '';
       };
@@ -7519,7 +7736,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (modeRaw === 'delete') {
         const id = resolveRuleId();
         if (!id) {
-          return { ok: false, error: 'Provide a valid ruleNumber or ruleId to delete.' };
+          return { ok: false, error: 'Provide a valid ruleNumber, ruleId, or label to delete.' };
         }
         const res = deleteAiInstructionItem(id);
         if (res.deleted) {
@@ -7543,7 +7760,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (modeRaw === 'toggle') {
         const id = resolveRuleId();
         if (!id) {
-          return { ok: false, error: 'Provide a valid ruleNumber or ruleId to toggle.' };
+          return { ok: false, error: 'Provide a valid ruleNumber, ruleId, or label to toggle.' };
         }
         const cur = readAiInboxConfig();
         const found = cur.instructionItems.find((it) => it.id === id);
@@ -7573,11 +7790,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (modeRaw === 'edit') {
         const id = resolveRuleId();
         const txt = String((args && args.instruction) || '').trim().slice(0, 2000);
-        if (!id || !txt) {
-          return { ok: false, error: 'Provide ruleNumber/ruleId and non-empty instruction text.' };
+        if (!id || (!txt && cleanRuleLabel === undefined && typeof (args && args.enabled) !== 'boolean')) {
+          return { ok: false, error: 'Provide ruleNumber/ruleId and updated instruction text or label.' };
         }
         const res = updateAiInstructionItem(id, {
-          text: txt,
+          ...(txt ? { text: txt } : {}),
+          ...(cleanRuleLabel !== undefined ? { label: cleanRuleLabel } : {}),
           ...(args && typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {})
         });
         if (!res.item) {
@@ -7632,7 +7850,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (instrText) {
         const { config, item } = addAiInstructionItem(
           instrText,
-          args && typeof args.enabled === 'boolean' ? args.enabled : true
+          args && typeof args.enabled === 'boolean' ? args.enabled : true,
+          cleanRuleLabel
         );
         const finalCfg = fb ? saveAiInboxConfig({ fallbackMessage: fb }) : config;
         logActivityEvent({
@@ -7641,7 +7860,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           actorRole: 'ai',
           targetId: item.id,
           targetType: 'ai_config',
-          details: `Added AI instruction rule via /ai Agent: ${instrText.slice(0, 80)}`
+          details: `Added AI instruction rule via /ai Agent: ${(cleanRuleLabel ? `[${cleanRuleLabel}] ` : '') + instrText.slice(0, 80)}`
         });
         return {
           ok: true,
@@ -7921,6 +8140,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         .run(key);
       if (delRes.changes > 0) {
         invalidateEmojiCache();
+        rebuildEmojiMemoryCache();
+        logActivityEvent({
+          actionType: 'emoji_deleted',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actorRole: 'ai',
+          targetId: emoji,
+          targetType: 'bot_emoji',
+          details: `Removed bot emoji mapping for ${emoji} via /ai Agent`
+        });
       }
       return { ok: delRes.changes > 0, removedCount: Number(delRes.changes || 0), standardEmoji: emoji };
     }
@@ -8015,6 +8244,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         used_combinations: [transformed.combinationKey],
         custom_buttons: validButtons,
         btn_draft: {}
+      });
+      logActivityEvent({
+        actionType: 'post_draft_created',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actorRole: 'ai',
+        targetType: 'post_draft',
+        details: `Prepared post draft via /ai Agent (${validButtons.length} button(s)): "${postText.slice(0, 80)}"`
       });
       return {
         ok: true,
@@ -8320,6 +8557,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         (opts) => ctx.telegram.sendMessage(rawChat, rendered.text, opts),
         rendered.entities.length ? { entities: rendered.entities } : {}
       );
+      logActivityEvent({
+        actionType: 'message_sent',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actorRole: 'ai',
+        targetType: 'chat',
+        targetId: rawChat,
+        details: `Sent message to ${rawChat} via /ai Agent: "${text.slice(0, 80)}"`
+      });
       return {
         ok: true,
         chatId: rawChat,
@@ -8327,7 +8573,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       };
     }
 
-    if (name === 'broadcast_message') {
+    if (name === 'broadcast_message' || name === 'broadcastMessage') {
       const text = String((args && args.text) || '').trim();
       if (!text) {
         return { ok: false, error: 'Provide non-empty broadcast message text.' };
@@ -8336,43 +8582,90 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const selectedUserIds = Array.isArray(args && args.selectedUserIds)
         ? args.selectedUserIds.map((id: any) => String(id).trim()).filter(Boolean)
         : [];
+      const excludeSet = new Set(
+        (Array.isArray(args && args.excludeUserIds) ? args.excludeUserIds : [])
+          .map((id: any) => String(id).trim().toLowerCase().replace(/^@/, ''))
+          .filter(Boolean)
+      );
       const queryFilter = String((args && args.queryFilter) || '').trim().toLowerCase();
-      const buttonText = String((args && args.buttonText) || '').trim();
+      const recentHours =
+        args && Number.isFinite(Number(args.recentHours)) && Number(args.recentHours) > 0
+          ? Math.min(720, Math.round(Number(args.recentHours)))
+          : 0;
+      const recentDays =
+        args && Number.isFinite(Number(args.recentDays)) && Number(args.recentDays) > 0
+          ? Math.min(30, Math.round(Number(args.recentDays)))
+          : 0;
+      const buttonTypeRaw = String((args && args.buttonType) || '').trim().toLowerCase();
+      const buttonText = String((args && args.buttonText) || '').trim().slice(0, 64);
       const buttonUrl = String((args && args.buttonUrl) || '').trim();
+      const buttonCopyText = String((args && args.buttonCopyText) || '').trim().slice(0, 256);
 
-      let targetUsers: any[] = [];
+      const whereClauses: string[] = ['COALESCE(u.banned, 0) = 0'];
+      const sqlParams: any[] = [];
+
       if (targetMode === 'selected' && selectedUserIds.length > 0) {
-        const placeholders = selectedUserIds.map(() => '?').join(',');
-        targetUsers = db
-          .prepare(
-            `SELECT user_id, first_name, username FROM bot_users WHERE (user_id IN (${placeholders}) OR username IN (${placeholders})) AND COALESCE(banned, 0) = 0`
-          )
-          .all(...selectedUserIds, ...selectedUserIds);
-      } else if (targetMode === 'selected' && queryFilter) {
-        targetUsers = db
-          .prepare(
-            `SELECT user_id, first_name, username FROM bot_users WHERE (CAST(user_id AS TEXT) LIKE ? OR LOWER(COALESCE(first_name, '')) LIKE ? OR LOWER(COALESCE(username, '')) LIKE ?) AND COALESCE(banned, 0) = 0`
-          )
-          .all(`%${queryFilter}%`, `%${queryFilter}%`, `%${queryFilter}%`);
-      } else {
-        targetUsers = db
-          .prepare(`SELECT user_id, first_name, username FROM bot_users WHERE COALESCE(banned, 0) = 0`)
-          .all();
+        const normalizedTargets = selectedUserIds.flatMap((v: string) => {
+          const clean = v.replace(/^@/, '');
+          return [v, clean, `@${clean}`];
+        });
+        const uniqueTargets = Array.from(new Set(normalizedTargets));
+        const placeholders = uniqueTargets.map(() => '?').join(',');
+        whereClauses.push(
+          `(CAST(u.user_id AS TEXT) IN (${placeholders}) OR LOWER(COALESCE(u.username, '')) IN (${uniqueTargets.map(() => 'LOWER(?)').join(',')}))`
+        );
+        sqlParams.push(...uniqueTargets, ...uniqueTargets);
       }
+
+      if (queryFilter) {
+        whereClauses.push(
+          `(CAST(u.user_id AS TEXT) LIKE ? OR LOWER(COALESCE(u.name, '')) LIKE ? OR LOWER(COALESCE(u.username, '')) LIKE ?)`
+        );
+        sqlParams.push(`%${queryFilter}%`, `%${queryFilter}%`, `%${queryFilter}%`);
+      }
+
+      if (recentHours > 0 || recentDays > 0) {
+        const windowSpec = recentHours > 0 ? `-${recentHours} hours` : `-${recentDays} days`;
+        whereClauses.push(
+          `(datetime(u.last_seen) >= datetime('now', ?) OR EXISTS (SELECT 1 FROM activity_logs a WHERE a.action_type = 'user_joined' AND a.actor_id = CAST(u.user_id AS TEXT) AND datetime(a.created_at) >= datetime('now', ?)))`
+        );
+        sqlParams.push(windowSpec, windowSpec);
+      }
+
+      const rawMatchedUsers = db
+        .prepare(`SELECT u.user_id, u.name, u.username FROM bot_users u WHERE ${whereClauses.join(' AND ')}`)
+        .all(...sqlParams) as any[];
+
+      const targetUsers = rawMatchedUsers.filter((u) => {
+        if (excludeSet.size === 0) return true;
+        const uidStr = String(u.user_id || '').toLowerCase();
+        const unameStr = String(u.username || '').toLowerCase().replace(/^@/, '');
+        return !excludeSet.has(uidStr) && (!unameStr || !excludeSet.has(unameStr));
+      });
 
       if (targetUsers.length === 0) {
         return { ok: false, error: 'No active non-banned users found matching the broadcast targets.' };
       }
+
+      onActivity?.({
+        phase: 'working',
+        toolName: 'broadcast_message',
+        detail: `Broadcasting to ${targetUsers.length} user(s)`
+      });
 
       const rendered = renderBotText(text.slice(0, 4000));
       const extraOpts: any = {};
       if (rendered.entities.length > 0) {
         extraOpts.entities = rendered.entities;
       }
-      if (buttonText && buttonUrl) {
-        if (/^https?:\/\//i.test(buttonUrl) || /^tg:\/\//i.test(buttonUrl)) {
+      if (buttonText) {
+        if ((buttonTypeRaw === 'copy' || (!buttonUrl && buttonCopyText)) && buttonCopyText) {
           extraOpts.reply_markup = {
-            inline_keyboard: [[{ text: buttonText, url: buttonUrl }]]
+            inline_keyboard: [[applyMappedEmojiToButton({ text: buttonText, type: 'copy', copy_text: buttonCopyText, style: 'primary' })]]
+          };
+        } else if (buttonUrl && (/^https?:\/\//i.test(buttonUrl) || /^tg:\/\//i.test(buttonUrl))) {
+          extraOpts.reply_markup = {
+            inline_keyboard: [[applyMappedEmojiToButton({ text: buttonText, url: buttonUrl, style: 'success' })]]
           };
         }
       }
@@ -8381,7 +8674,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       let failedCount = 0;
       const failedSamples: string[] = [];
 
-      for (const u of targetUsers) {
+      for (let i = 0; i < targetUsers.length; i++) {
+        const u = targetUsers[i];
         const uId = Number(u.user_id);
         if (!uId) continue;
         try {
@@ -8390,7 +8684,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             extraOpts
           );
           deliveredCount++;
-          // Light pacing to respect Telegram rate limits (approx 30 msgs/sec)
+          if ((i + 1) % 20 === 0) {
+            onActivity?.({
+              phase: 'working',
+              toolName: 'broadcast_message',
+              detail: `Broadcasting (${i + 1}/${targetUsers.length})`
+            });
+          }
+          // Light pacing to respect Telegram rate limits (approx 25 msgs/sec)
           await new Promise((r) => setTimeout(r, 40));
         } catch (err: any) {
           failedCount++;
@@ -8400,14 +8701,24 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
       }
 
+      onActivity?.({ phase: 'writing', detail: 'Summarizing broadcast' });
+
       const actorName = getUserDisplayName(ctx.from);
       logActivityEvent({
-        actorRole: 'admin',
+        actorRole: 'ai',
         actorId: String(userId),
         actorName,
         actionType: 'broadcast_sent',
         targetType: 'bot_users',
-        details: `Broadcast sent to ${deliveredCount}/${targetUsers.length} users (${failedCount} failed)${buttonUrl ? ` with button "${buttonText}"` : ''}`
+        details: `Broadcast sent via /ai Agent (${actorName}, mode=${targetMode}) to ${deliveredCount}/${targetUsers.length} users (${failedCount} failed)${buttonText ? ` with button "${buttonText}"` : ''}`,
+        metadata: {
+          targetMode,
+          totalTargeted: targetUsers.length,
+          deliveredCount,
+          failedCount,
+          excludedCount: rawMatchedUsers.length - targetUsers.length,
+          hasButton: Boolean(extraOpts.reply_markup)
+        }
       });
 
       return {
@@ -8416,6 +8727,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         totalTargeted: targetUsers.length,
         deliveredCount,
         failedCount,
+        excludedCount: rawMatchedUsers.length - targetUsers.length,
         failedSamples: failedSamples.length > 0 ? failedSamples : undefined
       };
     }
@@ -8423,44 +8735,46 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (name === 'read_bot_config') {
       const key = String((args && args.key) || '').trim();
       if (key) {
-        const row = db.prepare(`SELECT key, value, category, updated_at FROM bot_settings WHERE key = ?`).get(key);
-        return { ok: true, found: Boolean(row), item: row || null };
+        const item = getBotSetting(key);
+        return { ok: true, found: Boolean(item), item: item || null };
       }
-      const rows = db.prepare(`SELECT key, value, category, updated_at FROM bot_settings ORDER BY updated_at DESC LIMIT 50`).all();
-      return { ok: true, totalCount: rows.length, items: rows };
+      const items = listBotSettings(undefined, 50);
+      return { ok: true, totalCount: items.length, items };
     }
 
     if (name === 'patch_bot_config') {
       const key = String((args && args.key) || '').trim();
-      const value = String((args && args.value) || '').trim();
-      const category = String((args && args.category) || 'general').trim();
+      const value = String(args && args.value !== undefined ? args.value : '').trim();
+      const category = String((args && args.category) || 'general').trim() || 'general';
       if (!key) {
         return { ok: false, error: 'Provide key and value to patch bot configuration.' };
       }
-      db.prepare(
-        `INSERT OR REPLACE INTO bot_settings (key, value, category, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)`
-      ).run(key, value, category);
+      const item = setBotSetting(key, value, category, userId);
 
       logActivityEvent({
-        actorRole: 'admin',
+        actorRole: 'ai',
         actorId: String(userId),
         actorName: getUserDisplayName(ctx.from),
-        actionType: 'bot_setting_updated',
-        targetType: 'bot_settings',
+        actionType: 'config_updated',
+        targetType: 'bot_setting',
         targetId: key,
         details: `Patched config key "${key}" in category "${category}" via /ai Agent`
       });
 
-      return { ok: true, key, value, category };
+      return { ok: true, key: item.key, value: item.value, category: item.category };
     }
     if (name === 'search_activity_logs' || name === 'recall_history') {
       const query = args && typeof args.query === 'string' ? args.query : undefined;
+      const actionType = args && typeof args.actionType === 'string' ? args.actionType : undefined;
       const actorRole = args && typeof args.actorRole === 'string' ? args.actorRole : undefined;
+      const hoursBack = args && args.hoursBack !== undefined ? Number(args.hoursBack) : undefined;
       const daysBack = args && args.daysBack !== undefined ? Number(args.daysBack) : 7;
       const limit = args && args.limit !== undefined ? Number(args.limit) : 40;
       const res = searchActivityLogs({
         query,
+        actionType,
         actorRole,
+        hoursBack,
         daysBack,
         limit
       });
@@ -8627,10 +8941,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         const targetPhase = desiredPhase;
         if (!targetPhase || currentPhase === targetPhase) return;
 
-        const statusText = formatAiActivityLabel(targetPhase);
+        const rawStatusText = formatAiActivityLabel(targetPhase);
+        const renderedStatus = renderBotText(rawStatusText);
         if (!statusMsgId) {
           try {
-            const sent = await ctx.telegram.sendMessage(chatId, statusText);
+            const sent = await ctx.telegram.sendMessage(
+              chatId,
+              renderedStatus.text,
+              renderedStatus.entities.length ? { entities: renderedStatus.entities } : undefined
+            );
             if (sent && sent.message_id) {
               statusMsgId = sent.message_id;
               currentPhase = targetPhase;
@@ -8645,7 +8964,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
 
         try {
-          await ctx.telegram.editMessageText(chatId, statusMsgId, undefined, statusText);
+          await ctx.telegram.editMessageText(
+            chatId,
+            statusMsgId,
+            undefined,
+            renderedStatus.text,
+            renderedStatus.entities.length ? { entities: renderedStatus.entities } : undefined
+          );
           currentPhase = targetPhase;
         } catch (err: any) {
           const msg = String(err?.description || err?.message || '').toLowerCase();
@@ -8724,7 +9049,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       userPrompt: cleanPrompt,
       audioInput,
       toolDeclarations: aiAgentToolDeclarations,
-      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args),
+      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args, onActivity),
       onActivity
     });
 
@@ -9091,17 +9416,23 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           });
         }
 
+        const renderedInboxReply = applyPremiumEmojis(replyText, [], {
+          darkBold: false,
+          normalizeBullets: true
+        });
         try {
           await ctx.telegram.callApi('sendMessage', {
             chat_id: chatId,
-            text: replyText,
+            text: renderedInboxReply.text,
+            ...(renderedInboxReply.entities.length ? { entities: renderedInboxReply.entities } : {}),
             business_connection_id: businessConnectionId,
             ...(bMsg.message_id ? { reply_parameters: { message_id: bMsg.message_id } } : {})
           });
         } catch {
           await ctx.telegram.callApi('sendMessage', {
             chat_id: chatId,
-            text: replyText,
+            text: renderedInboxReply.text,
+            ...(renderedInboxReply.entities.length ? { entities: renderedInboxReply.entities } : {}),
             business_connection_id: businessConnectionId
           });
         }
@@ -9267,17 +9598,49 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       });
     } else if (/^reset$/i.test(rawArgs)) {
       resetAiInstructionItems();
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'ai_instruction_updated',
+        targetType: 'ai_config',
+        details: 'Reset AI instructions to default via /aiinbox command'
+      });
     } else if (/^clear$/i.test(rawArgs)) {
       clearAiInstructionItems();
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'ai_instruction_updated',
+        targetType: 'ai_config',
+        details: 'Cleared all AI instructions via /aiinbox command'
+      });
     } else if (/^add\s+/i.test(rawArgs)) {
       const ruleText = rawArgs.replace(/^add\s+/i, '').trim();
       if (ruleText) {
         addAiInstructionItem(ruleText, true);
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'ai_instruction_updated',
+          targetType: 'ai_config',
+          details: `Added AI instruction rule via /aiinbox command: "${ruleText.slice(0, 80)}"`
+        });
       }
     } else if (/^prompt\s+/i.test(rawArgs)) {
       const customPrompt = rawArgs.replace(/^prompt\s+/i, '').trim();
       if (customPrompt) {
         saveAiInboxConfig({ instructions: customPrompt });
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'ai_instruction_updated',
+          targetType: 'ai_config',
+          details: `Replaced AI instructions via /aiinbox command`
+        });
       }
     }
 
@@ -9468,25 +9831,35 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const primaryMarkup = buildApMarkup(useMiniApp);
 
+    const renderedAp = applyPremiumEmojis(cfg.message, cfg.entities || [], {
+      darkBold: false,
+      normalizeBullets: false
+    });
     let sent: any;
     try {
       sent = await sendWithStyleFallback(
-        (opts) => ctx.telegram.sendMessage(chatId, cfg.message, opts),
+        (opts) => ctx.telegram.sendMessage(chatId, renderedAp.text, opts),
         {
-          entities: cfg.entities && cfg.entities.length ? cfg.entities : undefined,
+          entities: renderedAp.entities && renderedAp.entities.length ? renderedAp.entities : undefined,
           ...primaryMarkup
         }
       );
     } catch {
       try {
         sent = await sendWithStyleFallback(
-          (opts) => ctx.telegram.sendMessage(chatId, cfg.message, opts),
-          primaryMarkup
+          (opts) => ctx.telegram.sendMessage(chatId, renderedAp.text, opts),
+          {
+            ...(renderedAp.entities && renderedAp.entities.length ? { entities: renderedAp.entities } : {}),
+            ...primaryMarkup
+          }
         );
       } catch {
         sent = await sendWithStyleFallback(
-          (opts) => ctx.telegram.sendMessage(chatId, cfg.message, opts),
-          buildApMarkup(false)
+          (opts) => ctx.telegram.sendMessage(chatId, renderedAp.text, opts),
+          {
+            ...(renderedAp.entities && renderedAp.entities.length ? { entities: renderedAp.entities } : {}),
+            ...buildApMarkup(false)
+          }
         );
       }
     }
@@ -9584,7 +9957,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     } else {
       const key = normKey(parts[0]);
       const delRes = db.prepare(`DELETE FROM bot_emoji_mappings WHERE standard_emoji_key = ?`).run(key);
-      invalidateEmojiCache();
+      if (delRes.changes > 0) {
+        invalidateEmojiCache();
+        rebuildEmojiMemoryCache();
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'emoji_deleted',
+          targetType: 'bot_emoji',
+          targetId: parts[0],
+          details: `Deleted bot emoji mapping ${parts[0]} via /delemoji`
+        });
+      }
       res = await sendPanelMessage(
         ctx,
         userId,
@@ -9690,6 +10075,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         )
         .run(String(c), String(c), String(c));
       totalChanges += Number(delRes.changes || 0);
+    }
+
+    if (totalChanges > 0) {
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'force_sub_removed',
+        targetType: 'force_sub',
+        targetId: targetRaw,
+        details: `Disconnected Force Sub entry ${targetRaw} via /disconnect`
+      });
     }
 
     const res = await sendPanelMessage(
@@ -9866,6 +10263,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (data === 'aiinbox:reset_prompt') {
         clearAllAiSetupInputs(userId);
         resetAiInstructionItems();
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'ai_instruction_updated',
+          targetType: 'ai_config',
+          details: 'Reset AI instructions to default from /aiinbox panel'
+        });
         const panel = buildAiInboxPanelData();
         return sendApSetupMessage(ctx, cbChatId, panel.text, panel.keyboard);
       }
@@ -9873,6 +10278,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (data === 'aiinbox:clear_prompt') {
         clearAllAiSetupInputs(userId);
         clearAiInstructionItems();
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'ai_instruction_updated',
+          targetType: 'ai_config',
+          details: 'Cleared all AI instructions from /aiinbox panel'
+        });
         const panel = buildAiInboxPanelData();
         return sendApSetupMessage(ctx, cbChatId, panel.text, panel.keyboard);
       }
@@ -11291,6 +11704,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             } else {
               saveAiInboxConfig({ instructions: rawPrompt.slice(0, 2000) });
             }
+            logActivityEvent({
+              actorRole: 'admin',
+              actorId: String(userId),
+              actorName: getUserDisplayName(ctx.from),
+              actionType: 'ai_instruction_updated',
+              targetType: 'ai_config',
+              details: isAddOrigin
+                ? `Added AI instruction rule from Telegram panel: "${rawPrompt.slice(0, 80)}"`
+                : 'Replaced AI instructions from Telegram panel'
+            });
             aiInstructionEditOrigin.delete(Number(userId));
             if (editOrigin === 'admin_ai_manage' || editOrigin === 'admin_ai_manage_add') {
               const res = await openAdminAiInstructionsMenu(ctx, userId, true);
@@ -11704,6 +12127,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
         invalidateEmojiCache();
         rebuildEmojiMemoryCache();
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'emoji_updated',
+          targetType: 'bot_emoji',
+          targetId: stdEmoji,
+          details: `Saved bot emoji mapping ${stdEmoji} -> ${customEmojiId} via Telegram /emoji loop`
+        });
 
         saveDraft(userId, {
           step: 'emoji_loop_target',
@@ -11770,6 +12202,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       invalidateEmojiCache();
       rebuildEmojiMemoryCache();
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'emoji_updated',
+        targetType: 'bot_emoji',
+        targetId: stdEmoji,
+        details: `Updated bot emoji mapping ${stdEmoji} -> ${customEmojiId} from Telegram panel`
+      });
 
       const oldPanelId = draft.panel_message_id;
       saveDraft(userId, {
@@ -11927,6 +12368,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       used_combinations: [transformed.combinationKey],
       custom_buttons: draft.custom_buttons || [],
       btn_draft: {}
+    });
+
+    logActivityEvent({
+      actorRole: isAuthorizedAdmin(userId) ? 'admin' : 'user',
+      actorId: String(userId),
+      actorName: getUserDisplayName(ctx.from),
+      actionType: 'post_draft_created',
+      targetType: 'post_draft',
+      details: `Created post draft (${mediaType}) manually: "${rawText.slice(0, 80)}"`
     });
 
     const res = await upsertPostEditorMessage(ctx, userId, {
@@ -12221,6 +12671,91 @@ function waitBotDelay(ms: number): Promise<void> {
   });
 }
 
+function installMandatoryPremiumEmojiHook(bot: Telegraf): void {
+  const tg: any = bot?.telegram;
+  if (!tg || typeof tg.callApi !== 'function' || tg.__mandatoryPremiumEmojiHooked) {
+    return;
+  }
+  const origCallApi = tg.callApi.bind(tg);
+  tg.__mandatoryPremiumEmojiHooked = true;
+
+  tg.callApi = function wrappedCallApi(
+    method: string,
+    payload: Record<string, any> = {},
+    ...rest: any[]
+  ) {
+    if (!payload || typeof payload !== 'object') {
+      return origCallApi(method, payload, ...rest);
+    }
+
+    let nextPayload: Record<string, any> = payload;
+    const parseMode = typeof payload.parse_mode === 'string' ? payload.parse_mode : '';
+    const isHtmlMode = parseMode.trim().toLowerCase() === 'html';
+    const isOtherParseMode = Boolean(parseMode && !isHtmlMode);
+
+    if (
+      (method === 'sendMessage' || method === 'editMessageText') &&
+      typeof payload.text === 'string'
+    ) {
+      if (!isOtherParseMode) {
+        const res = applyPremiumEmojis(
+          payload.text,
+          Array.isArray(payload.entities) ? payload.entities : [],
+          { darkBold: false, normalizeBullets: false, parseMode }
+        );
+        nextPayload = { ...payload, text: res.text };
+        if (!isHtmlMode && res.entities.length > 0) {
+          nextPayload.entities = res.entities;
+        }
+      }
+    } else if (
+      (method === 'sendPhoto' ||
+        method === 'sendVideo' ||
+        method === 'sendAnimation' ||
+        method === 'sendDocument' ||
+        method === 'sendAudio' ||
+        method === 'sendVoice' ||
+        method === 'editMessageCaption') &&
+      typeof payload.caption === 'string'
+    ) {
+      if (!isOtherParseMode) {
+        const res = applyPremiumEmojis(
+          payload.caption,
+          Array.isArray(payload.caption_entities) ? payload.caption_entities : [],
+          { darkBold: false, normalizeBullets: false, parseMode }
+        );
+        nextPayload = { ...payload, caption: res.text };
+        if (!isHtmlMode && res.entities.length > 0) {
+          nextPayload.caption_entities = res.entities;
+        }
+      }
+    } else if (
+      method === 'editMessageMedia' &&
+      payload.media &&
+      typeof payload.media === 'object' &&
+      typeof payload.media.caption === 'string'
+    ) {
+      const mParseMode = typeof payload.media.parse_mode === 'string' ? payload.media.parse_mode : '';
+      const mIsHtml = mParseMode.trim().toLowerCase() === 'html';
+      const mOther = Boolean(mParseMode && !mIsHtml);
+      if (!mOther) {
+        const res = applyPremiumEmojis(
+          payload.media.caption,
+          Array.isArray(payload.media.caption_entities) ? payload.media.caption_entities : [],
+          { darkBold: false, normalizeBullets: false, parseMode: mParseMode }
+        );
+        const nextMedia: Record<string, any> = { ...payload.media, caption: res.text };
+        if (!mIsHtml && res.entities.length > 0) {
+          nextMedia.caption_entities = res.entities;
+        }
+        nextPayload = { ...payload, media: nextMedia };
+      }
+    }
+
+    return origCallApi(method, nextPayload, ...rest);
+  };
+}
+
 export async function startTelegramBot(): Promise<Telegraf | null> {
   rebuildEmojiMemoryCache();
 
@@ -12248,6 +12783,7 @@ export async function startTelegramBot(): Promise<Telegraf | null> {
   }
 
   const bot = new Telegraf(token);
+  installMandatoryPremiumEmojiHook(bot);
   activeBotInstance = bot;
   configureBotHandlers(bot);
 

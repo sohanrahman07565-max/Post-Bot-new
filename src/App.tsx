@@ -159,6 +159,7 @@ interface PaletteItem {
 
 interface AiInstructionItem {
   id: string;
+  label?: string;
   text: string;
   enabled: boolean;
   createdAt?: string;
@@ -172,6 +173,7 @@ interface SafeAiProviderItem {
   provider: AiProviderKind;
   label: string;
   model: string;
+  baseUrl?: string;
   enabled: boolean;
   priority: number;
   hasCustomKey: boolean;
@@ -244,6 +246,7 @@ type SheetState =
   | { type: 'edit-button'; item: ButtonTemplateItem }
   | { type: 'add-admin' }
   | { type: 'edit-admin'; item: AdminAccountItem }
+  | { type: 'add-ai-instruction' }
   | { type: 'edit-ai-instruction'; item: AiInstructionItem }
   | { type: 'add-ai-provider' }
   | { type: 'edit-ai-provider'; item: SafeAiProviderItem };
@@ -651,6 +654,11 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
+  const [miniAppDenied, setMiniAppDenied] = useState<{
+    denied: boolean;
+    message: string;
+    telegramUserId?: string;
+  } | null>(null);
   const [authAdmin, setAuthAdmin] = useState<AuthAdminInfo | null>(null);
   const [gateOpen, setGateOpen] = useState(true);
   const [skipLoading, setSkipLoading] = useState(false);
@@ -740,12 +748,13 @@ export default function App() {
   });
   const [aiEnginePrimaryLabel, setAiEnginePrimaryLabel] = useState('');
   const [aiHasAnyKey, setAiHasAnyKey] = useState(false);
-  const [aiNewRuleInput, setAiNewRuleInput] = useState('');
-  const [editAiRuleText, setEditAiRuleText] = useState('');
-  const [editAiRuleEnabled, setEditAiRuleEnabled] = useState(true);
+  const [aiRuleLabelInput, setAiRuleLabelInput] = useState('');
+  const [aiRuleTextInput, setAiRuleTextInput] = useState('');
+  const [aiRuleEnabledInput, setAiRuleEnabledInput] = useState(true);
   const [provTypeInput, setProvTypeInput] = useState<AiProviderKind>('xkiro');
   const [provLabelInput, setProvLabelInput] = useState('');
   const [provModelInput, setProvModelInput] = useState('');
+  const [provBaseUrlInput, setProvBaseUrlInput] = useState('');
   const [provKeyInput, setProvKeyInput] = useState('');
   const [provEnabledInput, setProvEnabledInput] = useState(true);
   const [aiLoading, setAiLoading] = useState(false);
@@ -793,7 +802,6 @@ export default function App() {
   const cidFieldRef = useRef<HTMLInputElement | null>(null);
   const adminIdFieldRef = useRef<HTMLInputElement | null>(null);
   const msgTaRef = useRef<HTMLTextAreaElement | null>(null);
-  const aiTaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const dragStateRef = useRef<{
     x: number;
@@ -896,11 +904,145 @@ export default function App() {
     return res;
   }, []);
 
+  const handleAuthSuccess = useCallback(
+    (admin: AuthAdminInfo, remember: boolean, sessionToken?: string) => {
+      authEpochRef.current += 1;
+      inMemorySessionToken = sessionToken || null;
+      safeWriteTabMarker(!remember);
+      setMiniAppDenied(null);
+      setAuthAdmin(admin);
+      setNeedsBootstrap(false);
+      setAuthenticated(true);
+      setAuthChecked(true);
+      const landingIdx =
+        admin.isSuper || admin.permissions?.dashboard
+          ? 0
+          : admin.permissions?.force_sub
+            ? 1
+            : admin.permissions?.users
+              ? 2
+              : 3;
+      setCur(landingIdx);
+      setNavIdx(landingIdx);
+      setTitle(TITLES[landingIdx]);
+      if (pillRef.current) {
+        pillRef.current.style.transition = '';
+        pillRef.current.style.transform = `translateX(${landingIdx * 100}%)`;
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     let active = true;
     const mountEpoch = authEpochRef.current;
+
+    const readTgMiniApp = () => {
+      const tgApp = (window as any)?.Telegram?.WebApp;
+      const platform = String(tgApp?.platform || '').trim();
+      let initData = typeof tgApp?.initData === 'string' ? tgApp.initData.trim() : '';
+      let hasHashWebAppParams = false;
+
+      try {
+        const hashParams = new URLSearchParams(String(window.location.hash || '').replace(/^#/, ''));
+        const hashInitData = hashParams.get('tgWebAppData');
+        if (hashInitData && hashInitData.trim()) {
+          hasHashWebAppParams = true;
+          if (!initData) initData = hashInitData.trim();
+        }
+        if (hashParams.has('tgWebAppPlatform') || hashParams.has('tgWebAppVersion')) {
+          hasHashWebAppParams = true;
+        }
+      } catch {}
+
+      try {
+        const searchParams = new URLSearchParams(String(window.location.search || ''));
+        const searchInitData = searchParams.get('tgWebAppData');
+        if (searchInitData && searchInitData.trim()) {
+          hasHashWebAppParams = true;
+          if (!initData) initData = searchInitData.trim();
+        }
+      } catch {}
+
+      const hasWebviewProxy = Boolean((window as any)?.TelegramWebviewProxy);
+      const knownPlatform = Boolean(platform && platform !== 'unknown');
+      const inMiniApp = Boolean(initData || hasHashWebAppParams || knownPlatform || hasWebviewProxy);
+      return { tgApp, inMiniApp, initData };
+    };
+
+    const waitAndReadTgMiniApp = async () => {
+      const initial = readTgMiniApp();
+      if (initial.initData || (window as any)?.Telegram?.WebApp) {
+        return initial;
+      }
+      const scriptEl = document.querySelector('script[src*="telegram-web-app.js"]');
+      if (!scriptEl) return initial;
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        scriptEl.addEventListener('load', finish, { once: true });
+        scriptEl.addEventListener('error', finish, { once: true });
+        setTimeout(finish, 450);
+      });
+      return readTgMiniApp();
+    };
+
     const checkSession = async () => {
       try {
+        const tgCtx = await waitAndReadTgMiniApp();
+        if (!active || mountEpoch !== authEpochRef.current) return;
+
+        if (tgCtx.inMiniApp) {
+          try {
+            tgCtx.tgApp?.ready?.();
+            tgCtx.tgApp?.expand?.();
+          } catch {}
+
+          const r = await fetch('/api/auth/telegram-webapp', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest'
+            },
+            credentials: 'same-origin',
+            body: JSON.stringify({ initData: tgCtx.initData })
+          });
+          const data = await r.json().catch(() => null);
+          if (!active || mountEpoch !== authEpochRef.current) return;
+
+          if (r.ok && data?.ok && data?.admin) {
+            setSkipLoading(true);
+            handleAuthSuccess(
+              data.admin,
+              true,
+              typeof data.sessionToken === 'string' ? data.sessionToken : undefined
+            );
+            setGateOpen(false);
+            return;
+          }
+
+          inMemorySessionToken = null;
+          safeWriteTabMarker(false);
+          setAuthenticated(false);
+          setAuthAdmin(null);
+          setNeedsBootstrap(false);
+          setSkipLoading(true);
+          setMiniAppDenied({
+            denied: true,
+            message:
+              data?.error ||
+              'Access Denied: Your Telegram account is not an authorized admin.',
+            telegramUserId:
+              typeof data?.telegramUserId === 'string' ? data.telegramUserId : undefined
+          });
+          setGateOpen(true);
+          return;
+        }
+
         const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
         if (inMemorySessionToken) {
           headers.Authorization = `Bearer ${inMemorySessionToken}`;
@@ -950,35 +1092,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
-
-  const handleAuthSuccess = useCallback(
-    (admin: AuthAdminInfo, remember: boolean, sessionToken?: string) => {
-      authEpochRef.current += 1;
-      inMemorySessionToken = sessionToken || null;
-      safeWriteTabMarker(!remember);
-      setAuthAdmin(admin);
-      setNeedsBootstrap(false);
-      setAuthenticated(true);
-      setAuthChecked(true);
-      const landingIdx =
-        admin.isSuper || admin.permissions?.dashboard
-          ? 0
-          : admin.permissions?.force_sub
-            ? 1
-            : admin.permissions?.users
-              ? 2
-              : 3;
-      setCur(landingIdx);
-      setNavIdx(landingIdx);
-      setTitle(TITLES[landingIdx]);
-      if (pillRef.current) {
-        pillRef.current.style.transition = '';
-        pillRef.current.style.transform = `translateX(${landingIdx * 100}%)`;
-      }
-    },
-    []
-  );
+  }, [handleAuthSuccess]);
 
   const handleGateDismissed = useCallback(() => {
     setGateOpen(false);
@@ -1455,6 +1569,10 @@ export default function App() {
       setTimeout(() => stdFieldRef.current?.focus(), 60);
     } else if (cur === 9) {
       openAddAdminSheet();
+    } else if (cur === 10 && aiSubSection === 'all_api') {
+      openAddAiProvider();
+    } else if (cur === 10 && aiSubSection === 'instructions') {
+      openAddAiRule();
     }
   };
 
@@ -1878,10 +1996,11 @@ export default function App() {
 
   const openAddAiProvider = (presetKind?: AiProviderKind, presetModel?: string) => {
     const hasXkiro = aiProviders.some((p) => p.provider === 'xkiro');
-    const defaultKind: AiProviderKind = presetKind || (hasXkiro ? 'gemini' : 'xkiro');
+    const defaultKind: AiProviderKind = presetKind || (hasXkiro ? 'groq' : 'xkiro');
     setProvTypeInput(defaultKind);
     setProvLabelInput(`${AI_PROVIDER_META[defaultKind].badge} Primary`);
     setProvModelInput(presetModel || AI_PROVIDER_META[defaultKind].defaultModel);
+    setProvBaseUrlInput('');
     setProvKeyInput('');
     setProvEnabledInput(true);
     setSheetError('');
@@ -1893,6 +2012,7 @@ export default function App() {
     setProvTypeInput(item.provider);
     setProvLabelInput(item.label);
     setProvModelInput(overrideModel || item.model || AI_PROVIDER_META[item.provider].defaultModel);
+    setProvBaseUrlInput(item.baseUrl || '');
     setProvKeyInput('');
     setProvEnabledInput(item.enabled);
     setSheetError('');
@@ -1922,56 +2042,19 @@ export default function App() {
     }
   };
 
-  const handleQuickSelectCatalogModel = async (
-    kind: AiProviderKind,
-    chosenModel: string
-  ) => {
-    const existing = aiProviders.find((p) => p.provider === kind);
-    const hasEnv = aiEnvFallbacks[kind];
-    if (!existing && !hasEnv) {
-      openAddAiProvider(kind, chosenModel);
-      return;
-    }
-
-    setAiSaving(true);
-    setAiProvError('');
-    setAiProvNotice('');
-    try {
-      const url = existing
-        ? `/api/ai-manage/providers/${encodeURIComponent(existing.id)}`
-        : '/api/ai-manage/providers';
-      const method = existing ? 'PATCH' : 'POST';
-      const r = await apiFetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: kind,
-          label: existing?.label || `${AI_PROVIDER_META[kind].badge} Primary`,
-          model: chosenModel,
-          enabled: true
-        })
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        setAiProvError(data.error || 'Could not update AI model');
-        return;
-      }
-      applyAiPayload(data);
-      setAiProvNotice(`${AI_PROVIDER_META[kind].badge} model switched to ${chosenModel}`);
-    } catch {
-      setAiProvError('Network error');
-    } finally {
-      setAiSaving(false);
-    }
-  };
-
   const handleSaveAiProvider = async () => {
     const label = provLabelInput.trim();
     const model = provModelInput.trim();
+    const baseUrl = provBaseUrlInput.trim();
     const apiKey = provKeyInput.trim();
     const isAdd = sheet?.type === 'add-ai-provider';
     const isEdit = sheet?.type === 'edit-ai-provider';
     if (!isAdd && !isEdit) return;
+
+    if (baseUrl && !/^https?:\/\/\S+$/i.test(baseUrl)) {
+      setSheetError('Base URL must start with http:// or https://');
+      return;
+    }
 
     if (isAdd && !apiKey && !aiEnvFallbacks[provTypeInput]) {
       setSheetError(
@@ -1993,6 +2076,7 @@ export default function App() {
         provider: provTypeInput,
         label: label || undefined,
         model: model || undefined,
+        baseUrl,
         enabled: provEnabledInput
       };
       if (apiKey) bodyPayload.apiKey = apiKey;
@@ -2143,40 +2227,75 @@ export default function App() {
     }
   };
 
-  const handleAddAiInstruction = async () => {
-    const trimmed = aiNewRuleInput.trim();
+  const openAddAiRule = () => {
+    setAiRuleLabelInput('');
+    setAiRuleTextInput('');
+    setAiRuleEnabledInput(true);
+    setSheetError('');
+    setAiError('');
+    setAiNotice('');
+    setSheet({ type: 'add-ai-instruction' });
+  };
+
+  const openEditAiRule = (item: AiInstructionItem) => {
+    setAiRuleLabelInput(item.label || '');
+    setAiRuleTextInput(item.text);
+    setAiRuleEnabledInput(item.enabled !== false);
+    setSheetError('');
+    setAiError('');
+    setAiNotice('');
+    setSheet({ type: 'edit-ai-instruction', item });
+  };
+
+  const handleSaveAiRule = async () => {
+    const isAdd = sheet?.type === 'add-ai-instruction';
+    const isEdit = sheet?.type === 'edit-ai-instruction';
+    if (!isAdd && !isEdit) return;
+    const trimmed = aiRuleTextInput.trim();
+    const cleanLabel = aiRuleLabelInput.trim().slice(0, 80);
     if (!trimmed) {
-      setAiError('Enter an instruction or memory rule before adding');
-      setAiNotice('');
-      aiTaRef.current?.focus();
+      setSheetError('Prompt text cannot be empty');
       return;
     }
     if (trimmed.length > 2000) {
-      setAiError('Each instruction item cannot exceed 2000 characters');
-      setAiNotice('');
+      setSheetError('Prompt text cannot exceed 2000 characters');
       return;
     }
-    setAiSaving(true);
+    setSubmitting(true);
+    setSheetError('');
     setAiError('');
     setAiNotice('');
     try {
-      const r = await apiFetch('/api/ai-manage/items', {
-        method: 'POST',
+      const url = isEdit
+        ? `/api/ai-manage/items/${encodeURIComponent(sheet.item.id)}`
+        : '/api/ai-manage/items';
+      const method = isEdit ? 'PATCH' : 'POST';
+      const bodyPayload: Record<string, unknown> = {
+        text: trimmed,
+        enabled: aiRuleEnabledInput
+      };
+      if (isEdit) {
+        bodyPayload.label = cleanLabel;
+      } else if (cleanLabel) {
+        bodyPayload.label = cleanLabel;
+      }
+      const r = await apiFetch(url, {
+        method,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: trimmed, enabled: true })
+        body: JSON.stringify(bodyPayload)
       });
       const data = await r.json();
       if (!r.ok) {
-        setAiError(data.error || 'Could not add instruction item');
+        setSheetError(data.error || 'Could not save AI prompt');
         return;
       }
       applyAiPayload(data);
-      setAiNewRuleInput('');
-      setAiNotice('Instruction item added');
+      setSheet(null);
+      setAiNotice(isEdit ? 'AI prompt updated' : 'AI prompt added');
     } catch {
-      setAiError('Network error');
+      setSheetError('Network error');
     } finally {
-      setAiSaving(false);
+      setSubmitting(false);
     }
   };
 
@@ -2196,54 +2315,11 @@ export default function App() {
         return;
       }
       applyAiPayload(data);
-      setAiNotice(!item.enabled ? 'Rule enabled' : 'Rule paused');
+      setAiNotice(!item.enabled ? 'Prompt enabled' : 'Prompt paused');
     } catch {
       setAiError('Network error');
     } finally {
       setAiSaving(false);
-    }
-  };
-
-  const openEditAiRule = (item: AiInstructionItem) => {
-    setEditAiRuleText(item.text);
-    setEditAiRuleEnabled(item.enabled !== false);
-    setSheetError('');
-    setSheet({ type: 'edit-ai-instruction', item });
-  };
-
-  const handleSaveEditAiRule = async () => {
-    if (sheet?.type !== 'edit-ai-instruction') return;
-    const trimmed = editAiRuleText.trim();
-    if (!trimmed) {
-      setSheetError('Instruction text cannot be empty');
-      return;
-    }
-    if (trimmed.length > 2000) {
-      setSheetError('Instruction text cannot exceed 2000 characters');
-      return;
-    }
-    setSubmitting(true);
-    setSheetError('');
-    setAiError('');
-    setAiNotice('');
-    try {
-      const r = await apiFetch(`/api/ai-manage/items/${encodeURIComponent(sheet.item.id)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: trimmed, enabled: editAiRuleEnabled })
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        setSheetError(data.error || 'Could not update instruction rule');
-        return;
-      }
-      applyAiPayload(data);
-      setSheet(null);
-      setAiNotice('Instruction updated');
-    } catch {
-      setSheetError('Network error');
-    } finally {
-      setSubmitting(false);
     }
   };
 
@@ -2605,6 +2681,7 @@ export default function App() {
           authChecked={authChecked}
           authenticated={authenticated}
           needsBootstrap={needsBootstrap}
+          miniAppDenied={miniAppDenied}
           skipLoading={skipLoading}
           accentColors={activeAccents}
           onAuthSuccess={handleAuthSuccess}
@@ -3593,11 +3670,11 @@ export default function App() {
                   </>
                 ) : null}
 
-                    {aiSubSection === 'all_api' ? (
+                {aiSubSection === 'all_api' ? (
                   <>
-                    <div className="g ai-card" style={{ marginBottom: 16 }}>
-                      <div className="ai-card-head" style={{ marginBottom: 4 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div className="g ai-card ai-subhead-card">
+                      <div className="ai-card-head" style={{ marginBottom: 0 }}>
+                        <div className="ai-subhead-left">
                           <button
                             type="button"
                             className="ai-sub-back"
@@ -3608,7 +3685,14 @@ export default function App() {
                           >
                             ← Back
                           </button>
-                          <b>All AI API</b>
+                          <div className="ai-subhead-meta">
+                            <b>All AI API</b>
+                            <small>
+                              {aiProviders.filter((p) => p.enabled).length} enabled
+                              <span aria-hidden="true"> · </span>
+                              {aiProviders.length} added
+                            </small>
+                          </div>
                         </div>
                         {aiQuotaPause?.paused || aiProviders.some((p) => p.inCooldown) ? (
                           <button
@@ -3623,124 +3707,10 @@ export default function App() {
                       </div>
 
                       {aiQuotaPause?.paused ? (
-                        <span className="ai-msg err" style={{ marginBottom: 8 }}>
+                        <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
                           Quota paused ({Math.max(1, Math.ceil((aiQuotaPause.remainingSeconds || 0) / 60))}m left)
                         </span>
                       ) : null}
-
-                      <div className="ai-cat-list" style={{ marginTop: 10 }}>
-                        {aiProviderCatalog.map((cat) => {
-                          const meta = AI_PROVIDER_META[cat.provider] || AI_PROVIDER_META.xkiro;
-                          const matched = aiProviders.filter((p) => p.provider === cat.provider);
-                          const primaryMatch = matched[0] || null;
-                          const hasEnv = aiEnvFallbacks[cat.provider];
-                          const activeModel = primaryMatch?.model || cat.defaultModel;
-                          const isPrimary = Boolean(primaryMatch && primaryMatch.enabled && primaryMatch.priority === 0);
-                          const statusLabel = primaryMatch
-                            ? !primaryMatch.enabled
-                              ? 'Disabled'
-                              : primaryMatch.inCooldown
-                                ? 'Cooldown'
-                                : isPrimary
-                                  ? 'Primary #1'
-                                  : 'Ready'
-                            : hasEnv
-                              ? '.env Ready'
-                              : 'Not Set';
-
-                          return (
-                            <div
-                              key={cat.provider}
-                              className={`ai-cat-item${isPrimary ? ' primary' : ''}`}
-                            >
-                              <div className="ai-cat-head">
-                                <div className="ai-cat-title">
-                                  <span className="ai-prov-kind" style={{ background: meta.color }}>
-                                    {cat.badge}
-                                  </span>
-                                  <b>{cat.name}</b>
-                                </div>
-                                <span
-                                  className={`ai-status-text ${
-                                    statusLabel === 'Not Set' || statusLabel === 'Disabled'
-                                      ? ''
-                                      : statusLabel === 'Cooldown'
-                                        ? 'warn'
-                                        : 'ok'
-                                  }`}
-                                >
-                                  {statusLabel}
-                                </span>
-                              </div>
-
-                              <div className="ai-cat-meta">
-                                <span>{activeModel}</span>
-                                <span aria-hidden="true">·</span>
-                                <span>
-                                  {primaryMatch?.hasCustomKey
-                                    ? primaryMatch.maskedKey
-                                    : hasEnv
-                                      ? '.env key'
-                                      : 'No key'}
-                                </span>
-                              </div>
-
-                              <div className="ai-preset-chips" style={{ marginBottom: 6 }}>
-                                {cat.models.map((mName) => {
-                                  const selected = activeModel === mName;
-                                  return (
-                                    <button
-                                      key={mName}
-                                      type="button"
-                                      disabled={aiSaving}
-                                      className={`ai-tchip${selected ? ' on' : ''}`}
-                                      onClick={() => handleQuickSelectCatalogModel(cat.provider, mName)}
-                                    >
-                                      {mName.replace(/^qwen\//, '')}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-
-                              <div className="ai-cat-acts">
-                                <button
-                                  type="button"
-                                  className="ai-mini-btn"
-                                  disabled={aiSaving}
-                                  onClick={() =>
-                                    primaryMatch
-                                      ? openEditAiProvider(primaryMatch)
-                                      : openAddAiProvider(cat.provider, activeModel)
-                                  }
-                                >
-                                  {primaryMatch?.hasCustomKey ? 'Update Key' : 'Enter API Key'}
-                                </button>
-                                {primaryMatch && (!isPrimary || !primaryMatch.enabled) ? (
-                                  <button
-                                    type="button"
-                                    className="ai-mini-btn"
-                                    disabled={aiSaving}
-                                    onClick={() => handleSetPrimaryAiProvider(primaryMatch.id)}
-                                  >
-                                    Use as Primary
-                                  </button>
-                                ) : null}
-                                {primaryMatch ? (
-                                  <button
-                                    type="button"
-                                    className="ai-mini-btn"
-                                    disabled={aiSaving}
-                                    onClick={() => handleToggleAiProvider(primaryMatch)}
-                                  >
-                                    {primaryMatch.enabled ? 'Disable' : 'Enable'}
-                                  </button>
-                                ) : null}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-
                       {aiProvError ? (
                         <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
                           {aiProvError}
@@ -3754,21 +3724,20 @@ export default function App() {
                     </div>
 
                     {aiProviders.length > 0 ? (
-                      <div className="g ai-card" style={{ marginBottom: 20 }}>
-                        <div className="ai-card-head">
-                          <b>Failover Priority Order</b>
-                          <small>{aiProviders.filter((p) => p.enabled).length} enabled</small>
-                        </div>
+                      <div className="g ai-card ai-prov-card">
                         <div className="ai-prov-list">
                           {aiProviders.map((prov, idx) => {
                             const meta = AI_PROVIDER_META[prov.provider] || AI_PROVIDER_META.xkiro;
+                            const isPrimary = idx === 0 && prov.enabled;
                             const statusText = !prov.enabled
                               ? 'Disabled'
                               : prov.inCooldown
                                 ? 'Cooldown'
-                                : prov.hasCustomKey || prov.usesEnvFallback
-                                  ? 'Ready'
-                                  : 'No Key';
+                                : isPrimary
+                                  ? 'Primary #1'
+                                  : prov.hasCustomKey || prov.usesEnvFallback
+                                    ? 'Ready'
+                                    : 'No Key';
                             const statusCls = !prov.enabled
                               ? ''
                               : prov.inCooldown
@@ -3776,31 +3745,36 @@ export default function App() {
                                 : prov.hasCustomKey || prov.usesEnvFallback
                                   ? 'ok'
                                   : 'err';
+                            const baseHost = prov.baseUrl
+                              ? prov.baseUrl.replace(/^https?:\/\//i, '').split('/')[0]
+                              : '';
                             return (
                               <div
                                 key={prov.id}
-                                className={`ai-prov-item${!prov.enabled ? ' off' : ''}`}
+                                className={`ai-prov-item${!prov.enabled ? ' off' : ''}${isPrimary ? ' primary' : ''}`}
                               >
-                                <div className="ai-prov-mv">
-                                  <button
-                                    type="button"
-                                    className="ai-mv-btn"
-                                    disabled={aiSaving || idx === 0}
-                                    aria-label="Move provider up"
-                                    onClick={() => handleMoveAiProvider(prov.id, -1)}
-                                  >
-                                    ▲
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="ai-mv-btn"
-                                    disabled={aiSaving || idx === aiProviders.length - 1}
-                                    aria-label="Move provider down"
-                                    onClick={() => handleMoveAiProvider(prov.id, 1)}
-                                  >
-                                    ▼
-                                  </button>
-                                </div>
+                                {aiProviders.length > 1 ? (
+                                  <div className="ai-prov-mv">
+                                    <button
+                                      type="button"
+                                      className="ai-mv-btn"
+                                      disabled={aiSaving || idx === 0}
+                                      aria-label="Move provider up"
+                                      onClick={() => handleMoveAiProvider(prov.id, -1)}
+                                    >
+                                      ▲
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ai-mv-btn"
+                                      disabled={aiSaving || idx === aiProviders.length - 1}
+                                      aria-label="Move provider down"
+                                      onClick={() => handleMoveAiProvider(prov.id, 1)}
+                                    >
+                                      ▼
+                                    </button>
+                                  </div>
+                                ) : null}
                                 <div className="ai-prov-main">
                                   <div className="ai-prov-top">
                                     <span className="ai-prov-rank">#{idx + 1}</span>
@@ -3818,7 +3792,9 @@ export default function App() {
                                   <div className="ai-prov-sub">
                                     <span>
                                       {prov.model || meta.defaultModel}
-                                      {prov.provider === 'xkiro' ? ` +${Math.max(0, aiXkiroModels.length - 1)} fallback` : ''}
+                                      {prov.provider === 'xkiro'
+                                        ? ` +${Math.max(0, aiXkiroModels.length - 1)} fallback`
+                                        : ''}
                                     </span>
                                     <span aria-hidden="true">·</span>
                                     <span>
@@ -3828,6 +3804,12 @@ export default function App() {
                                           ? '.env key'
                                           : 'No key'}
                                     </span>
+                                    {baseHost ? (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>{baseHost}</span>
+                                      </>
+                                    ) : null}
                                   </div>
                                   {prov.lastError ? (
                                     <div className="ai-prov-err">{prov.lastError}</div>
@@ -3867,27 +3849,29 @@ export default function App() {
                           })}
                         </div>
                       </div>
-                    ) : null}
-
-                    <button
-                      type="button"
-                      className={`fab${cur === 10 && aiSubSection === 'all_api' ? ' on' : ''}`}
-                      id="aiFab"
-                      aria-label="Add AI Provider"
-                      onClick={() => openAddAiProvider()}
-                    >
-                      <svg className="i" style={{ width: 28, height: 28 }}>
-                        <use href="#plus" />
-                      </svg>
-                    </button>
+                    ) : (
+                      <div className="g ai-card ai-empty-card">
+                        <div className="ai-empty-note">
+                          <b style={{ display: 'block', color: 'var(--t)', marginBottom: 4 }}>
+                            No custom AI API added
+                          </b>
+                          <span>
+                            Tap + below to add xKiro, Groq, Gemini, OpenAI, Claude, or Grok.
+                            {Object.values(aiEnvFallbacks).some(Boolean)
+                              ? ' Built-in .env fallback key is ready.'
+                              : ''}
+                          </span>
+                        </div>
+                      </div>
+                    )}
                   </>
                 ) : null}
 
                 {aiSubSection === 'instructions' ? (
                   <>
-                    <div className="g ai-card">
-                      <div className="ai-card-head">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div className="g ai-card ai-subhead-card">
+                      <div className="ai-card-head" style={{ marginBottom: 0 }}>
+                        <div className="ai-subhead-left">
                           <button
                             type="button"
                             className="ai-sub-back"
@@ -3898,47 +3882,15 @@ export default function App() {
                           >
                             ← Back
                           </button>
-                          <b>Instructions / AI Prompt</b>
+                          <div className="ai-subhead-meta">
+                            <b>Instructions / AI Prompt</b>
+                            <small>
+                              {aiInstructionItems.filter((it) => it.enabled !== false).length} active
+                              <span aria-hidden="true"> · </span>
+                              {aiInstructionItems.length} saved
+                            </small>
+                          </div>
                         </div>
-                        <small>{aiNewRuleInput.length} / 2000</small>
-                      </div>
-                      <textarea
-                        ref={aiTaRef}
-                        className="ai-ta"
-                        id="aiRuleInput"
-                        maxLength={2000}
-                        value={aiNewRuleInput}
-                        onChange={(e) => {
-                          setAiNewRuleInput(e.target.value);
-                          if (aiError) setAiError('');
-                          if (aiNotice) setAiNotice('');
-                        }}
-                        onKeyDown={(e) => {
-                          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                            e.preventDefault();
-                            handleAddAiInstruction();
-                          }
-                        }}
-                        placeholder="Add an AI instruction or prompt rule..."
-                      />
-                      <div className="ai-add-row">
-                        <button
-                          type="button"
-                          className="go"
-                          id="aiAddRuleBtn"
-                          disabled={aiSaving}
-                          onClick={handleAddAiInstruction}
-                        >
-                          {aiSaving ? 'Saving...' : 'Add Instruction'}
-                        </button>
-                      </div>
-                      {aiError ? <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>{aiError}</span> : null}
-                      {!aiError && aiNotice ? <span className="ai-msg ok" style={{ marginTop: 10, marginBottom: 0 }}>{aiNotice}</span> : null}
-                    </div>
-
-                    <div className="g ai-card">
-                      <div className="ai-card-head" style={{ marginBottom: 4 }}>
-                        <b>Saved Instructions</b>
                         <div className="ai-list-act">
                           <button
                             type="button"
@@ -3960,17 +3912,24 @@ export default function App() {
                           </button>
                         </div>
                       </div>
-                      <div className="ai-list-meta">
-                        <span>
-                          {aiInstructionItems.filter((it) => it.enabled !== false).length} active
+                      {aiError ? (
+                        <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
+                          {aiError}
                         </span>
-                        <span aria-hidden="true">/</span>
-                        <span>{aiInstructionItems.length} total</span>
-                      </div>
+                      ) : null}
+                      {!aiError && aiNotice ? (
+                        <span className="ai-msg ok" style={{ marginTop: 10, marginBottom: 0 }}>
+                          {aiNotice}
+                        </span>
+                      ) : null}
+                    </div>
 
-                      {aiLoading && aiInstructionItems.length === 0 ? (
-                        <div className="ai-empty-note">Loading...</div>
-                      ) : aiInstructionItems.length > 0 ? (
+                    {aiLoading && aiInstructionItems.length === 0 ? (
+                      <div className="g ai-card ai-empty-card">
+                        <div className="ai-empty-note">Loading AI prompts...</div>
+                      </div>
+                    ) : aiInstructionItems.length > 0 ? (
+                      <div className="g ai-card ai-prov-card">
                         <div className="ai-rules">
                           {aiInstructionItems.map((rule, idx) => (
                             <div
@@ -3979,11 +3938,15 @@ export default function App() {
                             >
                               <div className="ai-rule-main">
                                 <div className="ai-rule-meta">
-                                  <span>{String(idx + 1).padStart(2, '0')}.</span>
+                                  <span>#{String(idx + 1).padStart(2, '0')}</span>
+                                  <span aria-hidden="true">·</span>
                                   <span className="ai-rule-state">
                                     {rule.enabled === false ? 'Paused' : 'Active'}
                                   </span>
                                 </div>
+                                {rule.label ? (
+                                  <b className="ai-rule-title">{rule.label}</b>
+                                ) : null}
                                 <div className="ai-rule-text">{rule.text}</div>
                               </div>
                               <div className="ai-rule-ctrls">
@@ -3991,7 +3954,7 @@ export default function App() {
                                   type="button"
                                   className="ai-rule-sw"
                                   disabled={aiSaving}
-                                  aria-label={rule.enabled === false ? 'Enable rule' : 'Pause rule'}
+                                  aria-label={rule.enabled === false ? 'Enable prompt' : 'Pause prompt'}
                                   onClick={() => handleToggleAiRule(rule)}
                                 >
                                   <span className={`sw-pill${rule.enabled !== false ? ' on' : ''}`} />
@@ -4000,7 +3963,7 @@ export default function App() {
                                   type="button"
                                   className="btn"
                                   disabled={aiSaving}
-                                  aria-label="Edit rule"
+                                  aria-label="Edit prompt"
                                   onClick={() => openEditAiRule(rule)}
                                 >
                                   <Icon name="edit" />
@@ -4009,7 +3972,7 @@ export default function App() {
                                   type="button"
                                   className="btn r"
                                   disabled={aiSaving}
-                                  aria-label="Delete rule"
+                                  aria-label="Delete prompt"
                                   onClick={() => handleDeleteAiRule(rule.id)}
                                 >
                                   <Icon name="trash" />
@@ -4018,10 +3981,17 @@ export default function App() {
                             </div>
                           ))}
                         </div>
-                      ) : (
-                        <div className="ai-empty-note">No rules saved.</div>
-                      )}
-                    </div>
+                      </div>
+                    ) : (
+                      <div className="g ai-card ai-empty-card">
+                        <div className="ai-empty-note">
+                          <b style={{ display: 'block', color: 'var(--t)', marginBottom: 4 }}>
+                            No AI prompts saved
+                          </b>
+                          Tap + below to add your first AI prompt or instruction rule.
+                        </div>
+                      </div>
+                    )}
                   </>
                 ) : null}
               </>
@@ -4176,10 +4146,22 @@ export default function App() {
 
         <button
           className={`fab${
-            (cur === 1 && can('force_sub')) || (cur === 4 && can('emoji')) ? ' on' : ''
+            (cur === 1 && can('force_sub')) ||
+            (cur === 4 && can('emoji')) ||
+            (cur === 10 &&
+              (aiSubSection === 'all_api' || aiSubSection === 'instructions') &&
+              can('admins'))
+              ? ' on'
+              : ''
           }`}
           id="fab"
-          aria-label="Add"
+          aria-label={
+            cur === 10 && aiSubSection === 'all_api'
+              ? 'Add AI API'
+              : cur === 10 && aiSubSection === 'instructions'
+                ? 'Add AI Prompt'
+                : 'Add'
+          }
           onClick={openFabSheet}
         >
           <svg className="i" style={{ width: 28, height: 28 }}>
@@ -4894,7 +4876,7 @@ export default function App() {
                 )}
               </>
             ) : null}
-            {sheet?.type === 'edit-ai-instruction' ? (
+            {sheet?.type === 'add-ai-instruction' || sheet?.type === 'edit-ai-instruction' ? (
               <>
                 <div className="sh-h">
                   <div
@@ -4904,28 +4886,39 @@ export default function App() {
                     <Icon name="bot" />
                   </div>
                   <div style={{ minWidth: 0 }}>
-                    <b style={{ display: 'block' }}>Edit Instruction</b>
+                    <b style={{ display: 'block' }}>
+                      {sheet.type === 'edit-ai-instruction' ? 'Edit AI Prompt' : 'Add AI Prompt'}
+                    </b>
                     <small style={{ color: 'var(--t2)', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
-                      {editAiRuleText.length} / 2000
+                      {aiRuleTextInput.length} / 2000 · Applies to Inbox &amp; /ai Agent
                     </small>
                   </div>
                 </div>
+                <span className="var-label">Optional Label / Title</span>
+                <input
+                  className="fld"
+                  maxLength={80}
+                  value={aiRuleLabelInput}
+                  onChange={(e) => setAiRuleLabelInput(e.target.value)}
+                  placeholder="e.g. Support Tone, Pricing Rule (optional)"
+                />
+                <span className="var-label">Prompt Text</span>
                 <textarea
                   className="msg-ta"
                   maxLength={2000}
-                  value={editAiRuleText}
-                  onChange={(e) => setEditAiRuleText(e.target.value)}
-                  placeholder="Enter instruction or memory rule..."
+                  value={aiRuleTextInput}
+                  onChange={(e) => setAiRuleTextInput(e.target.value)}
+                  placeholder="Enter AI instruction or prompt text..."
                 />
                 <div
                   className="perm-all"
                   role="button"
                   tabIndex={0}
                   style={{ borderBottom: 'none', marginBottom: 10 }}
-                  onClick={() => setEditAiRuleEnabled((prev) => !prev)}
+                  onClick={() => setAiRuleEnabledInput((prev) => !prev)}
                 >
-                  <b>Rule Active</b>
-                  <span className={`sw-pill${editAiRuleEnabled ? ' on' : ''}`} />
+                  <b>Enabled</b>
+                  <span className={`sw-pill${aiRuleEnabledInput ? ' on' : ''}`} />
                 </div>
                 {sheetError ? (
                   <small style={{ color: 'var(--c)', display: 'block', marginBottom: 10 }}>
@@ -4945,7 +4938,7 @@ export default function App() {
                     type="button"
                     className="go"
                     disabled={submitting}
-                    onClick={handleSaveEditAiRule}
+                    onClick={handleSaveAiRule}
                   >
                     {submitting ? 'Saving...' : 'Save'}
                   </button>
@@ -4963,16 +4956,16 @@ export default function App() {
                   </div>
                   <div style={{ minWidth: 0 }}>
                     <b style={{ display: 'block' }}>
-                      {sheet.type === 'edit-ai-provider' ? 'Edit AI Provider' : 'Add AI Provider'}
+                      {sheet.type === 'edit-ai-provider' ? 'Edit AI API' : 'Add AI API'}
                     </b>
                     <small style={{ color: 'var(--t2)', fontSize: 12 }}>
                       Encrypted at rest · Failover by priority
                     </small>
                   </div>
                 </div>
-                <span className="var-label">Provider Engine</span>
+                <span className="var-label">Provider</span>
                 <div className="ai-prov-kind-grid">
-                  {(['xkiro', 'gemini', 'openai', 'anthropic', 'groq', 'xai'] as AiProviderKind[]).map((kind) => (
+                  {(['xkiro', 'groq', 'gemini', 'openai', 'anthropic', 'xai'] as AiProviderKind[]).map((kind) => (
                     <button
                       key={kind}
                       type="button"
@@ -4990,16 +4983,14 @@ export default function App() {
                         }
                       }}
                     >
-                      {kind === 'xkiro' ? 'xKiro (Auto Chain)' : AI_PROVIDER_META[kind].badge}
+                      {AI_PROVIDER_META[kind].badge}
                     </button>
                   ))}
                 </div>
                 <span className="var-label">
                   {provTypeInput === 'xkiro'
-                    ? 'xKiro Primary Model (auto-failover across all presets)'
-                    : provTypeInput === 'groq'
-                      ? 'Groq Model Presets (auto-fallback across Groq chain)'
-                      : `${AI_PROVIDER_META[provTypeInput].badge} Model Presets`}
+                    ? 'Model Preset (auto-failover across presets)'
+                    : `${AI_PROVIDER_META[provTypeInput].badge} Model Presets`}
                 </span>
                 <div className="ai-preset-chips">
                   {(provTypeInput === 'xkiro'
@@ -5025,17 +5016,7 @@ export default function App() {
                 </div>
                 <input
                   className="fld"
-                  placeholder={provTypeInput === 'xkiro' ? 'Display Label (e.g. xKiro Primary)' : 'Display Label (e.g. Gemini Backup)'}
-                  value={provLabelInput}
-                  onChange={(e) => setProvLabelInput(e.target.value)}
-                />
-                <input
-                  className="fld"
-                  placeholder={
-                    provTypeInput === 'xkiro'
-                      ? `Optional custom model ID (default: ${AI_PROVIDER_META.xkiro.defaultModel})`
-                      : `Model (default: ${AI_PROVIDER_META[provTypeInput].defaultModel})`
-                  }
+                  placeholder={`Model name (or type custom, default: ${AI_PROVIDER_META[provTypeInput].defaultModel})`}
                   style={{ direction: 'ltr' }}
                   value={provModelInput}
                   onChange={(e) => setProvModelInput(e.target.value)}
@@ -5055,6 +5036,19 @@ export default function App() {
                   value={provKeyInput}
                   onChange={(e) => setProvKeyInput(e.target.value)}
                 />
+                <input
+                  className="fld"
+                  placeholder="Optional Base URL (leave blank for default)"
+                  style={{ direction: 'ltr' }}
+                  value={provBaseUrlInput}
+                  onChange={(e) => setProvBaseUrlInput(e.target.value)}
+                />
+                <input
+                  className="fld"
+                  placeholder={`Display Label (e.g. ${AI_PROVIDER_META[provTypeInput].badge} Primary)`}
+                  value={provLabelInput}
+                  onChange={(e) => setProvLabelInput(e.target.value)}
+                />
                 <div
                   className="perm-all"
                   role="button"
@@ -5062,7 +5056,7 @@ export default function App() {
                   style={{ borderBottom: 'none', marginBottom: 10 }}
                   onClick={() => setProvEnabledInput((prev) => !prev)}
                 >
-                  <b>Provider Enabled</b>
+                  <b>Enabled</b>
                   <span className={`sw-pill${provEnabledInput ? ' on' : ''}`} />
                 </div>
                 {sheetError ? (

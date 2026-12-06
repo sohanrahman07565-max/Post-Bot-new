@@ -172,6 +172,7 @@ export const DEFAULT_AI_INBOX_FALLBACK =
 
 export interface AiInstructionItem {
   id: string;
+  label?: string;
   text: string;
   enabled: boolean;
   createdAt: string;
@@ -283,6 +284,7 @@ export interface AiProviderRecord {
   provider: AiProviderKind;
   label: string;
   model: string;
+  baseUrl?: string;
   enabled: boolean;
   priority: number;
   encryptedKey: string;
@@ -298,6 +300,7 @@ export interface SafeAiProviderView {
   provider: AiProviderKind;
   label: string;
   model: string;
+  baseUrl?: string;
   enabled: boolean;
   priority: number;
   hasCustomKey: boolean;
@@ -428,7 +431,8 @@ export function resolveXkiroModelChain(primaryModel?: string, preferOmniForAudio
     if (!baseList.includes(m)) baseList.push(m);
   }
   const active = baseList.filter((m) => !isXkiroModelInCooldown(m));
-  return active.length > 0 ? active : baseList;
+  const cooled = baseList.filter((m) => isXkiroModelInCooldown(m));
+  return [...active, ...cooled];
 }
 
 const groqModelCooldowns = new Map<string, number>();
@@ -463,7 +467,32 @@ export function resolveGroqModelChain(primaryModel?: string): string[] {
     if (!baseList.includes(m)) baseList.push(m);
   }
   const active = baseList.filter((m) => !isGroqModelInCooldown(m));
-  return active.length > 0 ? active : baseList;
+  const cooled = baseList.filter((m) => isGroqModelInCooldown(m));
+  return [...active, ...cooled];
+}
+
+// Short in-memory RPM rate-limit deprioritization hints (never locks out chatting!)
+const providerRateLimitHints = new Map<string, number>();
+
+export function clearProviderRateLimitHints(): void {
+  providerRateLimitHints.clear();
+}
+
+export function markProviderRateLimitHint(credId: string, cooldownMs = 12_000): void {
+  const clean = String(credId || '').trim();
+  if (!clean) return;
+  providerRateLimitHints.set(clean, Date.now() + Math.min(20_000, Math.max(4_000, cooldownMs)));
+}
+
+export function isProviderRateLimited(credId: string, nowMs = Date.now()): boolean {
+  const clean = String(credId || '').trim();
+  const until = providerRateLimitHints.get(clean) || 0;
+  if (!until) return false;
+  if (until <= nowMs) {
+    providerRateLimitHints.delete(clean);
+    return false;
+  }
+  return true;
 }
 
 function getOrCreateAiEncryptionKey(): Buffer {
@@ -613,11 +642,18 @@ function parseAiProvidersList(raw: unknown): AiProviderRecord[] {
           ? obj.maskedKey
           : '';
 
+    const cleanBaseUrl = (() => {
+      const rawUrl = typeof obj.baseUrl === 'string' ? obj.baseUrl.trim() : '';
+      if (!rawUrl || !/^https?:\/\/\S+$/i.test(rawUrl)) return '';
+      return rawUrl.replace(/\/+$/, '').slice(0, 240);
+    })();
+
     out.push({
       id,
       provider,
       label: String(obj.label || '').trim().slice(0, 60) || getDefaultLabelForProvider(provider),
       model: String(obj.model || '').trim().slice(0, 80),
+      ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
       enabled: obj.enabled !== false,
       priority: Number.isFinite(Number(obj.priority)) ? Number(obj.priority) : out.length,
       encryptedKey,
@@ -647,8 +683,11 @@ function makeAiInstructionItem(
   const now = new Date().toISOString();
   const cleanText = String(text || '').trim().slice(0, 2000);
   const rawId = typeof existing?.id === 'string' ? existing.id.trim() : '';
+  const cleanLabel =
+    typeof existing?.label === 'string' ? existing.label.trim().slice(0, 80) : '';
   return {
     id: rawId || crypto.randomBytes(6).toString('hex'),
+    ...(cleanLabel ? { label: cleanLabel } : {}),
     text: cleanText,
     enabled: enabled !== false,
     createdAt: typeof existing?.createdAt === 'string' && existing.createdAt ? existing.createdAt : now,
@@ -662,7 +701,11 @@ export function composeAiInstructions(
 ): string {
   const active = (Array.isArray(items) ? items : [])
     .filter((it) => it && it.enabled !== false && String(it.text || '').trim().length > 0)
-    .map((it) => String(it.text).trim());
+    .map((it) => {
+      const txt = String(it.text).trim();
+      const lbl = typeof it.label === 'string' ? it.label.trim() : '';
+      return lbl ? `${lbl}: ${txt}` : txt;
+    });
   if (active.length === 0) {
     return useDefaultIfEmpty ? DEFAULT_AI_INBOX_INSTRUCTIONS : '';
   }
@@ -803,10 +846,12 @@ export function saveAiInboxConfig(patch: Partial<AiInboxConfig>): AiInboxConfig 
 
 export function addAiInstructionItem(
   text: string,
-  enabled = true
+  enabled = true,
+  label?: string
 ): { config: AiInboxConfig; item: AiInstructionItem } {
   const cur = readAiInboxConfig();
-  const item = makeAiInstructionItem(text, enabled);
+  const cleanLabel = typeof label === 'string' ? label.trim().slice(0, 80) : '';
+  const item = makeAiInstructionItem(text, enabled, cleanLabel ? { label: cleanLabel } : undefined);
   const nextItems = [...cur.instructionItems.slice(0, 49), item];
   const config = saveAiInboxConfig({ instructionItems: nextItems });
   return { config, item };
@@ -814,7 +859,7 @@ export function addAiInstructionItem(
 
 export function updateAiInstructionItem(
   id: string,
-  updates: { text?: string; enabled?: boolean }
+  updates: { text?: string; enabled?: boolean; label?: string }
 ): { config: AiInboxConfig; item: AiInstructionItem | null } {
   const cur = readAiInboxConfig();
   const targetId = String(id || '').trim();
@@ -826,10 +871,16 @@ export function updateAiInstructionItem(
   const nextText =
     updates.text !== undefined ? String(updates.text || '').trim().slice(0, 2000) : existing.text;
   const nextEnabled = updates.enabled !== undefined ? Boolean(updates.enabled) : existing.enabled;
+  const nextLabel =
+    updates.label !== undefined
+      ? String(updates.label || '').trim().slice(0, 80)
+      : existing.label || '';
   const updatedItem: AiInstructionItem = {
-    ...existing,
+    id: existing.id,
+    ...(nextLabel ? { label: nextLabel } : {}),
     text: nextText || existing.text,
     enabled: nextEnabled,
+    createdAt: existing.createdAt,
     updatedAt: new Date().toISOString()
   };
   const nextItems = cur.instructionItems.slice();
@@ -1026,6 +1077,7 @@ export function getSafeAiProviders(): SafeAiProviderView[] {
       provider: p.provider,
       label: p.label,
       model: p.model,
+      ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
       enabled: p.enabled,
       priority: p.priority,
       hasCustomKey,
@@ -1046,6 +1098,7 @@ export interface ResolvedAiCredential {
   provider: AiProviderKind;
   label: string;
   model: string;
+  baseUrl?: string;
   apiKey: string;
   source: 'panel' | 'env';
 }
@@ -1053,22 +1106,21 @@ export interface ResolvedAiCredential {
 export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
   available: ResolvedAiCredential[];
   inCooldownCount: number;
+  hardQuotaCooldownCount: number;
   totalConfiguredCount: number;
 } {
   const cfg = readAiInboxConfig();
-  const available: ResolvedAiCredential[] = [];
+  const healthy: ResolvedAiCredential[] = [];
+  const deprioritized: ResolvedAiCredential[] = [];
   let inCooldownCount = 0;
+  let hardQuotaCooldownCount = 0;
   let totalConfiguredCount = 0;
-  const coveredProvidersWithoutCustom = new Set<AiProviderKind>();
   const usedFingerprints = new Set<string>();
 
   for (const p of cfg.providers) {
+    if (!p.enabled) continue;
     const customKey = p.encryptedKey ? decryptAiApiKey(p.encryptedKey) : null;
     const envKey = getEnvApiKeyForProvider(p.provider);
-    if (!customKey) {
-      coveredProvidersWithoutCustom.add(p.provider);
-    }
-    if (!p.enabled) continue;
     const apiKey = customKey || envKey;
     if (!apiKey) continue;
 
@@ -1076,6 +1128,9 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
     const cdMs = p.quotaCooldownUntil ? Date.parse(p.quotaCooldownUntil) : 0;
     if (cdMs && Number.isFinite(cdMs) && cdMs > nowMs) {
       inCooldownCount += 1;
+      if (!/auth|api key|unauthorized/i.test(String(p.lastError || ''))) {
+        hardQuotaCooldownCount += 1;
+      }
       continue;
     }
 
@@ -1083,27 +1138,32 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
     if (usedFingerprints.has(fp)) continue;
     usedFingerprints.add(fp);
 
-    available.push({
+    const cred: ResolvedAiCredential = {
       id: p.id,
       provider: p.provider,
       label: p.label,
       model: p.model,
+      ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
       apiKey,
       source: customKey ? 'panel' : 'env'
-    });
+    };
+    if (isProviderRateLimited(cred.id, nowMs)) {
+      deprioritized.push(cred);
+    } else {
+      healthy.push(cred);
+    }
   }
 
-  // Always include available .env provider keys as seamless automatic fallbacks unless disabled explicitly
+  // Always include available .env provider keys as seamless automatic fallbacks when no UI providers are enabled
   const defaultOrder: AiProviderKind[] = ['xkiro', 'gemini', 'openai', 'anthropic', 'groq', 'xai'];
   for (const prov of defaultOrder) {
-    if (coveredProvidersWithoutCustom.has(prov)) continue;
     const envKey = getEnvApiKeyForProvider(prov);
     if (!envKey) continue;
     const fp = `${prov}:${envKey}`;
     if (usedFingerprints.has(fp)) continue;
     usedFingerprints.add(fp);
 
-    // Check if there's an implicit cooldown entry stored in bot_settings for env-only provider
+    // Check if there's an implicit hard-quota cooldown entry stored in bot_settings for env-only provider
     const envCooldownRow = db
       .prepare(`SELECT setting_value FROM bot_settings WHERE setting_key = ?`)
       .get(`ai_env_cd_${prov}`) as { setting_value: string } | undefined;
@@ -1111,20 +1171,28 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
     totalConfiguredCount += 1;
     if (envCdMs && Number.isFinite(envCdMs) && envCdMs > nowMs) {
       inCooldownCount += 1;
+      hardQuotaCooldownCount += 1;
       continue;
     }
 
-    available.push({
+    const cred: ResolvedAiCredential = {
       id: `env:${prov}`,
       provider: prov,
       label: `${getDefaultLabelForProvider(prov)} (.env)`,
       model: '',
       apiKey: envKey,
       source: 'env'
-    });
+    };
+    if (isProviderRateLimited(cred.id, nowMs)) {
+      deprioritized.push(cred);
+    } else {
+      healthy.push(cred);
+    }
   }
 
-  return { available, inCooldownCount, totalConfiguredCount };
+  // Healthy providers are tried first; briefly RPM-limited providers stay available as last-resort in the same list
+  const available = [...healthy, ...deprioritized];
+  return { available, inCooldownCount, hardQuotaCooldownCount, totalConfiguredCount };
 }
 
 export function upsertAiProviderConfig(input: {
@@ -1132,6 +1200,7 @@ export function upsertAiProviderConfig(input: {
   provider: AiProviderKind | string;
   label?: string;
   model?: string;
+  baseUrl?: string;
   apiKey?: string;
   enabled?: boolean;
 }): { config: AiInboxConfig; provider: SafeAiProviderView } {
@@ -1145,6 +1214,12 @@ export function upsertAiProviderConfig(input: {
       ? input.label.trim().slice(0, 60)
       : getDefaultLabelForProvider(providerKind);
   const cleanModel = typeof input.model === 'string' ? input.model.trim().slice(0, 80) : '';
+  const hasBaseUrlInput = typeof input.baseUrl === 'string';
+  const rawBaseUrl = hasBaseUrlInput ? String(input.baseUrl).trim() : '';
+  if (rawBaseUrl && !/^https?:\/\/\S+$/i.test(rawBaseUrl)) {
+    throw new Error('Base URL must start with http:// or https://');
+  }
+  const cleanBaseUrl = rawBaseUrl ? rawBaseUrl.replace(/\/+$/, '').slice(0, 240) : '';
 
   const list = cur.providers.slice();
   const idx = cleanId ? list.findIndex((p) => p.id === cleanId) : -1;
@@ -1154,16 +1229,19 @@ export function upsertAiProviderConfig(input: {
     const prev = list[idx];
     const nextEncrypted = cleanKey ? encryptAiApiKey(cleanKey) : prev.encryptedKey;
     const nextMasked = cleanKey ? maskApiKey(cleanKey) : prev.maskedKey;
+    const modelChanged = typeof input.model === 'string' && cleanModel !== prev.model;
+    const nextBaseUrl = hasBaseUrlInput ? cleanBaseUrl : prev.baseUrl || '';
     list[idx] = {
       ...prev,
       provider: providerKind,
       label: typeof input.label === 'string' ? cleanLabel : prev.label,
       model: typeof input.model === 'string' ? cleanModel : prev.model,
+      ...(nextBaseUrl ? { baseUrl: nextBaseUrl } : { baseUrl: undefined }),
       enabled: typeof input.enabled === 'boolean' ? input.enabled : prev.enabled,
       encryptedKey: nextEncrypted,
       maskedKey: nextMasked,
-      quotaCooldownUntil: cleanKey || input.enabled === true ? null : prev.quotaCooldownUntil,
-      lastError: cleanKey || input.enabled === true ? null : prev.lastError,
+      quotaCooldownUntil: cleanKey || input.enabled === true || modelChanged ? null : prev.quotaCooldownUntil,
+      lastError: cleanKey || input.enabled === true || modelChanged ? null : prev.lastError,
       updatedAt: nowIso
     };
   } else {
@@ -1177,6 +1255,7 @@ export function upsertAiProviderConfig(input: {
       provider: providerKind,
       label: cleanLabel,
       model: cleanModel,
+      ...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
       enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
       priority: list.length,
       encryptedKey: cleanKey ? encryptAiApiKey(cleanKey) : '',
@@ -1191,13 +1270,17 @@ export function upsertAiProviderConfig(input: {
   // Adding or editing a key clears global all-quota pause so the new/updated key is retried immediately
   if (providerKind === 'xkiro') {
     clearXkiroModelCooldowns();
+  } else if (providerKind === 'groq') {
+    clearGroqModelCooldowns();
   }
+  clearProviderRateLimitHints();
   try {
     db.prepare(`DELETE FROM bot_settings WHERE setting_key = ?`).run(`ai_env_cd_${providerKind}`);
   } catch {}
   const nextCfg = saveAiInboxConfig({
     providers: list,
-    allQuotaPausedUntil: null
+    allQuotaPausedUntil: null,
+    allQuotaLastTriggeredAt: null
   });
   const view = getSafeAiProviders().find((v) => v.id === targetId)!;
   return { config: nextCfg, provider: view };
@@ -1210,7 +1293,11 @@ export function deleteAiProviderConfig(id: string): { config: AiInboxConfig; del
   if (next.length === cur.providers.length) {
     return { config: cur, deleted: false };
   }
-  const config = saveAiInboxConfig({ providers: next });
+  const config = saveAiInboxConfig({
+    providers: next,
+    allQuotaPausedUntil: null,
+    allQuotaLastTriggeredAt: null
+  });
   return { config, deleted: true };
 }
 
@@ -1258,9 +1345,11 @@ export function setAiProviderAsPrimary(id: string): {
   } else if (promoted.provider === 'groq') {
     clearGroqModelCooldowns();
   }
+  clearProviderRateLimitHints();
   const config = saveAiInboxConfig({
     providers: list.map((p, pIdx) => ({ ...p, priority: pIdx })),
-    allQuotaPausedUntil: null
+    allQuotaPausedUntil: null,
+    allQuotaLastTriggeredAt: null
   });
   const view = getSafeAiProviders().find((v) => v.id === cleanId) || null;
   return { config, provider: view };
@@ -1270,6 +1359,7 @@ export function clearAllAiCooldowns(): AiInboxConfig {
   const cur = readAiInboxConfig();
   clearXkiroModelCooldowns();
   clearGroqModelCooldowns();
+  clearProviderRateLimitHints();
   try {
     db.prepare(`DELETE FROM bot_settings WHERE setting_key LIKE 'ai_env_cd_%'`).run();
   } catch {}
@@ -1291,12 +1381,19 @@ export function markAiProviderExecutionResult(
     ok: boolean;
     isHardQuota?: boolean;
     isRateLimit?: boolean;
+    isAuth?: boolean;
     isQuota?: boolean;
     cooldownMs?: number;
     errorSummary?: string;
   }
 ): void {
   const nowIso = new Date().toISOString();
+  if (result.ok) {
+    providerRateLimitHints.delete(credId);
+  } else if (result.isRateLimit && !result.isHardQuota) {
+    markProviderRateLimitHint(credId, result.cooldownMs || 12_000);
+  }
+
   if (credId.startsWith('env:')) {
     const key = `ai_env_cd_${provider}`;
     try {
@@ -1306,7 +1403,8 @@ export function markAiProviderExecutionResult(
         if (cur.allQuotaPausedUntil) {
           saveAiInboxConfig({ allQuotaPausedUntil: null, allQuotaLastTriggeredAt: null });
         }
-      } else if ((result.isHardQuota || result.isRateLimit) && result.cooldownMs && result.cooldownMs > 0) {
+      } else if (result.isHardQuota && result.cooldownMs && result.cooldownMs > 0) {
+        // ONLY persist env provider cooldown on true daily/billing hard quota exhaustion
         const untilIso = new Date(Date.now() + result.cooldownMs).toISOString();
         db.prepare(
           `INSERT INTO bot_settings (setting_key, setting_value, category, updated_at)
@@ -1332,10 +1430,11 @@ export function markAiProviderExecutionResult(
     };
     saveAiInboxConfig({ providers: list, allQuotaPausedUntil: null, allQuotaLastTriggeredAt: null });
   } else {
-    // Only put provider into cooldown if it was a true hard quota or rate-limit backoff, NEVER for transient server errors
-    const shouldCooldown =
-      (result.isHardQuota || result.isRateLimit) && result.cooldownMs && result.cooldownMs > 0;
-    const untilIso = shouldCooldown
+    // ONLY persist quotaCooldownUntil on true hard quota (or explicit auth error) — NEVER on brief RPM rate limits or transient errors
+    const shouldPersistCooldown =
+      (result.isHardQuota === true || result.isAuth === true) &&
+      Boolean(result.cooldownMs && result.cooldownMs > 0);
+    const untilIso = shouldPersistCooldown
       ? new Date(Date.now() + (result.cooldownMs || 0)).toISOString()
       : null;
     list[idx] = {
@@ -1358,8 +1457,8 @@ export function getAiQuotaPauseState(nowMs = Date.now()): {
   if (creds.available.length > 0) {
     return { paused: false, until: null, remainingSeconds: 0 };
   }
-  // Only paused if all providers are in cooldown AND allQuotaPausedUntil is explicitly active in the future
-  if (creds.totalConfiguredCount > 0 && creds.inCooldownCount >= creds.totalConfiguredCount) {
+  // Only paused if ALL configured providers exhausted true daily/credit hard quota AND allQuotaPausedUntil is active
+  if (creds.totalConfiguredCount > 0 && creds.hardQuotaCooldownCount >= creds.totalConfiguredCount) {
     const untilMs = cfg.allQuotaPausedUntil ? Date.parse(cfg.allQuotaPausedUntil) : 0;
     if (untilMs && Number.isFinite(untilMs) && untilMs > nowMs) {
       return {
@@ -1388,10 +1487,413 @@ export function setAllAiQuotaPaused(durationMs = 5 * 60_000): {
 }
 
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-export const rawDb = new DatabaseSync(DB_PATH);
-rawDb.exec(
-  'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -32000;'
-);
+
+export function isSqliteCorruptError(err: unknown): boolean {
+  if (!err) return false;
+  const e = err as any;
+  const code = String(e?.code || '').toUpperCase();
+  const errcode = Number(e?.errcode);
+  const msg = String(e?.message || e || '').toLowerCase();
+  return (
+    code === 'SQLITE_CORRUPT' ||
+    code === 'SQLITE_NOTADB' ||
+    errcode === 11 ||
+    errcode === 26 ||
+    msg.includes('database disk image is malformed') ||
+    msg.includes('sqlite_corrupt') ||
+    msg.includes('file is not a database') ||
+    msg.includes('malformed')
+  );
+}
+
+const dbPostInitHooks: Array<() => void> = [];
+
+export function registerDbPostInitHook(fn: () => void): void {
+  if (typeof fn === 'function' && !dbPostInitHooks.includes(fn)) {
+    dbPostInitHooks.push(fn);
+  }
+}
+
+function applyMainDbPragmas(targetDb: InstanceType<typeof DatabaseSync>): void {
+  targetDb.exec(
+    'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -32000;'
+  );
+}
+
+function verifyMainDbQuickCheck(targetDb: InstanceType<typeof DatabaseSync>): void {
+  const rows = targetDb.prepare('PRAGMA quick_check').all() as Array<{ quick_check?: string }>;
+  const status = String(rows?.[0]?.quick_check || '').trim().toLowerCase();
+  if (status !== 'ok') {
+    throw new Error(`database disk image is malformed (quick_check: ${status || 'failed'})`);
+  }
+}
+
+function initializeMainDbSchema(targetDb: InstanceType<typeof DatabaseSync>): void {
+  applyMainDbPragmas(targetDb);
+  targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS premium_emojis (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      custom_emoji_id TEXT NOT NULL UNIQUE,
+      label TEXT NOT NULL,
+      fallback_emoji TEXT NOT NULL DEFAULT '✨',
+      category_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS post_emoji_mappings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      standard_emoji TEXT NOT NULL,
+      custom_emoji_id TEXT NOT NULL,
+      fallback_emoji TEXT NOT NULL DEFAULT '✨',
+      priority INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(standard_emoji, custom_emoji_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS bot_emoji_mappings (
+      standard_emoji_key TEXT PRIMARY KEY,
+      standard_emoji TEXT NOT NULL,
+      custom_emoji_id TEXT NOT NULL,
+      fallback_emoji TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS bot_users (
+      user_id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      username TEXT,
+      last_seen TEXT NOT NULL DEFAULT (datetime('now')),
+      banned INTEGER NOT NULL DEFAULT 0,
+      uses INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS post_drafts (
+      admin_id INTEGER PRIMARY KEY,
+      step TEXT NOT NULL DEFAULT 'idle',
+      media_type TEXT NOT NULL DEFAULT 'none',
+      media_file_id TEXT,
+      raw_text TEXT NOT NULL DEFAULT '',
+      raw_entities_json TEXT NOT NULL DEFAULT '[]',
+      rendered_text TEXT NOT NULL DEFAULT '',
+      rendered_entities_json TEXT NOT NULL DEFAULT '[]',
+      used_combinations_json TEXT NOT NULL DEFAULT '[]',
+      custom_buttons_json TEXT NOT NULL DEFAULT '[]',
+      btn_draft_json TEXT NOT NULL DEFAULT '{}',
+      pending_bot_emoji TEXT,
+      panel_chat_id INTEGER,
+      panel_message_id INTEGER,
+      panel_is_media INTEGER NOT NULL DEFAULT 0,
+      preview_message_id INTEGER,
+      posted_chat_id TEXT,
+      posted_message_id INTEGER,
+      posted_target_title TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS user_targets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      chat_id TEXT NOT NULL,
+      chat_type TEXT NOT NULL DEFAULT 'channel',
+      title TEXT NOT NULL,
+      username TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(user_id, chat_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS force_sub_chats (
+      chat_id TEXT PRIMARY KEY,
+      username TEXT,
+      title TEXT NOT NULL,
+      invite_link TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS join_requests (
+      chat_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      requested_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (chat_id, user_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_accounts (
+      admin_id TEXT PRIMARY KEY,
+      name TEXT NOT NULL DEFAULT '',
+      username TEXT,
+      password_hash TEXT NOT NULL,
+      permissions_json TEXT NOT NULL DEFAULT '{}',
+      is_super INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_sessions (
+      token_hash TEXT PRIMARY KEY,
+      admin_id TEXT NOT NULL,
+      remember INTEGER NOT NULL DEFAULT 0,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS bot_settings (
+      setting_key TEXT PRIMARY KEY,
+      setting_value TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'general',
+      updated_by INTEGER,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS activity_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      actor_role TEXT NOT NULL DEFAULT 'system',
+      actor_id TEXT,
+      actor_name TEXT,
+      action_type TEXT NOT NULL,
+      target_type TEXT,
+      target_id TEXT,
+      target_name TEXT,
+      details TEXT NOT NULL DEFAULT '',
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_action_type ON activity_logs(action_type, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_activity_logs_target ON activity_logs(target_id, created_at DESC);
+  `);
+
+  for (const col of [
+    'ALTER TABLE post_drafts ADD COLUMN pending_bot_emoji TEXT',
+    'ALTER TABLE post_drafts ADD COLUMN panel_chat_id INTEGER',
+    'ALTER TABLE post_drafts ADD COLUMN panel_message_id INTEGER',
+    'ALTER TABLE post_drafts ADD COLUMN panel_is_media INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE post_drafts ADD COLUMN preview_message_id INTEGER',
+    'ALTER TABLE post_drafts ADD COLUMN posted_chat_id TEXT',
+    'ALTER TABLE post_drafts ADD COLUMN posted_message_id INTEGER',
+    'ALTER TABLE post_drafts ADD COLUMN posted_target_title TEXT',
+    "ALTER TABLE post_drafts ADD COLUMN custom_buttons_json TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE post_drafts ADD COLUMN btn_draft_json TEXT NOT NULL DEFAULT '{}'",
+    'ALTER TABLE bot_users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE bot_users ADD COLUMN uses INTEGER NOT NULL DEFAULT 0'
+  ]) {
+    try {
+      targetDb.exec(col);
+    } catch (_) {}
+  }
+
+  targetDb.prepare(`INSERT OR IGNORE INTO categories (name) VALUES (?)`).run('General');
+}
+
+interface SalvagedTables {
+  categories: any[];
+  premium_emojis: any[];
+  post_emoji_mappings: any[];
+  bot_emoji_mappings: any[];
+  bot_users: any[];
+  force_sub_chats: any[];
+  admin_accounts: any[];
+  bot_settings: any[];
+  user_targets: any[];
+  bot_message_templates: any[];
+  bot_button_templates: any[];
+}
+
+function salvageIntactTables(sourceDb: InstanceType<typeof DatabaseSync> | null): SalvagedTables {
+  const out: SalvagedTables = {
+    categories: [],
+    premium_emojis: [],
+    post_emoji_mappings: [],
+    bot_emoji_mappings: [],
+    bot_users: [],
+    force_sub_chats: [],
+    admin_accounts: [],
+    bot_settings: [],
+    user_targets: [],
+    bot_message_templates: [],
+    bot_button_templates: []
+  };
+  if (!sourceDb) return out;
+  const readAll = (sql: string): any[] => {
+    try {
+      return sourceDb.prepare(sql).all() as any[];
+    } catch {
+      return [];
+    }
+  };
+  out.categories = readAll(`SELECT id, name, created_at FROM categories`);
+  out.premium_emojis = readAll(`SELECT custom_emoji_id, label, fallback_emoji, category_id, created_at FROM premium_emojis`);
+  out.post_emoji_mappings = readAll(`SELECT standard_emoji, custom_emoji_id, fallback_emoji, priority, created_at FROM post_emoji_mappings`);
+  out.bot_emoji_mappings = readAll(`SELECT standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at FROM bot_emoji_mappings`);
+  out.bot_users = readAll(`SELECT user_id, name, username, last_seen, banned, uses FROM bot_users`);
+  out.force_sub_chats = readAll(`SELECT chat_id, username, title, invite_link, created_at FROM force_sub_chats`);
+  out.admin_accounts = readAll(`SELECT admin_id, name, username, password_hash, permissions_json, is_super, created_at, updated_at FROM admin_accounts`);
+  out.bot_settings = readAll(`SELECT setting_key, setting_value, category, updated_by, updated_at FROM bot_settings`);
+  out.user_targets = readAll(`SELECT user_id, chat_id, chat_type, title, username, created_at FROM user_targets`);
+  out.bot_message_templates = readAll(`SELECT template_key, label, category, text, default_text, variables_json, updated_at FROM bot_message_templates`);
+  out.bot_button_templates = readAll(`SELECT button_key, kind, group_name, label, emoji, style, default_label, default_emoji, default_style, updated_at FROM bot_button_templates`);
+  return out;
+}
+
+function restoreSalvagedTables(targetDb: InstanceType<typeof DatabaseSync>, salvaged: SalvagedTables): void {
+  const safeInsert = (rows: any[], sql: string, mapRow: (r: any) => any[]) => {
+    if (!rows.length) return;
+    try {
+      const stmt = targetDb.prepare(sql);
+      for (const r of rows) {
+        try {
+          stmt.run(...mapRow(r));
+        } catch {}
+      }
+    } catch {}
+  };
+
+  safeInsert(
+    salvaged.categories,
+    `INSERT OR IGNORE INTO categories (id, name, created_at) VALUES (?, ?, COALESCE(?, datetime('now')))`,
+    (r) => [r.id, r.name, r.created_at]
+  );
+  safeInsert(
+    salvaged.premium_emojis,
+    `INSERT OR IGNORE INTO premium_emojis (custom_emoji_id, label, fallback_emoji, category_id, created_at) VALUES (?, ?, COALESCE(?, '✨'), COALESCE(?, 1), COALESCE(?, datetime('now')))`,
+    (r) => [r.custom_emoji_id, r.label, r.fallback_emoji, r.category_id, r.created_at]
+  );
+  safeInsert(
+    salvaged.post_emoji_mappings,
+    `INSERT OR IGNORE INTO post_emoji_mappings (standard_emoji, custom_emoji_id, fallback_emoji, priority, created_at) VALUES (?, ?, COALESCE(?, '✨'), COALESCE(?, 0), COALESCE(?, datetime('now')))`,
+    (r) => [r.standard_emoji, r.custom_emoji_id, r.fallback_emoji, r.priority, r.created_at]
+  );
+  safeInsert(
+    salvaged.bot_emoji_mappings,
+    `INSERT OR REPLACE INTO bot_emoji_mappings (standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at) VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')))`,
+    (r) => [r.standard_emoji_key, r.standard_emoji, r.custom_emoji_id, r.fallback_emoji, r.updated_at]
+  );
+  safeInsert(
+    salvaged.bot_users,
+    `INSERT OR IGNORE INTO bot_users (user_id, name, username, last_seen, banned, uses) VALUES (?, ?, ?, COALESCE(?, datetime('now')), COALESCE(?, 0), COALESCE(?, 0))`,
+    (r) => [r.user_id, r.name, r.username ?? null, r.last_seen, r.banned, r.uses]
+  );
+  safeInsert(
+    salvaged.force_sub_chats,
+    `INSERT OR IGNORE INTO force_sub_chats (chat_id, username, title, invite_link, created_at) VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')))`,
+    (r) => [r.chat_id, r.username ?? null, r.title, r.invite_link ?? null, r.created_at]
+  );
+  safeInsert(
+    salvaged.admin_accounts,
+    `INSERT OR IGNORE INTO admin_accounts (admin_id, name, username, password_hash, permissions_json, is_super, created_at, updated_at) VALUES (?, COALESCE(?, ''), ?, ?, COALESCE(?, '{}'), COALESCE(?, 0), COALESCE(?, datetime('now')), COALESCE(?, datetime('now')))`,
+    (r) => [r.admin_id, r.name, r.username ?? null, r.password_hash, r.permissions_json, r.is_super, r.created_at, r.updated_at]
+  );
+  safeInsert(
+    salvaged.bot_settings,
+    `INSERT OR IGNORE INTO bot_settings (setting_key, setting_value, category, updated_by, updated_at) VALUES (?, COALESCE(?, ''), COALESCE(?, 'general'), ?, COALESCE(?, datetime('now')))`,
+    (r) => [r.setting_key, r.setting_value, r.category, r.updated_by ?? null, r.updated_at]
+  );
+  safeInsert(
+    salvaged.user_targets,
+    `INSERT OR IGNORE INTO user_targets (user_id, chat_id, chat_type, title, username, created_at) VALUES (?, ?, COALESCE(?, 'channel'), ?, ?, COALESCE(?, datetime('now')))`,
+    (r) => [r.user_id, r.chat_id, r.chat_type, r.title, r.username ?? null, r.created_at]
+  );
+  safeInsert(
+    salvaged.bot_message_templates,
+    `INSERT OR REPLACE INTO bot_message_templates (template_key, label, category, text, default_text, variables_json, updated_at) VALUES (?, ?, ?, ?, ?, COALESCE(?, '[]'), COALESCE(?, datetime('now')))`,
+    (r) => [r.template_key, r.label, r.category, r.text, r.default_text, r.variables_json, r.updated_at]
+  );
+  safeInsert(
+    salvaged.bot_button_templates,
+    `INSERT OR REPLACE INTO bot_button_templates (button_key, kind, group_name, label, emoji, style, default_label, default_emoji, default_style, updated_at) VALUES (?, ?, ?, ?, COALESCE(?, ''), COALESCE(?, 'primary'), ?, COALESCE(?, ''), COALESCE(?, 'primary'), COALESCE(?, datetime('now')))`,
+    (r) => [r.button_key, r.kind, r.group_name, r.label, r.emoji, r.style, r.default_label, r.default_emoji, r.default_style, r.updated_at]
+  );
+}
+
+function backupCorruptedDbFiles(dbFilePath: string): string {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const backupMainPath = `${dbFilePath}.corrupt.${stamp}.bak`;
+  for (const suffix of ['', '-wal', '-shm']) {
+    const src = `${dbFilePath}${suffix}`;
+    const dst = `${dbFilePath}${suffix}.corrupt.${stamp}.bak`;
+    try {
+      if (fs.existsSync(src)) {
+        fs.renameSync(src, dst);
+      }
+    } catch {
+      try {
+        if (fs.existsSync(src)) {
+          fs.copyFileSync(src, dst);
+          fs.unlinkSync(src);
+        }
+      } catch {}
+    }
+  }
+  return backupMainPath;
+}
+
+export let rawDb!: InstanceType<typeof DatabaseSync>;
+let isRecoveringMainDb = false;
+
+export function recoverCorruptedMainDb(reason = 'runtime', sourceErr?: unknown): void {
+  if (isRecoveringMainDb) return;
+  isRecoveringMainDb = true;
+  try {
+    let salvaged: SalvagedTables = salvageIntactTables(null);
+    if (rawDb) {
+      salvaged = salvageIntactTables(rawDb);
+      try {
+        rawDb.close();
+      } catch {}
+    } else if (fs.existsSync(DB_PATH)) {
+      try {
+        const probe = new DatabaseSync(DB_PATH);
+        salvaged = salvageIntactTables(probe);
+        try {
+          probe.close();
+        } catch {}
+      } catch {}
+    }
+
+    const backupPath = backupCorruptedDbFiles(DB_PATH);
+    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+    rawDb = new DatabaseSync(DB_PATH);
+    initializeMainDbSchema(rawDb);
+
+    for (const hook of dbPostInitHooks) {
+      try {
+        hook();
+      } catch {}
+    }
+
+    restoreSalvagedTables(rawDb, salvaged);
+    try {
+      invalidateEmojiCache();
+    } catch {}
+    console.warn(
+      `[DB RECOVERY] Backed up corrupted database to ${path.basename(backupPath)} and recreated clean schema (${reason}: ${(sourceErr as any)?.message || 'SQLite integrity error'}).`
+    );
+  } finally {
+    isRecoveringMainDb = false;
+  }
+}
+
+function openAndValidateMainDb(): void {
+  try {
+    rawDb = new DatabaseSync(DB_PATH);
+    applyMainDbPragmas(rawDb);
+    verifyMainDbQuickCheck(rawDb);
+    initializeMainDbSchema(rawDb);
+  } catch (err) {
+    if (isSqliteCorruptError(err)) {
+      recoverCorruptedMainDb('startup', err);
+      return;
+    }
+    throw err;
+  }
+}
+
+openAndValidateMainDb();
 
 type SqlParam = string | number | bigint | Uint8Array | null;
 type NamedParams = Record<string, SqlParam>;
@@ -1408,182 +1910,51 @@ function normalizeArgs(args: unknown[]): unknown[] {
 }
 
 export const db = {
-  exec: (sql: string) => rawDb.exec(sql),
-  close: () => rawDb.close(),
+  exec: (sql: string) => {
+    try {
+      return rawDb.exec(sql);
+    } catch (err) {
+      if (isSqliteCorruptError(err)) {
+        recoverCorruptedMainDb('exec', err);
+        return rawDb.exec(sql);
+      }
+      throw err;
+    }
+  },
+  close: () => {
+    try {
+      rawDb.close();
+    } catch {}
+  },
   prepare: (sql: string) => {
-    const stmt = rawDb.prepare(sql);
+    const execWithRecovery = <T>(
+      fn: (stmt: ReturnType<InstanceType<typeof DatabaseSync>['prepare']>) => T
+    ): T => {
+      try {
+        const stmt = rawDb.prepare(sql);
+        return fn(stmt);
+      } catch (err) {
+        if (isSqliteCorruptError(err)) {
+          recoverCorruptedMainDb('query', err);
+          const retryStmt = rawDb.prepare(sql);
+          return fn(retryStmt);
+        }
+        throw err;
+      }
+    };
     return {
-      run: (...a: unknown[]) => stmt.run(...(normalizeArgs(a) as any[])),
-      get: (...a: unknown[]) => stmt.get(...(normalizeArgs(a) as any[])) as any,
-      all: (...a: unknown[]) => stmt.all(...(normalizeArgs(a) as any[])) as any[]
+      run: (...a: unknown[]) => execWithRecovery((stmt) => stmt.run(...(normalizeArgs(a) as any[]))),
+      get: (...a: unknown[]) => execWithRecovery((stmt) => stmt.get(...(normalizeArgs(a) as any[])) as any),
+      all: (...a: unknown[]) => execWithRecovery((stmt) => stmt.all(...(normalizeArgs(a) as any[])) as any[])
     };
   }
 };
-
-db.exec(`
-  CREATE TABLE IF NOT EXISTS categories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS premium_emojis (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    custom_emoji_id TEXT NOT NULL UNIQUE,
-    label TEXT NOT NULL,
-    fallback_emoji TEXT NOT NULL DEFAULT '✨',
-    category_id INTEGER NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS post_emoji_mappings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    standard_emoji TEXT NOT NULL,
-    custom_emoji_id TEXT NOT NULL,
-    fallback_emoji TEXT NOT NULL DEFAULT '✨',
-    priority INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(standard_emoji, custom_emoji_id)
-  );
-
-  CREATE TABLE IF NOT EXISTS bot_emoji_mappings (
-    standard_emoji_key TEXT PRIMARY KEY,
-    standard_emoji TEXT NOT NULL,
-    custom_emoji_id TEXT NOT NULL,
-    fallback_emoji TEXT NOT NULL,
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS bot_users (
-    user_id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    username TEXT,
-    last_seen TEXT NOT NULL DEFAULT (datetime('now')),
-    banned INTEGER NOT NULL DEFAULT 0,
-    uses INTEGER NOT NULL DEFAULT 0
-  );
-
-  CREATE TABLE IF NOT EXISTS post_drafts (
-    admin_id INTEGER PRIMARY KEY,
-    step TEXT NOT NULL DEFAULT 'idle',
-    media_type TEXT NOT NULL DEFAULT 'none',
-    media_file_id TEXT,
-    raw_text TEXT NOT NULL DEFAULT '',
-    raw_entities_json TEXT NOT NULL DEFAULT '[]',
-    rendered_text TEXT NOT NULL DEFAULT '',
-    rendered_entities_json TEXT NOT NULL DEFAULT '[]',
-    used_combinations_json TEXT NOT NULL DEFAULT '[]',
-    custom_buttons_json TEXT NOT NULL DEFAULT '[]',
-    btn_draft_json TEXT NOT NULL DEFAULT '{}',
-    pending_bot_emoji TEXT,
-    panel_chat_id INTEGER,
-    panel_message_id INTEGER,
-    panel_is_media INTEGER NOT NULL DEFAULT 0,
-    preview_message_id INTEGER,
-    posted_chat_id TEXT,
-    posted_message_id INTEGER,
-    posted_target_title TEXT,
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS user_targets (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    chat_id TEXT NOT NULL,
-    chat_type TEXT NOT NULL DEFAULT 'channel',
-    title TEXT NOT NULL,
-    username TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(user_id, chat_id)
-  );
-
-  CREATE TABLE IF NOT EXISTS force_sub_chats (
-    chat_id TEXT PRIMARY KEY,
-    username TEXT,
-    title TEXT NOT NULL,
-    invite_link TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS join_requests (
-    chat_id TEXT NOT NULL,
-    user_id INTEGER NOT NULL,
-    requested_at TEXT NOT NULL DEFAULT (datetime('now')),
-    PRIMARY KEY (chat_id, user_id)
-  );
-
-  CREATE TABLE IF NOT EXISTS admin_accounts (
-    admin_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL DEFAULT '',
-    username TEXT,
-    password_hash TEXT NOT NULL,
-    permissions_json TEXT NOT NULL DEFAULT '{}',
-    is_super INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS admin_sessions (
-    token_hash TEXT PRIMARY KEY,
-    admin_id TEXT NOT NULL,
-    remember INTEGER NOT NULL DEFAULT 0,
-    expires_at TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS bot_settings (
-    setting_key TEXT PRIMARY KEY,
-    setting_value TEXT NOT NULL DEFAULT '',
-    category TEXT NOT NULL DEFAULT 'general',
-    updated_by INTEGER,
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-
-  CREATE TABLE IF NOT EXISTS activity_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    actor_role TEXT NOT NULL DEFAULT 'system',
-    actor_id TEXT,
-    actor_name TEXT,
-    action_type TEXT NOT NULL,
-    target_type TEXT,
-    target_id TEXT,
-    target_name TEXT,
-    details TEXT NOT NULL DEFAULT '',
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_activity_logs_action_type ON activity_logs(action_type, created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_activity_logs_target ON activity_logs(target_id, created_at DESC);
-`);
-
-for (const col of [
-  'ALTER TABLE post_drafts ADD COLUMN pending_bot_emoji TEXT',
-  'ALTER TABLE post_drafts ADD COLUMN panel_chat_id INTEGER',
-  'ALTER TABLE post_drafts ADD COLUMN panel_message_id INTEGER',
-  'ALTER TABLE post_drafts ADD COLUMN panel_is_media INTEGER NOT NULL DEFAULT 0',
-  'ALTER TABLE post_drafts ADD COLUMN preview_message_id INTEGER',
-  'ALTER TABLE post_drafts ADD COLUMN posted_chat_id TEXT',
-  'ALTER TABLE post_drafts ADD COLUMN posted_message_id INTEGER',
-  'ALTER TABLE post_drafts ADD COLUMN posted_target_title TEXT',
-  "ALTER TABLE post_drafts ADD COLUMN custom_buttons_json TEXT NOT NULL DEFAULT '[]'",
-  "ALTER TABLE post_drafts ADD COLUMN btn_draft_json TEXT NOT NULL DEFAULT '{}'",
-  'ALTER TABLE bot_users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0',
-  'ALTER TABLE bot_users ADD COLUMN uses INTEGER NOT NULL DEFAULT 0'
-]) {
-  try {
-    db.exec(col);
-  } catch (_) {}
-}
-
-db.prepare(`INSERT OR IGNORE INTO categories (name) VALUES (?)`).run('General');
 
 export const getDefaultCategory = () =>
   db.prepare(`SELECT * FROM categories ORDER BY id ASC LIMIT 1`).get() as { id: number; name: string };
 
 export function normKey(e: string | null | undefined): string {
-  return String(e || '').replace(/[\uFE0E\uFE0F]/g, '');
+  return String(e || '').replace(/[\uFE0E\uFE0F]/g, '').trim();
 }
 
 // Shared emoji memory cache for the bot + admin panel
@@ -1679,9 +2050,12 @@ export function rebuildEmojiMemoryCache(): void {
     .all() as BotEmojiRow[];
 
   for (const bm of botMaps) {
-    if (bm.standard_emoji_key) {
-      botEmojiMemoryMap.set(String(bm.standard_emoji_key), bm);
-    }
+    const kFromKey = normKey(bm.standard_emoji_key);
+    const kFromEmoji = normKey(bm.standard_emoji);
+    const rawKey = String(bm.standard_emoji_key || '').trim();
+    if (kFromKey) botEmojiMemoryMap.set(kFromKey, bm);
+    if (kFromEmoji) botEmojiMemoryMap.set(kFromEmoji, bm);
+    if (rawKey) botEmojiMemoryMap.set(rawKey, bm);
   }
 
   emojiCacheDirty = false;

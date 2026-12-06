@@ -12,6 +12,11 @@ interface AuthGateProps {
   authChecked: boolean;
   authenticated: boolean;
   needsBootstrap: boolean;
+  miniAppDenied?: {
+    denied: boolean;
+    message: string;
+    telegramUserId?: string;
+  } | null;
   skipLoading?: boolean;
   accentColors?: [string, string];
   onAuthSuccess: (admin: AuthAdminInfo, remember: boolean, sessionToken?: string) => void;
@@ -54,6 +59,7 @@ export default function AuthGate({
   authChecked,
   authenticated,
   needsBootstrap,
+  miniAppDenied = null,
   skipLoading = false,
   accentColors,
   onAuthSuccess,
@@ -673,93 +679,166 @@ export default function AuthGate({
       ) : null}
 
       <section className={`screen${phase === 'login' ? ' in' : ''}`} id="login">
-        <form
-          className={`card${shakeForm ? ' shake' : ''}`}
-          id="form"
-          autoComplete="on"
-          noValidate
-          onSubmit={handleSubmit}
-        >
-          <h1 className="card-title">Dark Team</h1>
-          {needsBootstrap ? (
-            <p className="setup-hint">Create first admin account (Telegram User ID &amp; Password)</p>
-          ) : null}
-          <div className="field">
-            <input
-              ref={adminInputRef}
-              type="text"
-              id="adminId"
-              name="username"
-              placeholder={needsBootstrap ? 'Telegram User ID' : 'Admin ID'}
-              aria-label="Admin ID"
-              autoComplete="username"
-              autoCapitalize="off"
-              spellCheck={false}
-              value={adminId}
-              onChange={(e) => setAdminId(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <input
-              type={showPass ? 'text' : 'password'}
-              id="adminPass"
-              name="password"
-              placeholder="Admin Password"
-              aria-label="Admin Password"
-              autoComplete={needsBootstrap ? 'new-password' : 'current-password'}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-            />
-            <button
-              type="button"
-              className="toggle"
-              id="toggle"
-              aria-label={showPass ? 'Hide password' : 'Show password'}
-              onClick={() => setShowPass((v) => !v)}
+        {miniAppDenied?.denied ? (
+          <div className="card" id="accessDeniedCard" role="alert">
+            <div
+              style={{
+                width: 56,
+                height: 56,
+                margin: '0 auto 16px',
+                borderRadius: 16,
+                display: 'grid',
+                placeItems: 'center',
+                background: 'color-mix(in srgb, var(--ag-danger) 18%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--ag-danger) 42%, transparent)',
+                color: 'var(--ag-danger)'
+              }}
             >
               <svg
-                width="20"
-                height="20"
+                width="28"
+                height="28"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
-                strokeWidth="1.8"
+                strokeWidth="2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               >
-                <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" />
-                <circle cx="12" cy="12" r="3" />
-                <path id="slash" d="M3 3l18 18" style={{ display: showPass ? 'block' : 'none' }} />
+                <path d="M12 3l7 3v5c0 4.5-3 8.3-7 9.8C8 19.3 5 15.5 5 11V6l7-3z" />
+                <path d="M9.5 9.5l5 5M14.5 9.5l-5 5" />
               </svg>
+            </div>
+            <h1 className="card-title" style={{ marginBottom: 10 }}>
+              Access Denied
+            </h1>
+            <p
+              style={{
+                margin: '0 0 16px',
+                textAlign: 'center',
+                fontSize: 14,
+                lineHeight: 1.5,
+                color: 'var(--ag-muted)'
+              }}
+            >
+              {miniAppDenied.message ||
+                'Your Telegram account is not authorized to access this Admin Panel.'}
+            </p>
+            {miniAppDenied.telegramUserId ? (
+              <p
+                style={{
+                  margin: '0 0 20px',
+                  textAlign: 'center',
+                  fontSize: 12.5,
+                  color: 'var(--ag-muted)',
+                  fontVariantNumeric: 'tabular-nums'
+                }}
+              >
+                Telegram ID: {miniAppDenied.telegramUserId}
+              </p>
+            ) : null}
+            {typeof (window as any)?.Telegram?.WebApp?.close === 'function' ? (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  try {
+                    (window as any).Telegram.WebApp.close();
+                  } catch {}
+                }}
+              >
+                Close Mini App
+              </button>
+            ) : null}
+          </div>
+        ) : (
+          <form
+            className={`card${shakeForm ? ' shake' : ''}`}
+            id="form"
+            autoComplete="on"
+            noValidate
+            onSubmit={handleSubmit}
+          >
+            <h1 className="card-title">Dark Team</h1>
+            {needsBootstrap ? (
+              <p className="setup-hint">Create first admin account (Telegram User ID &amp; Password)</p>
+            ) : null}
+            <div className="field">
+              <input
+                ref={adminInputRef}
+                type="text"
+                id="adminId"
+                name="username"
+                placeholder={needsBootstrap ? 'Telegram User ID' : 'Admin ID'}
+                aria-label="Admin ID"
+                autoComplete="username"
+                autoCapitalize="off"
+                spellCheck={false}
+                value={adminId}
+                onChange={(e) => setAdminId(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <input
+                type={showPass ? 'text' : 'password'}
+                id="adminPass"
+                name="password"
+                placeholder="Admin Password"
+                aria-label="Admin Password"
+                autoComplete={needsBootstrap ? 'new-password' : 'current-password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+              <button
+                type="button"
+                className="toggle"
+                id="toggle"
+                aria-label={showPass ? 'Hide password' : 'Show password'}
+                onClick={() => setShowPass((v) => !v)}
+              >
+                <svg
+                  width="20"
+                  height="20"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" />
+                  <circle cx="12" cy="12" r="3" />
+                  <path id="slash" d="M3 3l18 18" style={{ display: showPass ? 'block' : 'none' }} />
+                </svg>
+              </button>
+            </div>
+            <label className="remember">
+              <input
+                type="checkbox"
+                id="remember"
+                checked={remember}
+                onChange={(e) => setRemember(e.target.checked)}
+              />
+              <span className="box">
+                <svg viewBox="0 0 24 24">
+                  <path d="M5 12.5l4.5 4.5L19 7.5" />
+                </svg>
+              </span>
+              <span>Remember me</span>
+            </label>
+            <button className="btn" id="submit" type="submit" disabled={submitting}>
+              {submitting
+                ? needsBootstrap
+                  ? 'Setting up...'
+                  : 'Logging in...'
+                : needsBootstrap
+                  ? 'Setup & Login'
+                  : 'Login'}
             </button>
-          </div>
-          <label className="remember">
-            <input
-              type="checkbox"
-              id="remember"
-              checked={remember}
-              onChange={(e) => setRemember(e.target.checked)}
-            />
-            <span className="box">
-              <svg viewBox="0 0 24 24">
-                <path d="M5 12.5l4.5 4.5L19 7.5" />
-              </svg>
-            </span>
-            <span>Remember me</span>
-          </label>
-          <button className="btn" id="submit" type="submit" disabled={submitting}>
-            {submitting
-              ? needsBootstrap
-                ? 'Setting up...'
-                : 'Logging in...'
-              : needsBootstrap
-                ? 'Setup & Login'
-                : 'Login'}
-          </button>
-          <div className={`err${errorMsg ? ' show' : ''}`} id="err" role="alert">
-            {errorMsg}
-          </div>
-        </form>
+            <div className={`err${errorMsg ? ' show' : ''}`} id="err" role="alert">
+              {errorMsg}
+            </div>
+          </form>
+        )}
       </section>
     </div>
   );

@@ -71,46 +71,77 @@ export function describeAiToolAction(toolName?: string): string {
     case 'audio':
       return 'Processing voice audio';
     case 'search_activity_logs':
+    case 'recall_history':
       return 'Checking activity logs';
+    case 'broadcast_message':
+      return 'Broadcasting message';
     case 'get_bot_overview_stats':
+    case 'get_bot_status':
     case 'list_users':
+    case 'get_user_details':
     case 'list_force_sub_chats':
     case 'list_managed_channels':
     case 'list_message_templates':
+    case 'list_bot_templates':
     case 'list_bot_settings':
+    case 'get_bot_settings':
+    case 'read_bot_config':
     case 'list_emoji_mappings':
     case 'get_ai_inbox_settings':
+    case 'get_ai_config':
+    case 'list_ai_instructions':
     case 'get_ap_config':
+    case 'get_post_draft':
       return 'Reading bot data';
     case 'update_ap_config':
+    case 'set_ap_config':
+    case 'clear_ap_config':
       return 'Updating /ap link settings';
     case 'toggle_inbox_ai':
+    case 'set_inbox_ai_enabled':
     case 'set_owner_presence':
     case 'add_ai_instruction_item':
     case 'update_ai_instruction_item':
     case 'delete_ai_instruction_item':
     case 'set_ai_instructions':
+    case 'update_ai_instruction':
     case 'reset_ai_instructions':
     case 'clear_ai_instructions':
+    case 'clear_ai_cooldowns':
       return 'Updating AI settings';
     case 'ban_user':
     case 'unban_user':
+    case 'set_user_ban':
     case 'set_admin_permissions':
     case 'remove_admin':
       return 'Updating user permissions';
     case 'create_or_update_post_draft':
+    case 'prepare_post_draft':
     case 'clear_post_draft':
     case 'send_message_to_chat':
+    case 'send_bot_message':
       return 'Preparing post or message';
     case 'add_force_sub_chat':
     case 'remove_force_sub_chat':
     case 'update_message_template':
+    case 'update_bot_template':
     case 'set_bot_setting':
+    case 'patch_bot_config':
     case 'delete_bot_setting':
+    case 'upsert_bot_emoji_mapping':
+    case 'delete_bot_emoji_mapping':
+    case 'manage_post_emoji_mapping':
       return 'Updating bot configuration';
     default:
       return toolName ? `Running ${toolName}` : 'Executing action';
   }
+}
+
+function resolveChatCompletionsEndpoint(baseUrl: string | undefined, defaultEndpoint: string): string {
+  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!clean) return defaultEndpoint;
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  return `${clean}/chat/completions`;
 }
 
 let currentLiveAiActivity: LiveAiActivitySnapshot = {
@@ -293,6 +324,7 @@ export function classifyAiApiError(err: unknown, httpStatus?: number): ErrorClas
     Number((err as any)?.status || (err as any)?.code || (err as any)?.statusCode || 0);
   const raw = String((err as any)?.message || err || 'Unknown error');
   const lower = raw.toLowerCase();
+  const chainHadNonHardQuota = Boolean((err as any)?._chainHadNonHardQuota);
 
   const isAuth =
     status === 401 ||
@@ -301,29 +333,51 @@ export function classifyAiApiError(err: unknown, httpStatus?: number): ErrorClas
       lower
     );
 
-  // Hard quota: ONLY explicit account-level credit/billing exhaustion or daily/monthly quota reached
-  const isHardQuota =
-    status === 402 ||
-    /insufficient_quota|credit balance is too low|credit balance|exceeded your current quota|out of credits|billing account|monthly limit|daily request limit|daily quota|plan limit|account is deactivated|quota has been exceeded for your current plan/i.test(
+  // Brief per-minute / burst rate-limit or retry-in-seconds signals (NEVER true account exhaustion)
+  const hasMinuteOrRetryHint =
+    /per[- ]min|requests? per min|tokens? per min|\brpm\b|\btpm\b|please retry in|retry in \d|try again in \d|retry[- ]after|rate.?limit|too many requests|free-models-per-min|overloaded|capacity|temporarily/i.test(
       lower
     );
 
-  // Rate limit: brief RPM/burst limits (429/529) that clear in seconds
-  const isRateLimit =
-    !isHardQuota &&
-    (status === 429 ||
-      status === 529 ||
-      /rate.?limit|too many requests|tokens per min|requests per min|rpm|tpm|resource_exhausted/i.test(
+  // Explicit daily/monthly/account credit or billing depletion signals
+  const hasBillingOrDailyDepletion =
+    status === 402 ||
+    /insufficient_quota|credit balance is too low|your credit balance|out of credits|billing hard limit|billing account|account is deactivated|monthly.*limit|daily.*limit|daily.*quota|requests per day|tokens per day|per_day|\brpd\b|\btpd\b|quota has been exceeded for your current plan/i.test(
+      lower
+    );
+
+  // Hard quota ONLY if explicitly depleted at daily/billing level AND not a mixed-model chain rate-limit/transient failure
+  const isHardQuota =
+    !isAuth &&
+    !chainHadNonHardQuota &&
+    hasBillingOrDailyDepletion &&
+    (!hasMinuteOrRetryHint ||
+      status === 402 ||
+      /insufficient_quota|out of credits|credit balance is too low|daily.*quota|daily.*limit|monthly.*limit|per_day/i.test(
         lower
       ));
 
+  // Rate limit: brief RPM/burst limits (429/529) that clear in seconds
+  const isRateLimit =
+    !isAuth &&
+    !isHardQuota &&
+    (status === 429 ||
+      status === 529 ||
+      hasMinuteOrRetryHint ||
+      /exceeded your current quota|quota exceeded|resource_exhausted/i.test(lower));
+
   // Transient errors: 500/502/503/504, network drops, timeouts
   const isTransient =
-    status >= 500 ||
-    status === 408 ||
-    /econnreset|etimedout|socket hang up|timeout|service unavailable|bad gateway|internal server error|overloaded|temporarily unavailable|server error|busy|network error/i.test(
-      lower
-    );
+    !isAuth &&
+    !isHardQuota &&
+    !isRateLimit &&
+    (status >= 500 ||
+      status === 408 ||
+      (err as any)?.name === 'TimeoutError' ||
+      (err as any)?.name === 'AbortError' ||
+      /econnreset|etimedout|socket hang up|timeout|timed out|service unavailable|bad gateway|internal server error|overloaded|temporarily unavailable|server error|busy|network error|fetch failed/i.test(
+        lower
+      ));
 
   // Backward-compatible alias for true quota exhaustion
   const isQuota = isHardQuota;
@@ -341,16 +395,16 @@ export function classifyAiApiError(err: unknown, httpStatus?: number): ErrorClas
     cooldownMs = 15 * 60_000;
     summary = 'Account quota/credit exhausted';
   } else if (isRateLimit) {
-    cooldownMs = 15_000; // 15 seconds brief RPM backoff
-    summary = 'Rate limit reached (429 - brief RPM backoff)';
+    cooldownMs = 12_000; // 12 seconds brief in-memory deprioritization (never locks out chatting)
+    summary = 'Rate limit reached (brief RPM backoff)';
   } else if (isAuth) {
-    cooldownMs = 10 * 60_000;
+    cooldownMs = 2 * 60_000;
     summary = 'Authentication or API key error';
   } else if (isModelUnsupported) {
     cooldownMs = 0;
     summary = 'Model unsupported';
   } else if (isTransient) {
-    cooldownMs = 0; // Transient server errors do NOT put provider into cooldown
+    cooldownMs = 0;
     summary = raw.slice(0, 110) || 'Transient server error';
   } else {
     cooldownMs = 0;
@@ -460,7 +514,8 @@ async function transcribeAudioViaWhisperEndpoint(
       headers: {
         Authorization: `Bearer ${apiKey}`
       },
-      body: form
+      body: form,
+      signal: AbortSignal.timeout(30_000)
     });
     if (!res.ok) return null;
     const json: any = await res.json().catch(() => null);
@@ -497,7 +552,8 @@ async function callOpenAiCompatibleChat(params: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${params.apiKey}`
     },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(45_000)
   });
 
   const data: any = await res.json().catch(() => ({}));
@@ -560,7 +616,8 @@ async function callAnthropicMessages(params: {
       'x-api-key': params.apiKey,
       'anthropic-version': '2023-06-01'
     },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(45_000)
   });
 
   const data: any = await res.json().catch(() => ({}));
@@ -635,16 +692,16 @@ export async function runMultiProviderInboxReply(params: {
   allQuotaExhausted: boolean;
   providerUsed: string | null;
 }> {
-  const { available, inCooldownCount, totalConfiguredCount } = getOrderedActiveAiCredentials();
+  const { available, hardQuotaCooldownCount, totalConfiguredCount } = getOrderedActiveAiCredentials();
   if (available.length === 0) {
-    if (totalConfiguredCount > 0 && inCooldownCount >= totalConfiguredCount) {
+    if (totalConfiguredCount > 0 && hardQuotaCooldownCount >= totalConfiguredCount) {
       recordAllQuotaPausedAudit('inbox');
     }
     return {
       text: '',
       reactionEmoji: null,
       silentSkip: true,
-      allQuotaExhausted: totalConfiguredCount > 0,
+      allQuotaExhausted: totalConfiguredCount > 0 && hardQuotaCooldownCount >= totalConfiguredCount,
       providerUsed: null
     };
   }
@@ -700,9 +757,25 @@ export async function runMultiProviderInboxReply(params: {
 
         const response = await callModel(primaryModel, primaryModel.includes('2.5')).catch(
           async (err: any) => {
-            const cls = classifyAiApiError(err);
-            if (cls.isModelUnsupported && primaryModel !== 'gemini-4-hydrogen') {
-              return callModel('gemini-4-hydrogen', false);
+            const cls = classifyAiApiError(err, err?.status);
+            if (
+              (cls.isModelUnsupported || cls.isRateLimit) &&
+              primaryModel !== 'gemini-2.5-flash'
+            ) {
+              return callModel('gemini-2.5-flash', true).catch((fallbackErr: any) => {
+                if (!cls.isHardQuota && typeof fallbackErr === 'object' && fallbackErr) {
+                  fallbackErr._chainHadNonHardQuota = true;
+                }
+                throw fallbackErr;
+              });
+            }
+            if ((cls.isModelUnsupported || cls.isRateLimit) && primaryModel === 'gemini-2.5-flash') {
+              return callModel('gemini-4-hydrogen', false).catch((fallbackErr: any) => {
+                if (!cls.isHardQuota && typeof fallbackErr === 'object' && fallbackErr) {
+                  fallbackErr._chainHadNonHardQuota = true;
+                }
+                throw fallbackErr;
+              });
             }
             throw err;
           }
@@ -725,6 +798,7 @@ export async function runMultiProviderInboxReply(params: {
       if (cred.provider === 'xkiro') {
         const modelChain = resolveXkiroModelChain(cred.model, hasAudio && !cachedTranscript);
         let xkiroLastErr: any = null;
+        let sawNonHardQuotaErr = false;
 
         for (const modelName of modelChain) {
           let userMessageContent: any = promptText;
@@ -771,7 +845,7 @@ export async function runMultiProviderInboxReply(params: {
               { role: 'user', content: userMessageContent }
             ];
             const res = await callOpenAiCompatibleChat({
-              endpoint: XKIRO_CHAT_ENDPOINT,
+              endpoint: resolveChatCompletionsEndpoint(cred.baseUrl, XKIRO_CHAT_ENDPOINT),
               apiKey: cred.apiKey,
               model: modelName,
               messages,
@@ -794,12 +868,18 @@ export async function runMultiProviderInboxReply(params: {
             if (mCls.isAuth) {
               throw mErr;
             }
-            // Mark model cooldown but continue trying next model in chain
-            markXkiroModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 15_000);
+            if (!mCls.isHardQuota) {
+              sawNonHardQuotaErr = true;
+            }
+            // Mark model cooldown briefly and keep trying all remaining models in chain
+            markXkiroModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 12_000);
           }
         }
 
         if (xkiroLastErr) {
+          if (sawNonHardQuotaErr && typeof xkiroLastErr === 'object') {
+            xkiroLastErr._chainHadNonHardQuota = true;
+          }
           throw xkiroLastErr;
         }
         continue;
@@ -834,6 +914,7 @@ export async function runMultiProviderInboxReply(params: {
 
         const groqChain = resolveGroqModelChain(cred.model);
         let groqLastErr: any = null;
+        let sawNonHardQuotaErr = false;
 
         for (const modelName of groqChain) {
           try {
@@ -843,7 +924,7 @@ export async function runMultiProviderInboxReply(params: {
               { role: 'user', content: groqPrompt }
             ];
             const res = await callOpenAiCompatibleChat({
-              endpoint: GROQ_CHAT_ENDPOINT,
+              endpoint: resolveChatCompletionsEndpoint(cred.baseUrl, GROQ_CHAT_ENDPOINT),
               apiKey: cred.apiKey,
               model: modelName,
               messages,
@@ -866,11 +947,17 @@ export async function runMultiProviderInboxReply(params: {
             if (mCls.isAuth) {
               throw mErr;
             }
-            markGroqModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 15_000);
+            if (!mCls.isHardQuota) {
+              sawNonHardQuotaErr = true;
+            }
+            markGroqModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 12_000);
           }
         }
 
         if (groqLastErr) {
+          if (sawNonHardQuotaErr && typeof groqLastErr === 'object') {
+            groqLastErr._chainHadNonHardQuota = true;
+          }
           throw groqLastErr;
         }
         continue;
@@ -907,10 +994,12 @@ export async function runMultiProviderInboxReply(params: {
       }
 
       if (cred.provider === 'openai' || cred.provider === 'xai') {
-        const endpoint =
+        const endpoint = resolveChatCompletionsEndpoint(
+          cred.baseUrl,
           cred.provider === 'xai'
             ? 'https://api.x.ai/v1/chat/completions'
-            : 'https://api.openai.com/v1/chat/completions';
+            : 'https://api.openai.com/v1/chat/completions'
+        );
         const model = cred.model || getDefaultModelForProvider(cred.provider, 'inbox');
         const messages = [
           { role: 'system', content: strictSystemInstruction },
@@ -970,6 +1059,7 @@ export async function runMultiProviderInboxReply(params: {
         ok: false,
         isHardQuota: cls.isHardQuota,
         isRateLimit: cls.isRateLimit,
+        isAuth: cls.isAuth,
         isQuota: cls.isQuota,
         cooldownMs: cls.cooldownMs,
         errorSummary: cls.summary
@@ -978,7 +1068,70 @@ export async function runMultiProviderInboxReply(params: {
     }
   }
 
-  // All providers failed. ONLY trigger account-wide quota pause if ALL attempted providers suffered hard quota exhaustion!
+  // One brief backoff retry if all attempted providers hit only transient/RPM limits (no true hard quota)
+  if (available.length > 0 && hardQuotaHitCount === 0) {
+    const retryCred = available[0];
+    if (retryCred.provider === 'gemini' || retryCred.provider === 'openai' || retryCred.provider === 'xai' || retryCred.provider === 'anthropic') {
+      await new Promise((r) => setTimeout(r, 1500));
+      try {
+        if (retryCred.provider === 'gemini') {
+          const ai = getGeminiClientForKey(retryCred.apiKey);
+          const m = retryCred.model || getDefaultModelForProvider('gemini', 'inbox');
+          const resp = await ai.models.generateContent({
+            model: m,
+            contents: [{ role: 'user', parts: buildGeminiParts(promptText, params.audioInput || null) }],
+            config: {
+              systemInstruction: strictSystemInstruction,
+              thinkingConfig: m.includes('2.5') ? { thinkingBudget: 0 } : { thinkingLevel: ThinkingLevel.LOW }
+            }
+          });
+          const parsed = parseInboxAiResponseWithReaction(String(resp.text || ''));
+          if (parsed.replyText) {
+            markAiProviderExecutionResult(retryCred.id, retryCred.provider, { ok: true });
+            return {
+              text: parsed.replyText,
+              reactionEmoji: parsed.reactionEmoji,
+              silentSkip: false,
+              allQuotaExhausted: false,
+              providerUsed: retryCred.label
+            };
+          }
+        } else if (retryCred.provider === 'openai' || retryCred.provider === 'xai') {
+          const endpoint =
+            retryCred.provider === 'xai'
+              ? 'https://api.x.ai/v1/chat/completions'
+              : 'https://api.openai.com/v1/chat/completions';
+          const model = retryCred.model || getDefaultModelForProvider(retryCred.provider, 'inbox');
+          const res = await callOpenAiCompatibleChat({
+            endpoint,
+            apiKey: retryCred.apiKey,
+            model,
+            messages: [
+              { role: 'system', content: strictSystemInstruction },
+              ...recentTurns.map((t) => ({ role: t.role, content: t.text })),
+              { role: 'user', content: promptText }
+            ],
+            maxTokens: 500
+          });
+          const parsed = parseInboxAiResponseWithReaction(res.contentText);
+          if (parsed.replyText) {
+            markAiProviderExecutionResult(retryCred.id, retryCred.provider, { ok: true });
+            return {
+              text: parsed.replyText,
+              reactionEmoji: parsed.reactionEmoji,
+              silentSkip: false,
+              allQuotaExhausted: false,
+              providerUsed: retryCred.label
+            };
+          }
+        }
+      } catch {
+        // Proceed to silent skip without triggering a false quota pause
+      }
+    }
+  }
+
+  // All providers failed. ONLY trigger account-wide quota pause if ALL attempted providers suffered true hard quota exhaustion!
   const allProvidersHitHardQuota = available.length > 0 && hardQuotaHitCount >= available.length;
   if (allProvidersHitHardQuota) {
     recordAllQuotaPausedAudit('inbox');
@@ -1007,12 +1160,12 @@ export async function runMultiProviderAgentTurn(params: {
   allFailed: boolean;
   allQuotaExhausted: boolean;
 }> {
-  const { available, inCooldownCount, totalConfiguredCount } = getOrderedActiveAiCredentials();
+  const { available, hardQuotaCooldownCount, totalConfiguredCount } = getOrderedActiveAiCredentials();
   if (available.length === 0) {
-    if (totalConfiguredCount > 0 && inCooldownCount >= totalConfiguredCount) {
+    if (totalConfiguredCount > 0 && hardQuotaCooldownCount >= totalConfiguredCount) {
       recordAllQuotaPausedAudit('agent');
       return {
-        text: '⚠️ সব AI Provider-এর quota/limit সাময়িকভাবে শেষ হয়েছে। Panel -> More -> AI Management থেকে নতুন API key যোগ করুন বা কিছুক্ষণ পর চেষ্টা করুন।',
+        text: '⚠️ সব AI Provider-এর ব্যালেন্স/ডেইলি কোটা শেষ হয়েছে। Panel -> More -> AI Management থেকে নতুন API key যোগ করুন বা Reset চাপুন।',
         exited: false,
         providerUsed: null,
         allFailed: true,
@@ -1020,7 +1173,7 @@ export async function runMultiProviderAgentTurn(params: {
       };
     }
     return {
-      text: '⚠️ কোনো AI API Key কনফিগার করা নেই। Panel -> More -> AI Management থেকে xKiro, Gemini, OpenAI, Claude বা Grok-এর API key সেট করুন, অথবা "বন্ধ করো" লিখে বের হন।',
+      text: '⚠️ কোনো সক্রিয় AI API Key পাওয়া যায়নি। Panel -> More -> AI Management থেকে API key যাচাই বা চালু করুন।',
       exited: false,
       providerUsed: null,
       allFailed: true,
@@ -1055,13 +1208,24 @@ export async function runMultiProviderAgentTurn(params: {
   const openAiKeyForWhisper = available.find((c) => c.provider === 'openai')?.apiKey || null;
   const groqKeyForWhisper = available.find((c) => c.provider === 'groq')?.apiKey || null;
   let hardQuotaHitCount = 0;
+  let totalToolsExecuted = 0;
 
-  for (const cred of available) {
-    let toolsExecutedInThisAttempt = 0;
-    try {
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass === 1) {
+      if (available.length === 0 || hardQuotaHitCount > 0 || totalToolsExecuted > 0) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    const passCreds = pass === 0 ? available : available.slice(0, 1);
+
+    for (const cred of passCreds) {
+      let toolsExecutedInThisAttempt = 0;
+      try {
       if (cred.provider === 'xkiro') {
         const modelChain = resolveXkiroModelChain(cred.model, hasAudio && !cachedTranscript);
         let xkiroLastErr: any = null;
+        let sawNonHardQuotaErr = false;
 
         for (const modelName of modelChain) {
           let userContent: any = effectiveText;
@@ -1121,7 +1285,7 @@ export async function runMultiProviderAgentTurn(params: {
                 detail: step === 0 ? 'Analyzing request' : 'Composing reply'
               });
               const res = await callOpenAiCompatibleChat({
-                endpoint: XKIRO_CHAT_ENDPOINT,
+                endpoint: resolveChatCompletionsEndpoint(cred.baseUrl, XKIRO_CHAT_ENDPOINT),
                 apiKey: cred.apiKey,
                 model: modelName,
                 messages,
@@ -1191,11 +1355,17 @@ export async function runMultiProviderAgentTurn(params: {
             if (toolsExecutedInThisAttempt > 0 && !mCls.isHardQuota && !mCls.isRateLimit) {
               throw mErr;
             }
-            markXkiroModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 15_000);
+            if (!mCls.isHardQuota) {
+              sawNonHardQuotaErr = true;
+            }
+            markXkiroModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 12_000);
           }
         }
 
         if (xkiroLastErr) {
+          if (sawNonHardQuotaErr && typeof xkiroLastErr === 'object') {
+            xkiroLastErr._chainHadNonHardQuota = true;
+          }
           throw xkiroLastErr;
         }
         continue;
@@ -1213,6 +1383,7 @@ export async function runMultiProviderAgentTurn(params: {
           { role: 'user', parts: currentParts }
         ];
 
+        let activeGeminiModel = modelName;
         let finalReply = '';
         let exited = false;
         for (let step = 0; step < 6; step++) {
@@ -1220,16 +1391,37 @@ export async function runMultiProviderAgentTurn(params: {
             phase: 'thinking',
             detail: step === 0 ? 'Analyzing request' : 'Evaluating results'
           });
-          const stream = await ai.models.generateContentStream({
-            model: modelName,
-            contents,
-            config: {
-              systemInstruction: params.systemInstruction,
-              thinkingConfig: modelName.includes('2.5')
-                ? { thinkingBudget: 512 }
-                : { thinkingLevel: ThinkingLevel.LOW },
-              tools: [{ functionDeclarations: params.toolDeclarations }]
+          const makeGeminiStream = (mName: string) =>
+            ai.models.generateContentStream({
+              model: mName,
+              contents,
+              config: {
+                systemInstruction: params.systemInstruction,
+                thinkingConfig: mName.includes('2.5')
+                  ? { thinkingBudget: 512 }
+                  : { thinkingLevel: ThinkingLevel.LOW },
+                tools: [{ functionDeclarations: params.toolDeclarations }]
+              }
+            });
+
+          const stream = await makeGeminiStream(activeGeminiModel).catch(async (gErr: any) => {
+            if (step === 0) {
+              const gCls = classifyAiApiError(gErr, gErr?.status);
+              if (gCls.isModelUnsupported || gCls.isRateLimit) {
+                const altModel =
+                  activeGeminiModel !== 'gemini-2.5-flash'
+                    ? 'gemini-2.5-flash'
+                    : 'gemini-4-hydrogen';
+                activeGeminiModel = altModel;
+                return makeGeminiStream(altModel).catch((altErr: any) => {
+                  if (!gCls.isHardQuota && typeof altErr === 'object' && altErr) {
+                    altErr._chainHadNonHardQuota = true;
+                  }
+                  throw altErr;
+                });
+              }
             }
+            throw gErr;
           });
 
           const collectedParts: any[] = [];
@@ -1352,6 +1544,7 @@ export async function runMultiProviderAgentTurn(params: {
 
         const groqChain = resolveGroqModelChain(cred.model);
         let groqLastErr: any = null;
+        let sawNonHardQuotaErr = false;
 
         for (const modelName of groqChain) {
           try {
@@ -1374,7 +1567,7 @@ export async function runMultiProviderAgentTurn(params: {
                 detail: step === 0 ? 'Analyzing request' : 'Composing reply'
               });
               const res = await callOpenAiCompatibleChat({
-                endpoint: GROQ_CHAT_ENDPOINT,
+                endpoint: resolveChatCompletionsEndpoint(cred.baseUrl, GROQ_CHAT_ENDPOINT),
                 apiKey: cred.apiKey,
                 model: modelName,
                 messages,
@@ -1444,11 +1637,17 @@ export async function runMultiProviderAgentTurn(params: {
             if (toolsExecutedInThisAttempt > 0 && !mCls.isHardQuota && !mCls.isRateLimit) {
               throw mErr;
             }
-            markGroqModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 15_000);
+            if (!mCls.isHardQuota) {
+              sawNonHardQuotaErr = true;
+            }
+            markGroqModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 12_000);
           }
         }
 
         if (groqLastErr) {
+          if (sawNonHardQuotaErr && typeof groqLastErr === 'object') {
+            groqLastErr._chainHadNonHardQuota = true;
+          }
           throw groqLastErr;
         }
         continue;
@@ -1486,10 +1685,12 @@ export async function runMultiProviderAgentTurn(params: {
       }
 
       if (cred.provider === 'openai' || cred.provider === 'xai') {
-        const endpoint =
+        const endpoint = resolveChatCompletionsEndpoint(
+          cred.baseUrl,
           cred.provider === 'xai'
             ? 'https://api.x.ai/v1/chat/completions'
-            : 'https://api.openai.com/v1/chat/completions';
+            : 'https://api.openai.com/v1/chat/completions'
+        );
         const model = cred.model || getDefaultModelForProvider(cred.provider, 'agent');
         const messages: any[] = [
           { role: 'system', content: params.systemInstruction },
@@ -1641,17 +1842,21 @@ export async function runMultiProviderAgentTurn(params: {
         };
       }
     } catch (err: any) {
+      totalToolsExecuted += toolsExecutedInThisAttempt;
       const cls = classifyAiApiError(err, err?.status);
-      if (cls.isHardQuota) hardQuotaHitCount += 1;
+      if (pass === 0 && cls.isHardQuota) hardQuotaHitCount += 1;
       markAiProviderExecutionResult(cred.id, cred.provider, {
         ok: false,
         isHardQuota: cls.isHardQuota,
         isRateLimit: cls.isRateLimit,
+        isAuth: cls.isAuth,
         isQuota: cls.isQuota,
         cooldownMs: cls.cooldownMs,
         errorSummary: cls.summary
       });
-      recordFailoverAudit(cred.label, cred.provider, cls.summary, 'agent');
+      if (pass === 0) {
+        recordFailoverAudit(cred.label, cred.provider, cls.summary, 'agent');
+      }
       if (toolsExecutedInThisAttempt > 0 && !cls.isHardQuota && !cls.isRateLimit) {
         return {
           text: '⚠️ টুল চালানোর পর AI রেসপন্স সম্পূর্ণ হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
@@ -1661,6 +1866,7 @@ export async function runMultiProviderAgentTurn(params: {
           allQuotaExhausted: false
         };
       }
+    }
     }
   }
 

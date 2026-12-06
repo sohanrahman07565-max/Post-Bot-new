@@ -1,4 +1,4 @@
-import { db } from './db.ts';
+import { db, registerDbPostInitHook } from './db.ts';
 
 export interface TemplateVariable {
   token: string;
@@ -323,6 +323,7 @@ export function ensureTemplateTablesAndSeed(): void {
 }
 
 ensureTemplateTablesAndSeed();
+registerDbPostInitHook(ensureTemplateTablesAndSeed);
 
 const messageTemplateCache = new Map<string, string>();
 const buttonTemplateCache = new Map<string, { label: string; emoji: string; style: 'primary' | 'success' | 'danger' | 'default' }>();
