@@ -3593,10 +3593,10 @@ export default function App() {
                   </>
                 ) : null}
 
-                {aiSubSection === 'all_api' ? (
+                    {aiSubSection === 'all_api' ? (
                   <>
-                    <div className="g ai-card">
-                      <div className="ai-card-head">
+                    <div className="g ai-card" style={{ marginBottom: 16 }}>
+                      <div className="ai-card-head" style={{ marginBottom: 4 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <button
                             type="button"
@@ -3610,27 +3610,16 @@ export default function App() {
                           </button>
                           <b>All AI API</b>
                         </div>
-                        <div className="ai-list-act">
-                          {aiQuotaPause?.paused || aiProviders.some((p) => p.inCooldown) ? (
-                            <button
-                              type="button"
-                              className="ai-mini-btn"
-                              disabled={aiSaving}
-                              onClick={handleClearAiCooldowns}
-                            >
-                              Reset
-                            </button>
-                          ) : null}
+                        {aiQuotaPause?.paused || aiProviders.some((p) => p.inCooldown) ? (
                           <button
                             type="button"
                             className="ai-mini-btn"
-                            id="aiAddProviderBtn"
                             disabled={aiSaving}
-                            onClick={() => openAddAiProvider()}
+                            onClick={handleClearAiCooldowns}
                           >
-                            + Add Key
+                            Reset
                           </button>
-                        </div>
+                        ) : null}
                       </div>
 
                       {aiQuotaPause?.paused ? (
@@ -3639,7 +3628,7 @@ export default function App() {
                         </span>
                       ) : null}
 
-                      <div className="ai-cat-list">
+                      <div className="ai-cat-list" style={{ marginTop: 10 }}>
                         {aiProviderCatalog.map((cat) => {
                           const meta = AI_PROVIDER_META[cat.provider] || AI_PROVIDER_META.xkiro;
                           const matched = aiProviders.filter((p) => p.provider === cat.provider);
@@ -3765,7 +3754,7 @@ export default function App() {
                     </div>
 
                     {aiProviders.length > 0 ? (
-                      <div className="g ai-card">
+                      <div className="g ai-card" style={{ marginBottom: 20 }}>
                         <div className="ai-card-head">
                           <b>Failover Priority Order</b>
                           <small>{aiProviders.filter((p) => p.enabled).length} enabled</small>
@@ -3879,6 +3868,18 @@ export default function App() {
                         </div>
                       </div>
                     ) : null}
+
+                    <button
+                      type="button"
+                      className={`fab${cur === 10 && aiSubSection === 'all_api' ? ' on' : ''}`}
+                      id="aiFab"
+                      aria-label="Add AI Provider"
+                      onClick={() => openAddAiProvider()}
+                    >
+                      <svg className="i" style={{ width: 28, height: 28 }}>
+                        <use href="#plus" />
+                      </svg>
+                    </button>
                   </>
                 ) : null}
 

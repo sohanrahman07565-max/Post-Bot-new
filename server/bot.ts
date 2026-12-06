@@ -762,34 +762,69 @@ function transformPostEmojis(
   };
 }
 
-function renderBotText(text: string) {
+function renderBotText(text: string, incomingEntities: any[] = []) {
   const normalizedDots = String(text || '').replace(/^(\s*)•(\s+)/gm, '$1👉$2');
   const bolded = toDarkBold(normalizedDots);
-  const spans = findOrdinaryEmojiSpans(bolded, []);
-  if (!spans.length) return { text: bolded, entities: [] as any[] };
+  const baseEntities = Array.isArray(incomingEntities) ? incomingEntities.map((e) => ({ ...e })) : [];
+  const spans = findOrdinaryEmojiSpans(bolded, baseEntities);
+  if (!spans.length) return { text: bolded, entities: baseEntities };
 
   let output = '';
   let cursor = 0;
-  const entities: any[] = [];
+  const edits: Array<{ origStart: number; origEnd: number; newStart: number; newLength: number }> = [];
+  const emojiEntities: any[] = [];
+
   for (const sp of spans) {
     output += bolded.slice(cursor, sp.start);
+    const newStart = output.length;
     const mapped = getBotManualMapping(sp.emoji) || getBotManualMappingByKey(normKey(sp.emoji));
     if (mapped?.custom_emoji_id) {
-      const offset = output.length;
-      output += sp.emoji;
-      entities.push({
+      const surface = mapped.fallback_emoji || sp.emoji;
+      output += surface;
+      edits.push({ origStart: sp.start, origEnd: sp.end, newStart, newLength: surface.length });
+      emojiEntities.push({
         type: 'custom_emoji',
-        offset,
-        length: sp.emoji.length,
+        offset: newStart,
+        length: surface.length,
         custom_emoji_id: String(mapped.custom_emoji_id)
       });
     } else {
       output += sp.emoji;
+      edits.push({ origStart: sp.start, origEnd: sp.end, newStart, newLength: sp.emoji.length });
     }
     cursor = sp.end;
   }
   output += bolded.slice(cursor);
-  return { text: output, entities };
+
+  const mapStart = (origPos: number) => {
+    let delta = 0;
+    for (const ed of edits) {
+      if (ed.origEnd <= origPos) delta += ed.newLength - (ed.origEnd - ed.origStart);
+      else if (ed.origStart < origPos && origPos < ed.origEnd) return ed.newStart;
+    }
+    return origPos + delta;
+  };
+
+  const mapEnd = (origPos: number) => {
+    let delta = 0;
+    for (const ed of edits) {
+      if (ed.origEnd <= origPos) delta += ed.newLength - (ed.origEnd - ed.origStart);
+      else if (ed.origStart < origPos && origPos < ed.origEnd) return ed.newStart + ed.newLength;
+    }
+    return origPos + delta;
+  };
+
+  const shifted = baseEntities.map((ent) => {
+    const s = mapStart(ent.offset);
+    const e = mapEnd(ent.offset + ent.length);
+    return { ...ent, offset: s, length: Math.max(0, e - s) };
+  });
+
+  const finalEntities = [...shifted, ...emojiEntities].sort(
+    (a, b) => a.offset - b.offset || b.length - a.length
+  );
+
+  return { text: output, entities: finalEntities };
 }
 
 async function importEmojisFromMessage(ctx: any, msg: any) {
@@ -6716,6 +6751,42 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
     },
     {
+      name: 'broadcast_message',
+      description:
+        'Broadcast a message to bot users with flexible target selection ("all" active users excluding banned, or "selected" users filtered by user IDs, usernames, query, or exclusions), with optional inline URL button or copy button. STRICTLY restricted to authorized admins. ONLY call when the admin explicitly instructs a broadcast.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          text: {
+            type: Type.STRING,
+            description: 'Broadcast message text (supports markdown / formatting).'
+          },
+          targetMode: {
+            type: Type.STRING,
+            description: '"all" (broadcast to all active non-banned bot users, default) or "selected" (broadcast to specific selected users or filtered subset).'
+          },
+          selectedUserIds: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Optional array of specific user IDs or usernames to target when targetMode="selected".'
+          },
+          queryFilter: {
+            type: Type.STRING,
+            description: 'Optional search filter matching name, username, or user ID when selecting users.'
+          },
+          buttonText: {
+            type: Type.STRING,
+            description: 'Optional inline URL button label.'
+          },
+          buttonUrl: {
+            type: Type.STRING,
+            description: 'Optional valid HTTP/HTTPS URL for the inline button.'
+          }
+        },
+        required: ['text']
+      }
+    },
+    {
       name: 'search_activity_logs',
       description:
         'Search and inspect the 7-day rolling persistent audit & activity log database (user joins, user blocks/leaves, bans/unbans, post creations/deletions, /ap & config/template/emoji/force-sub/admin updates, owner online/offline pauses, AI quota pauses, and AI actions). Always call this to verify what happened in the last 7 days.',
@@ -6751,6 +6822,32 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
     },
     {
+      name: 'recall_history',
+      description:
+        'Universal persistent action & memory recall tool (also known as queryMemory). Search and query all recorded past actions, manual admin updates, and AI operations across the bot over the last 7 days. Use this whenever the admin asks what happened, what the AI did, what the admin did earlier, or any question about past bot memory.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          query: {
+            type: Type.STRING,
+            description: 'Search keyword, action name, admin name, user ID, or event description.'
+          },
+          actorRole: {
+            type: Type.STRING,
+            description: 'Optional actor role filter: "admin", "ai", "owner", or "system".'
+          },
+          daysBack: {
+            type: Type.INTEGER,
+            description: 'Lookback window in days (1 to 7, default 7).'
+          },
+          limit: {
+            type: Type.INTEGER,
+            description: 'Max records to return (1 to 100, default 40).'
+          }
+        }
+      }
+    },
+    {
       name: 'set_owner_presence',
       description:
         'Update Business Inbox Owner Online/Offline Auto-Pause mode or inactivity timeout minutes. ONLY call when the admin explicitly instructs changing presence mode or timeout.',
@@ -6766,6 +6863,43 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             description: 'Optional auto-resume inactivity timeout in minutes (1 to 120).'
           }
         }
+      }
+    },
+    {
+      name: 'read_bot_config',
+      description:
+        'Universal helper to inspect any persistent configuration key, bot setting, link config, or system state from storage or database. Use this when you need to inspect raw state keys.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          key: {
+            type: Type.STRING,
+            description: 'Optional configuration key name or search pattern.'
+          }
+        }
+      }
+    },
+    {
+      name: 'patch_bot_config',
+      description:
+        'Universal fallback read/write patch tool for updating any bot configuration, stored setting, text string, toggle, or feature parameter in the database when no dedicated tool matches. ONLY call when explicitly instructed by admin.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          key: {
+            type: Type.STRING,
+            description: 'Target configuration or setting key to update.'
+          },
+          value: {
+            type: Type.STRING,
+            description: 'New value or JSON string to store.'
+          },
+          category: {
+            type: Type.STRING,
+            description: 'Optional category (default "general").'
+          }
+        },
+        required: ['key', 'value']
       }
     }
   ];
@@ -6832,7 +6966,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       get_user_details: 'users',
       set_user_ban: 'users',
       send_bot_message: 'users',
+      broadcast_message: 'users',
       search_activity_logs: ['dashboard', 'users', 'admins'],
+      recall_history: ['dashboard', 'users', 'admins'],
       get_ap_config: ['templates', 'admins'],
       set_ap_config: ['templates', 'admins'],
       clear_ap_config: ['templates', 'admins'],
@@ -6845,6 +6981,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       set_inbox_ai_enabled: 'admins',
       set_owner_presence: 'admins',
       update_ai_instruction: 'admins',
+      read_bot_config: 'admins',
+      patch_bot_config: 'admins',
       list_force_sub_chats: 'force_sub',
       add_force_sub_chat: 'force_sub',
       remove_force_sub_chat: 'force_sub',
@@ -8154,14 +8292,142 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       };
     }
 
-    if (name === 'search_activity_logs') {
+    if (name === 'broadcast_message') {
+      const text = String((args && args.text) || '').trim();
+      if (!text) {
+        return { ok: false, error: 'Provide non-empty broadcast message text.' };
+      }
+      const targetMode = String((args && args.targetMode) || 'all').trim().toLowerCase();
+      const selectedUserIds = Array.isArray(args && args.selectedUserIds)
+        ? args.selectedUserIds.map((id: any) => String(id).trim()).filter(Boolean)
+        : [];
+      const queryFilter = String((args && args.queryFilter) || '').trim().toLowerCase();
+      const buttonText = String((args && args.buttonText) || '').trim();
+      const buttonUrl = String((args && args.buttonUrl) || '').trim();
+
+      let targetUsers: any[] = [];
+      if (targetMode === 'selected' && selectedUserIds.length > 0) {
+        const placeholders = selectedUserIds.map(() => '?').join(',');
+        targetUsers = db
+          .prepare(
+            `SELECT user_id, first_name, username FROM bot_users WHERE (user_id IN (${placeholders}) OR username IN (${placeholders})) AND COALESCE(banned, 0) = 0`
+          )
+          .all(...selectedUserIds, ...selectedUserIds);
+      } else if (targetMode === 'selected' && queryFilter) {
+        targetUsers = db
+          .prepare(
+            `SELECT user_id, first_name, username FROM bot_users WHERE (CAST(user_id AS TEXT) LIKE ? OR LOWER(COALESCE(first_name, '')) LIKE ? OR LOWER(COALESCE(username, '')) LIKE ?) AND COALESCE(banned, 0) = 0`
+          )
+          .all(`%${queryFilter}%`, `%${queryFilter}%`, `%${queryFilter}%`);
+      } else {
+        targetUsers = db
+          .prepare(`SELECT user_id, first_name, username FROM bot_users WHERE COALESCE(banned, 0) = 0`)
+          .all();
+      }
+
+      if (targetUsers.length === 0) {
+        return { ok: false, error: 'No active non-banned users found matching the broadcast targets.' };
+      }
+
+      const rendered = renderBotText(text.slice(0, 4000));
+      const extraOpts: any = {};
+      if (rendered.entities.length > 0) {
+        extraOpts.entities = rendered.entities;
+      }
+      if (buttonText && buttonUrl) {
+        if (/^https?:\/\//i.test(buttonUrl) || /^tg:\/\//i.test(buttonUrl)) {
+          extraOpts.reply_markup = {
+            inline_keyboard: [[{ text: buttonText, url: buttonUrl }]]
+          };
+        }
+      }
+
+      let deliveredCount = 0;
+      let failedCount = 0;
+      const failedSamples: string[] = [];
+
+      for (const u of targetUsers) {
+        const uId = Number(u.user_id);
+        if (!uId) continue;
+        try {
+          await sendWithStyleFallback(
+            (opts) => ctx.telegram.sendMessage(uId, rendered.text, opts),
+            extraOpts
+          );
+          deliveredCount++;
+          // Light pacing to respect Telegram rate limits (approx 30 msgs/sec)
+          await new Promise((r) => setTimeout(r, 40));
+        } catch (err: any) {
+          failedCount++;
+          if (failedSamples.length < 5) {
+            failedSamples.push(`${uId}: ${err?.message || 'failed'}`);
+          }
+        }
+      }
+
+      const actorName = getUserDisplayName(ctx.from);
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName,
+        actionType: 'broadcast_sent',
+        targetType: 'bot_users',
+        details: `Broadcast sent to ${deliveredCount}/${targetUsers.length} users (${failedCount} failed)${buttonUrl ? ` with button "${buttonText}"` : ''}`
+      });
+
+      return {
+        ok: true,
+        targetMode,
+        totalTargeted: targetUsers.length,
+        deliveredCount,
+        failedCount,
+        failedSamples: failedSamples.length > 0 ? failedSamples : undefined
+      };
+    }
+
+    if (name === 'read_bot_config') {
+      const key = String((args && args.key) || '').trim();
+      if (key) {
+        const row = db.prepare(`SELECT key, value, category, updated_at FROM bot_settings WHERE key = ?`).get(key);
+        return { ok: true, found: Boolean(row), item: row || null };
+      }
+      const rows = db.prepare(`SELECT key, value, category, updated_at FROM bot_settings ORDER BY updated_at DESC LIMIT 50`).all();
+      return { ok: true, totalCount: rows.length, items: rows };
+    }
+
+    if (name === 'patch_bot_config') {
+      const key = String((args && args.key) || '').trim();
+      const value = String((args && args.value) || '').trim();
+      const category = String((args && args.category) || 'general').trim();
+      if (!key) {
+        return { ok: false, error: 'Provide key and value to patch bot configuration.' };
+      }
+      db.prepare(
+        `INSERT OR REPLACE INTO bot_settings (key, value, category, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)`
+      ).run(key, value, category);
+
+      logActivityEvent({
+        actorRole: 'admin',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx.from),
+        actionType: 'bot_setting_updated',
+        targetType: 'bot_settings',
+        targetId: key,
+        details: `Patched config key "${key}" in category "${category}" via /ai Agent`
+      });
+
+      return { ok: true, key, value, category };
+    }
+    if (name === 'search_activity_logs' || name === 'recall_history') {
+      const query = args && typeof args.query === 'string' ? args.query : undefined;
+      const actorRole = args && typeof args.actorRole === 'string' ? args.actorRole : undefined;
+      const daysBack = args && args.daysBack !== undefined ? Number(args.daysBack) : 7;
+      const limit = args && args.limit !== undefined ? Number(args.limit) : 40;
       const res = searchActivityLogs({
-        query: args && typeof args.query === 'string' ? args.query : undefined,
-        actionType: args && typeof args.actionType === 'string' ? args.actionType : undefined,
-        actorRole: args && typeof args.actorRole === 'string' ? args.actorRole : undefined,
-        hoursBack: args && args.hoursBack !== undefined ? Number(args.hoursBack) : undefined,
-        daysBack: args && args.daysBack !== undefined ? Number(args.daysBack) : undefined,
-        limit: args && args.limit !== undefined ? Number(args.limit) : 30
+        query,
+        actorRole,
+        daysBack,
+        limit
       });
       return {
         ok: true,
