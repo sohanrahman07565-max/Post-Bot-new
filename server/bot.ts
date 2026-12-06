@@ -777,7 +777,12 @@ function renderBotText(text: string, incomingEntities: any[] = []) {
   for (const sp of spans) {
     output += bolded.slice(cursor, sp.start);
     const newStart = output.length;
-    const mapped = getBotManualMapping(sp.emoji) || getBotManualMappingByKey(normKey(sp.emoji));
+    const cleanKey = normKey(sp.emoji);
+    const mapped =
+      getBotManualMapping(sp.emoji) ||
+      (cleanKey ? getBotManualMappingByKey(cleanKey) : null) ||
+      (cleanKey ? getBotManualMapping(cleanKey) : null);
+
     if (mapped?.custom_emoji_id) {
       const surface = mapped.fallback_emoji || sp.emoji;
       output += surface;
