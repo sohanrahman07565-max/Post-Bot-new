@@ -237,7 +237,7 @@ export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
     name: 'Google Gemini',
     badge: 'Gemini',
     defaultModel: 'gemini-2.5-flash',
-    models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-4-hydrogen'],
+    models: ['gemini-2.5-flash', 'gemini-2.5-pro'],
     supportsMultiModelFallback: false,
     description: 'Fast multimodal native audio, tool calling, and replies'
   },
@@ -377,7 +377,7 @@ export function getDefaultLabelForProvider(provider: AiProviderKind): string {
   }
 }
 
-export function getDefaultModelForProvider(provider: AiProviderKind, mode: 'inbox' | 'agent' = 'inbox'): string {
+export function getDefaultModelForProvider(provider: AiProviderKind, _mode: 'inbox' | 'agent' = 'inbox'): string {
   switch (provider) {
     case 'xkiro':
       return XKIRO_FREE_MODEL_CHAIN[0];
@@ -390,7 +390,7 @@ export function getDefaultModelForProvider(provider: AiProviderKind, mode: 'inbo
     case 'xai':
       return 'grok-3-mini-fast';
     default:
-      return mode === 'agent' ? 'gemini-4-hydrogen' : 'gemini-2.5-flash';
+      return 'gemini-2.5-flash';
   }
 }
 
@@ -556,23 +556,55 @@ export function maskApiKey(rawKey: string): string {
   return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
 }
 
+function cleanEnvValue(raw: unknown): string {
+  let val = String(raw || '').trim();
+  if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 export function getEnvApiKeyForProvider(provider: AiProviderKind): string | null {
   let val = '';
   if (provider === 'xkiro') {
-    val = String(process.env.XKIRO_API_KEY || '').trim();
+    val = cleanEnvValue(process.env.XKIRO_API_KEY);
   } else if (provider === 'gemini') {
-    val = String(process.env.GEMINI_API_KEY || '').trim();
-    if (val === 'MY_GEMINI_API_KEY') val = '';
+    val = cleanEnvValue(process.env.GEMINI_API_KEY);
   } else if (provider === 'openai') {
-    val = String(process.env.OPENAI_API_KEY || '').trim();
+    val = cleanEnvValue(process.env.OPENAI_API_KEY);
   } else if (provider === 'anthropic') {
-    val = String(process.env.ANTHROPIC_API_KEY || '').trim();
+    val = cleanEnvValue(process.env.ANTHROPIC_API_KEY);
   } else if (provider === 'groq') {
-    val = String(process.env.GROQ_API_KEY || '').trim();
+    val = cleanEnvValue(process.env.GROQ_API_KEY);
   } else if (provider === 'xai') {
-    val = String(process.env.XAI_API_KEY || '').trim();
+    val = cleanEnvValue(process.env.XAI_API_KEY);
   }
-  return val || null;
+  if (!val || /^(?:MY|YOUR)_[A-Z0-9_]*API_KEY$/i.test(val)) {
+    return null;
+  }
+  return val;
+}
+
+export function getEnvModelForProvider(provider: AiProviderKind): string {
+  if (provider === 'xkiro') return cleanEnvValue(process.env.XKIRO_MODEL);
+  if (provider === 'gemini') return cleanEnvValue(process.env.GEMINI_MODEL);
+  if (provider === 'openai') return cleanEnvValue(process.env.OPENAI_MODEL);
+  if (provider === 'anthropic') return cleanEnvValue(process.env.ANTHROPIC_MODEL);
+  if (provider === 'groq') return cleanEnvValue(process.env.GROQ_MODEL);
+  if (provider === 'xai') return cleanEnvValue(process.env.XAI_MODEL);
+  return '';
+}
+
+export function getEnvBaseUrlForProvider(provider: AiProviderKind): string {
+  let raw = '';
+  if (provider === 'xkiro') raw = cleanEnvValue(process.env.XKIRO_BASE_URL);
+  else if (provider === 'openai') raw = cleanEnvValue(process.env.OPENAI_BASE_URL);
+  else if (provider === 'groq') raw = cleanEnvValue(process.env.GROQ_BASE_URL);
+  else if (provider === 'xai') raw = cleanEnvValue(process.env.XAI_BASE_URL);
+  if (raw && /^https?:\/\/\S+$/i.test(raw)) {
+    return raw.replace(/\/+$/, '').slice(0, 240);
+  }
+  return '';
 }
 
 export function getEnvAiFallbackAvailability(): Record<AiProviderKind, boolean> {
@@ -1164,22 +1196,30 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
     usedFingerprints.add(fp);
 
     // Check if there's an implicit hard-quota cooldown entry stored in bot_settings for env-only provider
+    const envCdKey = `ai_env_cd_${prov}`;
     const envCooldownRow = db
       .prepare(`SELECT setting_value FROM bot_settings WHERE setting_key = ?`)
-      .get(`ai_env_cd_${prov}`) as { setting_value: string } | undefined;
+      .get(envCdKey) as { setting_value: string } | undefined;
     const envCdMs = envCooldownRow?.setting_value ? Date.parse(envCooldownRow.setting_value) : 0;
     totalConfiguredCount += 1;
     if (envCdMs && Number.isFinite(envCdMs) && envCdMs > nowMs) {
       inCooldownCount += 1;
       hardQuotaCooldownCount += 1;
       continue;
+    } else if (envCooldownRow) {
+      try {
+        db.prepare(`DELETE FROM bot_settings WHERE setting_key = ?`).run(envCdKey);
+      } catch {}
     }
 
+    const envModel = getEnvModelForProvider(prov);
+    const envBaseUrl = getEnvBaseUrlForProvider(prov);
     const cred: ResolvedAiCredential = {
       id: `env:${prov}`,
       provider: prov,
       label: `${getDefaultLabelForProvider(prov)} (.env)`,
-      model: '',
+      model: envModel,
+      ...(envBaseUrl ? { baseUrl: envBaseUrl } : {}),
       apiKey: envKey,
       source: 'env'
     };

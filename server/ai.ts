@@ -112,6 +112,7 @@ export function describeAiToolAction(toolName?: string): string {
     case 'ban_user':
     case 'unban_user':
     case 'set_user_ban':
+    case 'bulk_manage_users':
     case 'set_admin_permissions':
     case 'remove_admin':
       return 'Updating user permissions';
@@ -576,9 +577,16 @@ export function coerceNumberArg(val: unknown, integerOnly = false): number | und
       .replace(/^["'`\s]+|["'`\s]+$/g, '')
       .trim();
     if (!cleaned) return undefined;
-    const n = Number(cleaned);
-    if (Number.isFinite(n)) {
-      return integerOnly ? Math.trunc(n) : n;
+    const direct = Number(cleaned);
+    if (Number.isFinite(direct)) {
+      return integerOnly ? Math.trunc(direct) : direct;
+    }
+    const leadingMatch = cleaned.match(/^-?\d+(?:\.\d+)?/);
+    if (leadingMatch) {
+      const parsed = Number(leadingMatch[0]);
+      if (Number.isFinite(parsed)) {
+        return integerOnly ? Math.trunc(parsed) : parsed;
+      }
     }
   }
   return undefined;
@@ -736,8 +744,8 @@ function extractRecoveredToolCallsFromFailedGeneration(
   const recovered: Array<{ id: string; name: string; args: any }> = [];
   let idx = 0;
 
-  // Format 1: <function=tool_name>{"arg": ...}</function> or <function=tool_name({...})></function>
-  const fnTagRegex = /<function[=/]\s*([a-zA-Z0-9_.-]+)\s*(?:\(([\s\S]*?)\)\s*>|>([\s\S]*?))<\/function>/gi;
+  // Format 1: <function=tool_name>{"arg": ...}</function> or <function=tool_name({...})></function> (also tolerates missing </function>)
+  const fnTagRegex = /<function[=/]\s*([a-zA-Z0-9_.-]+)\s*(?:\(([\s\S]*?)\)\s*>?|>([\s\S]*?))(?:<\/function>|$)/gi;
   let m: RegExpExecArray | null;
   while ((m = fnTagRegex.exec(raw)) !== null) {
     const fnName = String(m[1] || '').trim();
@@ -753,7 +761,7 @@ function extractRecoveredToolCallsFromFailedGeneration(
   if (recovered.length > 0) return recovered;
 
   // Format 2: <tool_call>{"name": "...", "arguments": {...}}</tool_call>
-  const tcTagRegex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  const tcTagRegex = /<tool_call>\s*([\s\S]*?)\s*(?:<\/tool_call>|$)/gi;
   while ((m = tcTagRegex.exec(raw)) !== null) {
     const parsed = parseJsonLenient(m[1]);
     const fnName = String(parsed?.name || parsed?.function?.name || '').trim();
@@ -792,7 +800,12 @@ function relaxSchemaNodeForRetry(node: any): any {
   if (typeof out.type === 'string') {
     const t = out.type.toLowerCase();
     if (t === 'boolean' || t === 'integer' || t === 'number') {
-      out.type = [t, 'string'];
+      // Single-type 'string' schema is accepted by all OpenAI-compatible routers (Groq/xKiro/OpenAI)
+      // so stringified or tagged values pass upstream validation and get coerced locally
+      out.type = 'string';
+      out.description = out.description
+        ? `${out.description} (pass plain ${t} as string without tags, e.g. ${t === 'boolean' ? '"true"' : '"20"'})`
+        : `Plain ${t} value as string without tags`;
     }
   }
   if (out.properties && typeof out.properties === 'object') {
@@ -878,7 +891,7 @@ async function callOpenAiCompatibleChat(params: {
         {
           role: 'system',
           content:
-            'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Always pass native JSON booleans (true or false without quotes), integers, arrays, and strings.'
+            'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. For boolean, integer, or number fields whose schema expects type "string", pass plain un-tagged strings like "true", "false", or "20".'
         }
       ];
       const retryAttempt = await runRequest(retryMessages, relaxOpenAiToolSchemas(params.tools));
@@ -1111,7 +1124,7 @@ export async function runMultiProviderInboxReply(params: {
               });
             }
             if ((cls.isModelUnsupported || cls.isRateLimit) && primaryModel === 'gemini-2.5-flash') {
-              return callModel('gemini-4-hydrogen', false).catch((fallbackErr: any) => {
+              return callModel('gemini-2.5-pro', true).catch((fallbackErr: any) => {
                 if (!cls.isHardQuota && typeof fallbackErr === 'object' && fallbackErr) {
                   fallbackErr._chainHadNonHardQuota = true;
                 }
@@ -1411,9 +1424,8 @@ export async function runMultiProviderInboxReply(params: {
 
   // One brief backoff retry if all attempted providers hit only transient/RPM limits (no true hard quota)
   if (available.length > 0 && hardQuotaHitCount === 0) {
-    const retryCred = available[0];
-    if (retryCred.provider === 'gemini' || retryCred.provider === 'openai' || retryCred.provider === 'xai' || retryCred.provider === 'anthropic') {
-      await new Promise((r) => setTimeout(r, 1500));
+    await new Promise((r) => setTimeout(r, 1500));
+    for (const retryCred of available) {
       try {
         if (retryCred.provider === 'gemini') {
           const ai = getGeminiClientForKey(retryCred.apiKey);
@@ -1437,11 +1449,42 @@ export async function runMultiProviderInboxReply(params: {
               providerUsed: retryCred.label
             };
           }
+        } else if (retryCred.provider === 'groq' || retryCred.provider === 'xkiro') {
+          const fallbackModel =
+            retryCred.model || getDefaultModelForProvider(retryCred.provider, 'inbox');
+          const fallbackEndpoint =
+            retryCred.provider === 'groq'
+              ? resolveChatCompletionsEndpoint(retryCred.baseUrl, GROQ_CHAT_ENDPOINT)
+              : resolveChatCompletionsEndpoint(retryCred.baseUrl, XKIRO_CHAT_ENDPOINT);
+          const res = await callOpenAiCompatibleChat({
+            endpoint: fallbackEndpoint,
+            apiKey: retryCred.apiKey,
+            model: fallbackModel,
+            messages: [
+              { role: 'system', content: strictSystemInstruction },
+              ...recentTurns.map((t) => ({ role: t.role, content: t.text })),
+              { role: 'user', content: promptText }
+            ],
+            maxTokens: 500
+          });
+          const parsed = parseInboxAiResponseWithReaction(res.contentText);
+          if (parsed.replyText) {
+            markAiProviderExecutionResult(retryCred.id, retryCred.provider, { ok: true });
+            return {
+              text: parsed.replyText,
+              reactionEmoji: parsed.reactionEmoji,
+              silentSkip: false,
+              allQuotaExhausted: false,
+              providerUsed: `${retryCred.label} (${fallbackModel})`
+            };
+          }
         } else if (retryCred.provider === 'openai' || retryCred.provider === 'xai') {
-          const endpoint =
+          const endpoint = resolveChatCompletionsEndpoint(
+            retryCred.baseUrl,
             retryCred.provider === 'xai'
               ? 'https://api.x.ai/v1/chat/completions'
-              : 'https://api.openai.com/v1/chat/completions';
+              : 'https://api.openai.com/v1/chat/completions'
+          );
           const model = retryCred.model || getDefaultModelForProvider(retryCred.provider, 'inbox');
           const res = await callOpenAiCompatibleChat({
             endpoint,
@@ -1467,7 +1510,7 @@ export async function runMultiProviderInboxReply(params: {
           }
         }
       } catch {
-        // Proceed to silent skip without triggering a false quota pause
+        // Try next available provider on retry without triggering a false quota pause
       }
     }
   }
@@ -1569,7 +1612,7 @@ export async function runMultiProviderAgentTurn(params: {
       }
       await new Promise((r) => setTimeout(r, 1500));
     }
-    const passCreds = pass === 0 ? available : available.slice(0, 1);
+    const passCreds = available;
 
     for (const cred of passCreds) {
       let toolsExecutedInThisAttempt = 0;
@@ -1764,7 +1807,7 @@ export async function runMultiProviderAgentTurn(params: {
                 const altModel =
                   activeGeminiModel !== 'gemini-2.5-flash'
                     ? 'gemini-2.5-flash'
-                    : 'gemini-4-hydrogen';
+                    : 'gemini-2.5-pro';
                 activeGeminiModel = altModel;
                 return makeGeminiStream(altModel).catch((altErr: any) => {
                   if (!gCls.isHardQuota && typeof altErr === 'object' && altErr) {

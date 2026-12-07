@@ -6347,6 +6347,55 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
     },
     {
+      name: 'bulk_manage_users',
+      description:
+        'Bulk ban, bulk unban, or bulk remove (delete) multiple or all matching bot users in a single action. Supports targeting specific user IDs/usernames (targetMode="selected"), filtered users (targetMode="matching" with queryFilter, currentStatusFilter, recentHours, or recentDays), or all non-admin users (targetMode="all"). Automatically protects and skips all admins/owners. ONLY call when the admin explicitly instructs banning, unbanning, or removing users; for mass targetMode="all" ban or remove, ask confirmation unless the admin explicitly confirmed.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: {
+            type: Type.STRING,
+            description: '"ban", "unban", or "remove" (deletes user records and targets from bot database).'
+          },
+          targetMode: {
+            type: Type.STRING,
+            description: '"selected" (specific userIds/usernames), "matching" (filtered by queryFilter/status/time), or "all" (all non-admin users).'
+          },
+          userIds: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'List of numeric Telegram user IDs, @usernames, or exact names to target when targetMode="selected".'
+          },
+          excludeUserIds: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Optional user IDs or @usernames to exclude from this bulk operation.'
+          },
+          queryFilter: {
+            type: Type.STRING,
+            description: 'Optional search string matching user ID, name, or username.'
+          },
+          currentStatusFilter: {
+            type: Type.STRING,
+            description: 'Optional filter: "all" (default), "active" (not banned), or "banned" (currently banned).'
+          },
+          recentHours: {
+            type: Type.INTEGER,
+            description: 'Optional filter for users joined/active within the last N hours (1 to 720).'
+          },
+          recentDays: {
+            type: Type.INTEGER,
+            description: 'Optional filter for users joined/active within the last N days (1 to 30).'
+          },
+          confirm: {
+            type: Type.BOOLEAN,
+            description: 'Set true once the admin explicitly instructed or confirmed the bulk action.'
+          }
+        },
+        required: ['action']
+      }
+    },
+    {
       name: 'get_ap_config',
       description: 'Read the currently saved /ap command message, URL, and button label.',
       parameters: {
@@ -6920,7 +6969,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     {
       name: 'broadcast_message',
       description:
-        'Broadcast a message (alias: broadcastMessage) to bot users with flexible target selection ("all" active users excluding banned, or "selected" users filtered by user IDs, usernames, names, recent joins/activity, or excludeUserIds), with optional inline URL or copy button. STRICTLY restricted to authorized admins. ONLY call when the admin explicitly instructs a broadcast.',
+        'Broadcast a message (alias: broadcastMessage) to bot users with flexible target selection ("all" active users excluding banned, or "selected" users filtered by user IDs, usernames, names, recent joins/activity, or excludeUserIds), with optional inline URL or copy button. Returns detailed Sent/Delivered and Not Sent/Failed counts, user lists, and failure reasons so you can report both clearly. STRICTLY restricted to authorized admins. ONLY call when the admin explicitly instructs a broadcast.',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -7179,8 +7228,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       list_users: 'users',
       get_user_details: 'users',
       set_user_ban: 'users',
+      bulk_manage_users: 'users',
       send_bot_message: 'users',
       broadcast_message: 'users',
+      broadcastMessage: 'users',
       search_activity_logs: ['dashboard', 'users', 'admins'],
       recall_history: ['dashboard', 'users', 'admins'],
       get_ap_config: ['templates', 'admins'],
@@ -7305,8 +7356,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (name === 'list_users') {
       const q = String((args && args.query) || '').trim();
       const filter = String((args && args.filter) || 'all').trim().toLowerCase();
-      const limit = Math.max(1, Math.min(50, Number((args && args.limit) || 20) || 20));
-      const offset = Math.max(0, Number((args && args.offset) || 0) || 0);
+      const rawLimit = coerceNumberArg(args && args.limit, true);
+      const rawOffset = coerceNumberArg(args && args.offset, true);
+      const limit = Math.max(1, Math.min(50, rawLimit ?? 20));
+      const offset = Math.max(0, rawOffset ?? 0);
 
       const whereClauses: string[] = [];
       const params: any[] = [];
@@ -8597,6 +8650,237 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       };
     }
 
+    if (name === 'bulk_manage_users') {
+      const rawAction = String((args && args.action) || '').trim().toLowerCase();
+      const action =
+        rawAction === 'delete' || rawAction === 'remove'
+          ? 'remove'
+          : rawAction === 'unban'
+            ? 'unban'
+            : rawAction === 'ban'
+              ? 'ban'
+              : '';
+      if (!action) {
+        return { ok: false, error: 'action must be "ban", "unban", or "remove".' };
+      }
+
+      const rawIdsInput = Array.isArray(args && args.userIds)
+        ? args.userIds.map((v: any) => String(v).trim()).filter(Boolean)
+        : [];
+      const excludeSet = new Set(
+        (Array.isArray(args && args.excludeUserIds) ? args.excludeUserIds : [])
+          .map((id: any) => String(id).trim().toLowerCase().replace(/^@/, ''))
+          .filter(Boolean)
+      );
+      const queryFilter = String((args && args.queryFilter) || '').trim().toLowerCase();
+      const statusFilter = String((args && args.currentStatusFilter) || 'all').trim().toLowerCase();
+      const recentHours = Math.max(0, Math.min(720, coerceNumberArg(args && args.recentHours, true) ?? 0));
+      const recentDays = Math.max(0, Math.min(30, coerceNumberArg(args && args.recentDays, true) ?? 0));
+      const targetModeRaw = String((args && args.targetMode) || '').trim().toLowerCase();
+      const targetMode =
+        targetModeRaw === 'selected' || targetModeRaw === 'matching' || targetModeRaw === 'all'
+          ? targetModeRaw
+          : rawIdsInput.length > 0
+            ? 'selected'
+            : queryFilter || statusFilter !== 'all' || recentHours > 0 || recentDays > 0
+              ? 'matching'
+              : 'all';
+
+      if (targetMode === 'selected' && rawIdsInput.length === 0) {
+        return { ok: false, error: 'Provide userIds/@usernames when targetMode="selected".' };
+      }
+
+      const whereClauses: string[] = [];
+      const sqlParams: any[] = [];
+
+      if (targetMode === 'selected' && rawIdsInput.length > 0) {
+        const expanded = rawIdsInput.flatMap((v: string) => {
+          const clean = v.replace(/^@/, '');
+          return [v, clean, `@${clean}`];
+        });
+        const uniqueTargets = Array.from(new Set(expanded));
+        const inPlaceholders = uniqueTargets.map(() => '?').join(',');
+        const lowerPlaceholders = uniqueTargets.map(() => 'LOWER(?)').join(',');
+        whereClauses.push(
+          `(CAST(u.user_id AS TEXT) IN (${inPlaceholders}) OR LOWER(COALESCE(u.username, '')) IN (${lowerPlaceholders}) OR LOWER(COALESCE(u.name, '')) IN (${lowerPlaceholders}))`
+        );
+        sqlParams.push(...uniqueTargets, ...uniqueTargets, ...uniqueTargets);
+      }
+
+      if (statusFilter === 'banned') {
+        whereClauses.push('COALESCE(u.banned, 0) = 1');
+      } else if (statusFilter === 'active') {
+        whereClauses.push('COALESCE(u.banned, 0) = 0');
+      }
+
+      if (queryFilter) {
+        const cleanQ = queryFilter.replace(/^@/, '');
+        whereClauses.push(
+          `(CAST(u.user_id AS TEXT) LIKE ? OR LOWER(COALESCE(u.name, '')) LIKE ? OR LOWER(COALESCE(u.username, '')) LIKE ?)`
+        );
+        sqlParams.push(`%${cleanQ}%`, `%${queryFilter}%`, `%${cleanQ}%`);
+      }
+
+      if (recentHours > 0 || recentDays > 0) {
+        const windowSpec = recentHours > 0 ? `-${recentHours} hours` : `-${recentDays} days`;
+        whereClauses.push(
+          `(datetime(u.last_seen) >= datetime('now', ?) OR EXISTS (SELECT 1 FROM activity_logs a WHERE a.action_type = 'user_joined' AND a.actor_id = CAST(u.user_id AS TEXT) AND datetime(a.created_at) >= datetime('now', ?)))`
+        );
+        sqlParams.push(windowSpec, windowSpec);
+      }
+
+      const whereSql = whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : '';
+      const rawMatched = db
+        .prepare(`SELECT u.user_id, u.name, u.username, COALESCE(u.banned, 0) AS banned FROM bot_users u ${whereSql} ORDER BY u.last_seen DESC`)
+        .all(...sqlParams) as any[];
+
+      const candidateUsers = rawMatched.filter((u) => {
+        if (excludeSet.size === 0) return true;
+        const uidStr = String(u.user_id || '').toLowerCase();
+        const unameStr = String(u.username || '').toLowerCase().replace(/^@/, '');
+        return !excludeSet.has(uidStr) && (!unameStr || !excludeSet.has(unameStr));
+      });
+
+      const skippedAdmins: Array<{ userId: number; name: string; username: string | null; reason: string }> = [];
+      const actionableUsers: any[] = [];
+      for (const u of candidateUsers) {
+        const uId = Number(u.user_id);
+        if (!uId) continue;
+        if (uId === Number(userId) || isAuthorizedAdmin(uId)) {
+          if (action === 'ban' || action === 'remove') {
+            skippedAdmins.push({
+              userId: uId,
+              name: String(u.name || 'Admin'),
+              username: u.username ? String(u.username) : null,
+              reason: 'Protected admin/owner account'
+            });
+            continue;
+          }
+        }
+        actionableUsers.push(u);
+      }
+
+      if (actionableUsers.length === 0) {
+        return {
+          ok: false,
+          action,
+          targetMode,
+          matchedCount: candidateUsers.length,
+          skippedAdminsCount: skippedAdmins.length,
+          skippedAdmins: skippedAdmins.slice(0, 20),
+          error:
+            skippedAdmins.length > 0
+              ? 'Only protected admin/owner accounts matched; no regular users can be modified.'
+              : 'No matching users found in the database.'
+        };
+      }
+
+      const confirmed = coerceBooleanArg(args && args.confirm) === true;
+      if (targetMode === 'all' && (action === 'ban' || action === 'remove') && !confirmed && actionableUsers.length > 1) {
+        return {
+          ok: false,
+          needsConfirmation: true,
+          action,
+          targetMode,
+          candidateCount: actionableUsers.length,
+          skippedAdminsCount: skippedAdmins.length,
+          error: `This will ${action} ${actionableUsers.length} non-admin users across the entire bot. Ask the admin to confirm before running.`
+        };
+      }
+
+      onActivity?.({
+        phase: 'working',
+        toolName: 'bulk_manage_users',
+        detail: `Applying bulk ${action} to ${actionableUsers.length} user(s)`
+      });
+
+      const affectedUsers: Array<{ userId: number; name: string; username: string | null }> = [];
+      let alreadyInTargetStateCount = 0;
+
+      const updateBanStmt = db.prepare(`UPDATE bot_users SET banned = ? WHERE user_id = ?`);
+      const delTargetsStmt = db.prepare(`DELETE FROM user_targets WHERE user_id = ?`);
+      const delJoinReqStmt = db.prepare(`DELETE FROM join_requests WHERE user_id = ?`);
+      const delDraftStmt = db.prepare(`DELETE FROM post_drafts WHERE admin_id = ?`);
+      const delUserStmt = db.prepare(`DELETE FROM bot_users WHERE user_id = ?`);
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const u of actionableUsers) {
+          const uId = Number(u.user_id);
+          const uName = String(u.name || 'User');
+          const uUsername = u.username ? String(u.username) : null;
+          const isBanned = Boolean(u.banned);
+
+          if (action === 'ban') {
+            if (isBanned) {
+              alreadyInTargetStateCount += 1;
+              continue;
+            }
+            updateBanStmt.run(1, uId);
+            affectedUsers.push({ userId: uId, name: uName, username: uUsername });
+          } else if (action === 'unban') {
+            if (!isBanned) {
+              alreadyInTargetStateCount += 1;
+              continue;
+            }
+            updateBanStmt.run(0, uId);
+            affectedUsers.push({ userId: uId, name: uName, username: uUsername });
+          } else if (action === 'remove') {
+            delTargetsStmt.run(uId);
+            delJoinReqStmt.run(uId);
+            delDraftStmt.run(uId);
+            const r = delUserStmt.run(uId);
+            if (Number(r.changes || 0) > 0) {
+              affectedUsers.push({ userId: uId, name: uName, username: uUsername });
+            }
+          }
+        }
+        db.exec('COMMIT');
+      } catch (txErr) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {}
+        throw txErr;
+      }
+
+      const actorName = getUserDisplayName(ctx.from);
+      logActivityEvent({
+        actorRole: 'ai',
+        actorId: String(userId),
+        actorName,
+        actionType:
+          action === 'ban'
+            ? 'users_bulk_banned'
+            : action === 'unban'
+              ? 'users_bulk_unbanned'
+              : 'users_bulk_removed',
+        targetType: 'bot_users',
+        details: `Bulk ${action} via /ai Agent (${actorName}, mode=${targetMode}): ${affectedUsers.length} user(s) affected, ${alreadyInTargetStateCount} unchanged, ${skippedAdmins.length} admin(s) protected`,
+        metadata: {
+          action,
+          targetMode,
+          matchedCount: actionableUsers.length,
+          affectedCount: affectedUsers.length,
+          alreadyInTargetStateCount,
+          skippedAdminsCount: skippedAdmins.length,
+          sampleUserIds: affectedUsers.slice(0, 20).map((u) => u.userId)
+        }
+      });
+
+      return {
+        ok: true,
+        action,
+        targetMode,
+        matchedCount: actionableUsers.length,
+        affectedCount: affectedUsers.length,
+        alreadyInTargetStateCount,
+        skippedAdminsCount: skippedAdmins.length,
+        affectedUsers: affectedUsers.slice(0, 50),
+        affectedListTruncated: affectedUsers.length > 50,
+        skippedAdmins: skippedAdmins.length > 0 ? skippedAdmins.slice(0, 20) : undefined
+      };
+    }
+
     if (name === 'broadcast_message' || name === 'broadcastMessage') {
       const text = String((args && args.text) || '').trim();
       if (!text) {
@@ -8612,14 +8896,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           .filter(Boolean)
       );
       const queryFilter = String((args && args.queryFilter) || '').trim().toLowerCase();
-      const recentHours =
-        args && Number.isFinite(Number(args.recentHours)) && Number(args.recentHours) > 0
-          ? Math.min(720, Math.round(Number(args.recentHours)))
-          : 0;
-      const recentDays =
-        args && Number.isFinite(Number(args.recentDays)) && Number(args.recentDays) > 0
-          ? Math.min(30, Math.round(Number(args.recentDays)))
-          : 0;
+      const recentHours = Math.max(0, Math.min(720, coerceNumberArg(args && args.recentHours, true) ?? 0));
+      const recentDays = Math.max(0, Math.min(30, coerceNumberArg(args && args.recentDays, true) ?? 0));
       const buttonTypeRaw = String((args && args.buttonType) || '').trim().toLowerCase();
       const buttonText = String((args && args.buttonText) || '').trim().slice(0, 64);
       const buttonUrl = String((args && args.buttonUrl) || '').trim();
@@ -8694,20 +8972,46 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
       }
 
+      const formatBroadcastFailureReason = (err: any): string => {
+        const raw = String(err?.response?.description || err?.description || err?.message || 'Failed').trim();
+        const lower = raw.toLowerCase();
+        if (lower.includes('blocked by the user') || lower.includes('forbidden: bot was blocked')) {
+          return 'Blocked bot by user';
+        }
+        if (lower.includes('user is deactivated')) {
+          return 'User deactivated / account deleted';
+        }
+        if (lower.includes('chat not found')) {
+          return 'Chat not found';
+        }
+        if (lower.includes("bot can't initiate conversation")) {
+          return 'User has not started bot';
+        }
+        if (lower.includes('too many requests') || Number(err?.response?.error_code) === 429) {
+          return 'Telegram rate limit (429)';
+        }
+        return raw.slice(0, 120) || 'Send failed';
+      };
+
       let deliveredCount = 0;
       let failedCount = 0;
-      const failedSamples: string[] = [];
+      const deliveredUsers: Array<{ userId: number; name: string; username: string | null }> = [];
+      const failedUsers: Array<{ userId: number; name: string; username: string | null; reason: string }> = [];
+      const failureSummaryByReason: Record<string, number> = {};
 
       for (let i = 0; i < targetUsers.length; i++) {
         const u = targetUsers[i];
         const uId = Number(u.user_id);
         if (!uId) continue;
+        const uName = String(u.name || 'User');
+        const uUsername = u.username ? String(u.username) : null;
         try {
           await sendWithStyleFallback(
             (opts) => ctx.telegram.sendMessage(uId, rendered.text, opts),
             extraOpts
           );
           deliveredCount++;
+          deliveredUsers.push({ userId: uId, name: uName, username: uUsername });
           if ((i + 1) % 20 === 0) {
             onActivity?.({
               phase: 'working',
@@ -8719,9 +9023,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           await new Promise((r) => setTimeout(r, 40));
         } catch (err: any) {
           failedCount++;
-          if (failedSamples.length < 5) {
-            failedSamples.push(`${uId}: ${err?.message || 'failed'}`);
-          }
+          const reason = formatBroadcastFailureReason(err);
+          failureSummaryByReason[reason] = (failureSummaryByReason[reason] || 0) + 1;
+          failedUsers.push({ userId: uId, name: uName, username: uUsername, reason });
         }
       }
 
@@ -8734,12 +9038,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         actorName,
         actionType: 'broadcast_sent',
         targetType: 'bot_users',
-        details: `Broadcast sent via /ai Agent (${actorName}, mode=${targetMode}) to ${deliveredCount}/${targetUsers.length} users (${failedCount} failed)${buttonText ? ` with button "${buttonText}"` : ''}`,
+        details: `Broadcast sent via /ai Agent (${actorName}, mode=${targetMode}): ${deliveredCount} sent, ${failedCount} failed out of ${targetUsers.length} targeted${buttonText ? ` with button "${buttonText}"` : ''}`,
         metadata: {
           targetMode,
           totalTargeted: targetUsers.length,
           deliveredCount,
           failedCount,
+          failureSummaryByReason,
           excludedCount: rawMatchedUsers.length - targetUsers.length,
           hasButton: Boolean(extraOpts.reply_markup)
         }
@@ -8749,10 +9054,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         ok: true,
         targetMode,
         totalTargeted: targetUsers.length,
+        sentCount: deliveredCount,
         deliveredCount,
+        notSentCount: failedCount,
         failedCount,
         excludedCount: rawMatchedUsers.length - targetUsers.length,
-        failedSamples: failedSamples.length > 0 ? failedSamples : undefined
+        deliveredUsers: deliveredUsers.slice(0, 50),
+        deliveredListTruncated: deliveredUsers.length > 50,
+        failedUsers: failedUsers.slice(0, 50),
+        failedListTruncated: failedUsers.length > 50,
+        failureSummaryByReason: Object.keys(failureSummaryByReason).length > 0 ? failureSummaryByReason : undefined
       };
     }
 
@@ -8791,9 +9102,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const query = args && typeof args.query === 'string' ? args.query : undefined;
       const actionType = args && typeof args.actionType === 'string' ? args.actionType : undefined;
       const actorRole = args && typeof args.actorRole === 'string' ? args.actorRole : undefined;
-      const hoursBack = args && args.hoursBack !== undefined ? Number(args.hoursBack) : undefined;
-      const daysBack = args && args.daysBack !== undefined ? Number(args.daysBack) : 7;
-      const limit = args && args.limit !== undefined ? Number(args.limit) : 40;
+      const hoursBack = coerceNumberArg(args && args.hoursBack, true);
+      const daysBack = coerceNumberArg(args && args.daysBack, true) ?? 7;
+      const limit = Math.max(1, Math.min(100, coerceNumberArg(args && args.limit, true) ?? 40));
       const res = searchActivityLogs({
         query,
         actionType,
