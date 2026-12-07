@@ -823,6 +823,29 @@ function extractRecoveredToolCallsFromFailedGeneration(
   return recovered;
 }
 
+function buildUnionSchemaNodeForRetry(node: any): any {
+  if (!node || typeof node !== 'object') return node;
+  const out: Record<string, any> = { ...node };
+  if (typeof out.type === 'string') {
+    const t = out.type.toLowerCase();
+    if (t === 'boolean' || t === 'integer' || t === 'number') {
+      delete out.type;
+      out.anyOf = [{ type: t }, { type: 'string' }];
+    }
+  }
+  if (out.properties && typeof out.properties === 'object') {
+    const props: Record<string, any> = {};
+    for (const [k, v] of Object.entries(out.properties)) {
+      props[k] = buildUnionSchemaNodeForRetry(v);
+    }
+    out.properties = props;
+  }
+  if (out.items) {
+    out.items = buildUnionSchemaNodeForRetry(out.items);
+  }
+  return out;
+}
+
 function relaxSchemaNodeForRetry(node: any): any {
   if (!node || typeof node !== 'object') return node;
   const out: Record<string, any> = { ...node };
@@ -873,20 +896,71 @@ function stripScalarTypesNodeForRetry(node: any): any {
   return out;
 }
 
-function relaxOpenAiToolSchemas(tools?: any[], stripTypes = false): any[] | undefined {
+function relaxOpenAiToolSchemas(
+  tools?: any[],
+  mode: 'union' | 'string' | 'strip' = 'string'
+): any[] | undefined {
   if (!tools || !tools.length) return tools;
   return tools.map((t) => {
     if (!t || typeof t !== 'object' || !t.function) return t;
+    const paramsNode = t.function.parameters;
     return {
       ...t,
       function: {
         ...t.function,
-        parameters: stripTypes
-          ? stripScalarTypesNodeForRetry(t.function.parameters)
-          : relaxSchemaNodeForRetry(t.function.parameters)
+        parameters:
+          mode === 'union'
+            ? buildUnionSchemaNodeForRetry(paramsNode)
+            : mode === 'strip'
+              ? stripScalarTypesNodeForRetry(paramsNode)
+              : relaxSchemaNodeForRetry(paramsNode)
       }
     };
   });
+}
+
+function buildToolFreeFallbackMessages(messages: any[], tools?: any[]): any[] {
+  const sanitized = messages.map((m) => {
+    if (m?.role === 'tool') {
+      return {
+        role: 'user',
+        content: `[Tool result (${String(m.tool_call_id || 'tool')})]: ${String(m.content || '')}`
+      };
+    }
+    if (m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      const summary = m.tool_calls
+        .map((tc: any) => `${tc?.function?.name || 'tool'}(${tc?.function?.arguments || '{}'})`)
+        .join(', ');
+      return {
+        role: 'assistant',
+        content: m.content ? `${m.content}\n[Called: ${summary}]` : `[Called: ${summary}]`
+      };
+    }
+    return m;
+  });
+
+  const catalog = (tools || [])
+    .map((t) => {
+      const fn = t?.function;
+      if (!fn?.name) return null;
+      const props = fn.parameters?.properties ? Object.keys(fn.parameters.properties).join(', ') : '';
+      return `- ${fn.name}(${props})`;
+    })
+    .filter(Boolean)
+    .join('\n');
+
+  return [
+    ...sanitized,
+    {
+      role: 'system',
+      content: [
+        'DIRECT TOOL CALL MODE: If you need to call a tool to answer the user, DO NOT write filler text like "I am using tool...". Output ONLY a single <tool_call>{"name":"tool_name","arguments":{...}}</tool_call> block using plain un-tagged JSON values.',
+        catalog ? `Available tools:\n${catalog}` : ''
+      ]
+        .filter(Boolean)
+        .join('\n')
+    }
+  ];
 }
 
 async function callOpenAiCompatibleChat(params: {
@@ -953,21 +1027,53 @@ async function callOpenAiCompatibleChat(params: {
         return { contentText: '', toolCalls: recovered };
       }
 
-      const retryStrategies: Array<{ tools: any[] | undefined; prompt: string }> = [
+      const retryStrategies: Array<{ tools: any[] | undefined; messages: any[] }> = [
         {
-          tools: relaxOpenAiToolSchemas(params.tools, false),
-          prompt:
-            'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Pass boolean, integer, or number fields as plain un-tagged strings (e.g. "true", "false", "3", "20").'
+          tools: relaxOpenAiToolSchemas(params.tools, 'union'),
+          messages: [
+            ...params.messages,
+            {
+              role: 'system',
+              content:
+                'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Use clean un-tagged integers (e.g. 3, 20), booleans (true, false), and strings.'
+            }
+          ]
+        },
+        {
+          tools: relaxOpenAiToolSchemas(params.tools, 'string'),
+          messages: [
+            ...params.messages,
+            {
+              role: 'system',
+              content:
+                'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Pass boolean, integer, or number fields as plain un-tagged strings (e.g. "true", "false", "3", "20").'
+            }
+          ]
         },
         {
           tools: params.tools,
-          prompt:
-            `TOOL FORMAT CORRECTION (${msg.slice(0, 140)}): Use strict native JSON primitives: unquoted integers (e.g. "limit": 3, NOT "3"), unquoted booleans (true or false, NOT "true"), valid JSON arrays, and NEVER use <value#...> tags.`
+          messages: [
+            ...params.messages,
+            {
+              role: 'system',
+              content: `TOOL FORMAT CORRECTION (${msg.slice(0, 140)}): Use strict native JSON primitives: unquoted integers (e.g. "limit": 3, NOT "3"), unquoted booleans (true or false, NOT "true"), valid JSON arrays, and NEVER use <value#...> tags.`
+            }
+          ]
         },
         {
-          tools: relaxOpenAiToolSchemas(params.tools, true),
-          prompt:
-            'TOOL FORMAT CORRECTION: Never include <value#...> tags. Output clean un-tagged tool arguments matching parameter names.'
+          tools: relaxOpenAiToolSchemas(params.tools, 'strip'),
+          messages: [
+            ...params.messages,
+            {
+              role: 'system',
+              content:
+                'TOOL FORMAT CORRECTION: Never include <value#...> tags. Output clean un-tagged tool arguments matching parameter names.'
+            }
+          ]
+        },
+        {
+          tools: [],
+          messages: buildToolFreeFallbackMessages(params.messages, params.tools)
         }
       ];
 
@@ -975,11 +1081,7 @@ async function callOpenAiCompatibleChat(params: {
       let lastMsg = msg;
       let lastStatus = effectiveStatus;
       for (const strategy of retryStrategies) {
-        const retryMessages = [
-          ...params.messages,
-          { role: 'system', content: strategy.prompt }
-        ];
-        const retryAttempt = await runRequest(retryMessages, strategy.tools);
+        const retryAttempt = await runRequest(strategy.messages, strategy.tools);
         res = retryAttempt.res;
         data = retryAttempt.data;
         if (res.ok && !data?.error) {
@@ -993,6 +1095,10 @@ async function callOpenAiCompatibleChat(params: {
           if (rRecovered.length > 0) {
             return { contentText: '', toolCalls: rRecovered };
           }
+          continue;
+        }
+        // If proxy rejected union/stripped schema syntax itself (e.g. invalid schema), keep trying simpler fallback strategies
+        if ((lastStatus === 400 || lastStatus === 422) && /schema|anyof|parameters|type/i.test(lastMsg)) {
           continue;
         }
         break;

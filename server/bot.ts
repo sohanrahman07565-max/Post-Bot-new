@@ -9376,6 +9376,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '4. Always ask for confirmation before overwriting an existing non-empty post draft or doing irreversible deletions.',
       '5. If the admin asks (by text or voice) to exit, cancel, stop, end, or close AI Mode / this chat (e.g., "exit", "cancel", "stop", "chat cancel koro", "বন্ধ করো", "এক্সিট করো"), call exit_ai_agent and confirm briefly.',
       '6. Match the admin language (Bangla, Banglish, or English) naturally and keep replies concise, clear, and well-structured.',
+      '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
       '',
       '=== SAVED AI INSTRUCTIONS (FOLLOW ALL ACTIVE RULES & MEMORY POINTS) ===',
       combinedInstructions
