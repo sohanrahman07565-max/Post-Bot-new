@@ -7356,10 +7356,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (name === 'list_users') {
       const q = String((args && args.query) || '').trim();
       const filter = String((args && args.filter) || 'all').trim().toLowerCase();
-      const rawLimit = coerceNumberArg(args && args.limit, true);
-      const rawOffset = coerceNumberArg(args && args.offset, true);
-      const limit = Math.max(1, Math.min(50, rawLimit ?? 20));
-      const offset = Math.max(0, rawOffset ?? 0);
+      const parsedLimit =
+        coerceNumberArg(args && args.limit, true) ??
+        Number.parseInt(String((args && args.limit) ?? '').replace(/[^\d-]/g, ''), 10);
+      const parsedOffset =
+        coerceNumberArg(args && args.offset, true) ??
+        Number.parseInt(String((args && args.offset) ?? '').replace(/[^\d-]/g, ''), 10);
+      const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(50, parsedLimit) : 20;
+      const offset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
 
       const whereClauses: string[] = [];
       const params: any[] = [];
@@ -8178,7 +8182,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (name === 'list_emoji_mappings') {
       const typeFilter = String((args && args.type) || 'all').toLowerCase();
-      const limit = Math.max(1, Math.min(50, Number((args && args.limit) || 25) || 25));
+      const limit = Math.max(1, Math.min(50, coerceNumberArg(args && args.limit, true) ?? 25));
       const botCount =
         (db.prepare(`SELECT COUNT(*) AS cnt FROM bot_emoji_mappings`).get() || {}).cnt || 0;
       const postCount =
@@ -8359,7 +8363,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return item ? { ok: true, item } : { ok: true, item: null, found: false };
       }
       const category = String((args && args.category) || '').trim() || undefined;
-      const limit = Math.max(1, Math.min(100, Number((args && args.limit) || 50) || 50));
+      const limit = Math.max(1, Math.min(100, coerceNumberArg(args && args.limit, true) ?? 50));
       const items = listBotSettings(category, limit);
       return { ok: true, count: items.length, items };
     }

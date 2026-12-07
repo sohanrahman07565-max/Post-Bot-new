@@ -315,6 +315,7 @@ export interface ErrorClassification {
   isQuota: boolean;
   isAuth: boolean;
   isModelUnsupported: boolean;
+  isToolValidationError: boolean;
   cooldownMs: number;
   summary: string;
 }
@@ -425,7 +426,17 @@ export function classifyAiApiError(err: unknown, httpStatus?: number): ErrorClas
     summary = raw.slice(0, 110);
   }
 
-  return { isHardQuota, isRateLimit, isTransient, isQuota, isAuth, isModelUnsupported, cooldownMs, summary };
+  return {
+    isHardQuota,
+    isRateLimit,
+    isTransient,
+    isQuota,
+    isAuth,
+    isModelUnsupported,
+    isToolValidationError,
+    cooldownMs,
+    summary
+  };
 }
 
 function convertSchemaToJsonSchema(schema: any): any {
@@ -579,13 +590,16 @@ export function coerceNumberArg(val: unknown, integerOnly = false): number | und
     if (!cleaned) return undefined;
     const direct = Number(cleaned);
     if (Number.isFinite(direct)) {
-      return integerOnly ? Math.trunc(direct) : direct;
+      return integerOnly ? Number.parseInt(String(Math.trunc(direct)), 10) : direct;
     }
-    const leadingMatch = cleaned.match(/^-?\d+(?:\.\d+)?/);
-    if (leadingMatch) {
-      const parsed = Number(leadingMatch[0]);
-      if (Number.isFinite(parsed)) {
-        return integerOnly ? Math.trunc(parsed) : parsed;
+    const embeddedMatch = cleaned.match(/-?\d+(?:\.\d+)?/);
+    if (embeddedMatch) {
+      if (integerOnly) {
+        const parsedInt = Number.parseInt(embeddedMatch[0], 10);
+        if (Number.isFinite(parsedInt)) return parsedInt;
+      } else {
+        const parsed = Number(embeddedMatch[0]);
+        if (Number.isFinite(parsed)) return parsed;
       }
     }
   }
@@ -598,8 +612,10 @@ function parseJsonLenient(rawText: string): any {
   try {
     return JSON.parse(raw);
   } catch {
-    // Strip unquoted <value#...> / <|...|> tags that break JSON syntax
-    const cleaned = stripInjectedValueTags(raw).trim();
+    // Strip unquoted <value#...> / <|...|> tags and trailing commas that break JSON syntax
+    const cleaned = stripInjectedValueTags(raw)
+      .replace(/,\s*([}\]])/g, '$1')
+      .trim();
     try {
       return JSON.parse(cleaned);
     } catch {
@@ -744,50 +760,63 @@ function extractRecoveredToolCallsFromFailedGeneration(
   const recovered: Array<{ id: string; name: string; args: any }> = [];
   let idx = 0;
 
-  // Format 1: <function=tool_name>{"arg": ...}</function> or <function=tool_name({...})></function> (also tolerates missing </function>)
-  const fnTagRegex = /<function[=/]\s*([a-zA-Z0-9_.-]+)\s*(?:\(([\s\S]*?)\)\s*>?|>([\s\S]*?))(?:<\/function>|$)/gi;
-  let m: RegExpExecArray | null;
-  while ((m = fnTagRegex.exec(raw)) !== null) {
-    const fnName = String(m[1] || '').trim();
-    const argBody = String(m[2] || m[3] || '{}').trim();
-    if (!fnName || (toolSchemaMap && !toolSchemaMap.has(fnName))) continue;
+  const pushRecovered = (rawName: string, rawArgsBody: unknown) => {
+    const fnName = String(rawName || '').trim().replace(/^functions\./, '');
+    if (!fnName || (toolSchemaMap && !toolSchemaMap.has(fnName))) return;
     const schema = toolSchemaMap?.get(fnName);
     recovered.push({
       id: `recovered_${idx++}`,
       name: fnName,
-      args: sanitizeAndCoerceToolArgs(argBody, schema)
+      args: sanitizeAndCoerceToolArgs(rawArgsBody, schema)
     });
+  };
+
+  // Format 1: Harmony channel format (<|channel|>commentary to=functions.list_users ...<|message|>{"limit":"3"}<|call|>)
+  const harmonyRegex =
+    /to=(?:functions\.)?([a-zA-Z0-9_.-]+)[\s\S]*?(?:<\|message\|>|\n|\s)(\{[\s\S]*?\})(?:\s*<\|(?:call|return|end)\|>|$)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = harmonyRegex.exec(raw)) !== null) {
+    pushRecovered(m[1], m[2]);
   }
   if (recovered.length > 0) return recovered;
 
-  // Format 2: <tool_call>{"name": "...", "arguments": {...}}</tool_call>
+  // Format 2: <function=tool_name>{"arg": ...}</function> or <function=tool_name({...})></function> or <function name="tool_name">{...}</function>
+  const fnTagRegex =
+    /<function(?:[=/]\s*|\s+name=["'])([a-zA-Z0-9_.-]+)["']?\s*(?:\(([\s\S]*?)\)\s*>?|>([\s\S]*?))(?:<\/function>|$)/gi;
+  while ((m = fnTagRegex.exec(raw)) !== null) {
+    pushRecovered(m[1], m[2] || m[3] || '{}');
+  }
+  if (recovered.length > 0) return recovered;
+
+  // Format 3: <tool_call>{"name": "...", "arguments": {...}}</tool_call>
   const tcTagRegex = /<tool_call>\s*([\s\S]*?)\s*(?:<\/tool_call>|$)/gi;
   while ((m = tcTagRegex.exec(raw)) !== null) {
     const parsed = parseJsonLenient(m[1]);
-    const fnName = String(parsed?.name || parsed?.function?.name || '').trim();
-    if (!fnName || (toolSchemaMap && !toolSchemaMap.has(fnName))) continue;
-    const rawArgs = parsed?.arguments ?? parsed?.parameters ?? parsed?.args ?? parsed?.function?.arguments ?? {};
-    recovered.push({
-      id: `recovered_${idx++}`,
-      name: fnName,
-      args: sanitizeAndCoerceToolArgs(rawArgs, toolSchemaMap?.get(fnName))
-    });
+    if (parsed) {
+      pushRecovered(
+        parsed?.name || parsed?.function?.name || '',
+        parsed?.arguments ?? parsed?.parameters ?? parsed?.args ?? parsed?.function?.arguments ?? {}
+      );
+    }
   }
   if (recovered.length > 0) return recovered;
 
-  // Format 3: Bare JSON object {"name": "...", "arguments": {...}}
+  // Format 4: Direct function invocation list_users({"limit": "3"})
+  const directCallRegex = /\b([a-zA-Z][a-zA-Z0-9_]{2,})\s*\(\s*(\{[\s\S]*?\})\s*\)/g;
+  while ((m = directCallRegex.exec(raw)) !== null) {
+    pushRecovered(m[1], m[2]);
+  }
+  if (recovered.length > 0) return recovered;
+
+  // Format 5: Bare JSON object {"name": "...", "arguments": {...}}
   const parsedBare = parseJsonLenient(raw);
   if (parsedBare && typeof parsedBare === 'object') {
     const list = Array.isArray(parsedBare) ? parsedBare : [parsedBare];
     for (const entry of list) {
-      const fnName = String(entry?.name || entry?.function?.name || '').trim();
-      if (!fnName || (toolSchemaMap && !toolSchemaMap.has(fnName))) continue;
-      const rawArgs = entry?.arguments ?? entry?.parameters ?? entry?.args ?? entry?.function?.arguments ?? {};
-      recovered.push({
-        id: `recovered_${idx++}`,
-        name: fnName,
-        args: sanitizeAndCoerceToolArgs(rawArgs, toolSchemaMap?.get(fnName))
-      });
+      pushRecovered(
+        entry?.name || entry?.function?.name || '',
+        entry?.arguments ?? entry?.parameters ?? entry?.args ?? entry?.function?.arguments ?? {}
+      );
     }
   }
 
@@ -800,8 +829,6 @@ function relaxSchemaNodeForRetry(node: any): any {
   if (typeof out.type === 'string') {
     const t = out.type.toLowerCase();
     if (t === 'boolean' || t === 'integer' || t === 'number') {
-      // Single-type 'string' schema is accepted by all OpenAI-compatible routers (Groq/xKiro/OpenAI)
-      // so stringified or tagged values pass upstream validation and get coerced locally
       out.type = 'string';
       out.description = out.description
         ? `${out.description} (pass plain ${t} as string without tags, e.g. ${t === 'boolean' ? '"true"' : '"20"'})`
@@ -821,7 +848,32 @@ function relaxSchemaNodeForRetry(node: any): any {
   return out;
 }
 
-function relaxOpenAiToolSchemas(tools?: any[]): any[] | undefined {
+function stripScalarTypesNodeForRetry(node: any): any {
+  if (!node || typeof node !== 'object') return node;
+  const out: Record<string, any> = { ...node };
+  if (typeof out.type === 'string') {
+    const t = out.type.toLowerCase();
+    if (t === 'boolean' || t === 'integer' || t === 'number') {
+      delete out.type;
+      out.description = out.description
+        ? `${out.description} (${t} value)`
+        : `${t} value`;
+    }
+  }
+  if (out.properties && typeof out.properties === 'object') {
+    const props: Record<string, any> = {};
+    for (const [k, v] of Object.entries(out.properties)) {
+      props[k] = stripScalarTypesNodeForRetry(v);
+    }
+    out.properties = props;
+  }
+  if (out.items) {
+    out.items = stripScalarTypesNodeForRetry(out.items);
+  }
+  return out;
+}
+
+function relaxOpenAiToolSchemas(tools?: any[], stripTypes = false): any[] | undefined {
   if (!tools || !tools.length) return tools;
   return tools.map((t) => {
     if (!t || typeof t !== 'object' || !t.function) return t;
@@ -829,7 +881,9 @@ function relaxOpenAiToolSchemas(tools?: any[]): any[] | undefined {
       ...t,
       function: {
         ...t.function,
-        parameters: relaxSchemaNodeForRetry(t.function.parameters)
+        parameters: stripTypes
+          ? stripScalarTypesNodeForRetry(t.function.parameters)
+          : relaxSchemaNodeForRetry(t.function.parameters)
       }
     };
   });
@@ -872,51 +926,89 @@ async function callOpenAiCompatibleChat(params: {
     return { res, data };
   };
 
+  const tryRecoverFromErrorPayload = (errObj: any, dataObj: any, msg: string) => {
+    const candidates = [
+      errObj?.failed_generation,
+      errObj?.failedGeneration,
+      dataObj?.failed_generation,
+      dataObj?.failedGeneration,
+      msg
+    ];
+    for (const c of candidates) {
+      if (!c) continue;
+      const rec = extractRecoveredToolCallsFromFailedGeneration(c, params.toolSchemaMap);
+      if (rec.length > 0) return rec;
+    }
+    return [];
+  };
+
   let { res, data } = await runRequest(params.messages);
-  if (!res.ok) {
+  if (!res.ok || data?.error) {
     const errObj = data?.error || data || {};
     const msg = errObj?.message || data?.message || `HTTP ${res.status}`;
-    if (isUpstreamToolValidationError(res.status, errObj, msg)) {
-      const recovered = extractRecoveredToolCallsFromFailedGeneration(
-        errObj?.failed_generation || errObj?.failedGeneration,
-        params.toolSchemaMap
-      );
+    const effectiveStatus = !res.ok ? res.status : Number(errObj?.status || errObj?.code || 400);
+    if (isUpstreamToolValidationError(effectiveStatus, errObj, msg)) {
+      const recovered = tryRecoverFromErrorPayload(errObj, data, msg);
       if (recovered.length > 0) {
         return { contentText: '', toolCalls: recovered };
       }
 
-      // Retry once with an explicit formatting reminder + relaxed union schemas so local coercer handles any stringified/tagged value
-      const retryMessages = [
-        ...params.messages,
+      const retryStrategies: Array<{ tools: any[] | undefined; prompt: string }> = [
         {
-          role: 'system',
-          content:
-            'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. For boolean, integer, or number fields whose schema expects type "string", pass plain un-tagged strings like "true", "false", or "20".'
+          tools: relaxOpenAiToolSchemas(params.tools, false),
+          prompt:
+            'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Pass boolean, integer, or number fields as plain un-tagged strings (e.g. "true", "false", "3", "20").'
+        },
+        {
+          tools: params.tools,
+          prompt:
+            `TOOL FORMAT CORRECTION (${msg.slice(0, 140)}): Use strict native JSON primitives: unquoted integers (e.g. "limit": 3, NOT "3"), unquoted booleans (true or false, NOT "true"), valid JSON arrays, and NEVER use <value#...> tags.`
+        },
+        {
+          tools: relaxOpenAiToolSchemas(params.tools, true),
+          prompt:
+            'TOOL FORMAT CORRECTION: Never include <value#...> tags. Output clean un-tagged tool arguments matching parameter names.'
         }
       ];
-      const retryAttempt = await runRequest(retryMessages, relaxOpenAiToolSchemas(params.tools));
-      res = retryAttempt.res;
-      data = retryAttempt.data;
-      if (!res.ok) {
-        const rErrObj = data?.error || data || {};
-        const rMsg = rErrObj?.message || data?.message || `HTTP ${res.status}`;
-        const rRecovered = extractRecoveredToolCallsFromFailedGeneration(
-          rErrObj?.failed_generation || rErrObj?.failedGeneration,
-          params.toolSchemaMap
-        );
-        if (rRecovered.length > 0) {
-          return { contentText: '', toolCalls: rRecovered };
+
+      let lastErrObj = errObj;
+      let lastMsg = msg;
+      let lastStatus = effectiveStatus;
+      for (const strategy of retryStrategies) {
+        const retryMessages = [
+          ...params.messages,
+          { role: 'system', content: strategy.prompt }
+        ];
+        const retryAttempt = await runRequest(retryMessages, strategy.tools);
+        res = retryAttempt.res;
+        data = retryAttempt.data;
+        if (res.ok && !data?.error) {
+          break;
         }
-        const err: any = new Error(rMsg);
-        err.status = res.status;
-        if (isUpstreamToolValidationError(res.status, rErrObj, rMsg)) {
+        lastErrObj = data?.error || data || {};
+        lastMsg = lastErrObj?.message || data?.message || `HTTP ${res.status}`;
+        lastStatus = !res.ok ? res.status : Number(lastErrObj?.status || lastErrObj?.code || 400);
+        if (isUpstreamToolValidationError(lastStatus, lastErrObj, lastMsg)) {
+          const rRecovered = tryRecoverFromErrorPayload(lastErrObj, data, lastMsg);
+          if (rRecovered.length > 0) {
+            return { contentText: '', toolCalls: rRecovered };
+          }
+          continue;
+        }
+        break;
+      }
+
+      if (!res.ok || data?.error) {
+        const err: any = new Error(lastMsg);
+        err.status = lastStatus;
+        if (isUpstreamToolValidationError(lastStatus, lastErrObj, lastMsg)) {
           err.isToolValidationError = true;
         }
         throw err;
       }
     } else {
       const err: any = new Error(msg);
-      err.status = res.status;
+      err.status = effectiveStatus;
       throw err;
     }
   }
@@ -924,7 +1016,7 @@ async function callOpenAiCompatibleChat(params: {
   const choiceMsg = data?.choices?.[0]?.message || {};
   const contentText = typeof choiceMsg.content === 'string' ? choiceMsg.content.trim() : '';
   const rawCalls = Array.isArray(choiceMsg.tool_calls) ? choiceMsg.tool_calls : [];
-  const toolCalls = rawCalls.map((tc: any, idx: number) => {
+  let toolCalls = rawCalls.map((tc: any, idx: number) => {
     const fnName = String(tc.function?.name || '');
     const schema = params.toolSchemaMap?.get(fnName);
     const coercedArgs = sanitizeAndCoerceToolArgs(tc.function?.arguments ?? {}, schema);
@@ -934,6 +1026,13 @@ async function callOpenAiCompatibleChat(params: {
       args: coercedArgs
     };
   });
+
+  if (toolCalls.length === 0 && contentText && params.toolSchemaMap && params.toolSchemaMap.size > 0) {
+    const recoveredFromText = extractRecoveredToolCallsFromFailedGeneration(contentText, params.toolSchemaMap);
+    if (recoveredFromText.length > 0) {
+      toolCalls = recoveredFromText;
+    }
+  }
 
   return { contentText, toolCalls };
 }
@@ -1754,7 +1853,9 @@ export async function runMultiProviderAgentTurn(params: {
             if (!mCls.isHardQuota) {
               sawNonHardQuotaErr = true;
             }
-            markXkiroModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 12_000);
+            if (!mCls.isToolValidationError) {
+              markXkiroModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 12_000);
+            }
           }
         }
 
@@ -2038,7 +2139,9 @@ export async function runMultiProviderAgentTurn(params: {
             if (!mCls.isHardQuota) {
               sawNonHardQuotaErr = true;
             }
-            markGroqModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 12_000);
+            if (!mCls.isToolValidationError) {
+              markGroqModelCooldown(modelName, mCls.isHardQuota ? 60_000 : 12_000);
+            }
           }
         }
 
