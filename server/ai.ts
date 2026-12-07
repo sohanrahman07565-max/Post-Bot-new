@@ -557,6 +557,24 @@ export function stripInjectedValueTags(input: string): string {
     .replace(/<\|[^|<>]{1,40}\|>/g, '');
 }
 
+export function cleanTaggedString(input: unknown, stripAllAngleTags = true): string {
+  let str = stripInjectedValueTags(String(input ?? ''));
+  if (stripAllAngleTags) {
+    str = str.replace(/<[^>]+>/g, '');
+  }
+  str = str.trim();
+  if (
+    str.length >= 2 &&
+    ((str.startsWith('"') && str.endsWith('"')) || (str.startsWith("'") && str.endsWith("'")))
+  ) {
+    const inner = str.slice(1, -1).trim();
+    if (!inner.startsWith('{') && !inner.startsWith('[')) {
+      str = inner;
+    }
+  }
+  return str;
+}
+
 export function coerceBooleanArg(val: unknown): boolean | undefined {
   if (typeof val === 'boolean') return val;
   if (typeof val === 'number') {
@@ -564,7 +582,7 @@ export function coerceBooleanArg(val: unknown): boolean | undefined {
     return val !== 0;
   }
   if (typeof val === 'string') {
-    const cleaned = stripInjectedValueTags(val)
+    const cleaned = cleanTaggedString(val, true)
       .replace(/^["'`\s]+|["'`\s]+$/g, '')
       .toLowerCase();
     if (!cleaned) return undefined;
@@ -584,7 +602,7 @@ export function coerceNumberArg(val: unknown, integerOnly = false): number | und
     return integerOnly ? Math.trunc(val) : val;
   }
   if (typeof val === 'string') {
-    const cleaned = stripInjectedValueTags(val)
+    const cleaned = cleanTaggedString(val, true)
       .replace(/^["'`\s]+|["'`\s]+$/g, '')
       .trim();
     if (!cleaned) return undefined;
@@ -619,7 +637,12 @@ function parseJsonLenient(rawText: string): any {
     try {
       return JSON.parse(cleaned);
     } catch {
-      return null;
+      const strippedAll = cleanTaggedString(raw, true).replace(/,\s*([}\]])/g, '$1');
+      try {
+        return JSON.parse(strippedAll);
+      } catch {
+        return null;
+      }
     }
   }
 }
@@ -650,18 +673,8 @@ const KNOWN_BOOLEAN_PARAM_KEYS = new Set([
   'active'
 ]);
 
-function unwrapCleanToolString(input: string): string {
-  let s = stripInjectedValueTags(input).trim();
-  if (
-    s.length >= 2 &&
-    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
-  ) {
-    const inner = s.slice(1, -1).trim();
-    if (!inner.startsWith('{') && !inner.startsWith('[')) {
-      s = inner;
-    }
-  }
-  return s;
+function unwrapCleanToolString(input: string, stripAngleTags = false): string {
+  return cleanTaggedString(input, stripAngleTags);
 }
 
 function coerceToolValueBySchema(val: unknown, schema?: any, propKey?: string): unknown {
@@ -688,7 +701,7 @@ function coerceToolValueBySchema(val: unknown, schema?: any, propKey?: string): 
 
   if (schemaType === 'string') {
     if (typeof val === 'string') {
-      return unwrapCleanToolString(val);
+      return unwrapCleanToolString(val, false);
     }
     if (typeof val === 'boolean' || typeof val === 'number') {
       return String(val);
@@ -705,7 +718,7 @@ function coerceToolValueBySchema(val: unknown, schema?: any, propKey?: string): 
     if (Array.isArray(val)) {
       arr = val;
     } else if (typeof val === 'string') {
-      const cleaned = unwrapCleanToolString(val);
+      const cleaned = unwrapCleanToolString(val, true);
       if (!cleaned) return [];
       const parsed = parseJsonLenient(cleaned);
       if (Array.isArray(parsed)) {
@@ -757,11 +770,15 @@ function coerceToolValueBySchema(val: unknown, schema?: any, propKey?: string): 
 
   // Fallback recursive sanitization when no schema node is available
   if (typeof val === 'string') {
-    return unwrapCleanToolString(val);
+    const cleaned = unwrapCleanToolString(val, false);
+    const lower = cleaned.toLowerCase();
+    if (lower === 'true') return true;
+    if (lower === 'false') return false;
+    return cleaned;
   }
   if (Array.isArray(val)) {
     return val
-      .map((item) => coerceToolValueBySchema(item, undefined))
+      .map((item) => coerceToolValueBySchema(item, undefined, propKey))
       .filter((item) => item !== undefined);
   }
   if (typeof val === 'object') {
@@ -796,6 +813,7 @@ export function sanitizeAndCoerceToolArgs(rawArgs: unknown, toolSchema?: any): R
 }
 
 export const sanitizeAndCoerceArgs = sanitizeAndCoerceToolArgs;
+export const sanitizeToolArgsDeep = sanitizeAndCoerceToolArgs;
 
 function isUpstreamToolValidationError(status: number, errObj: any, msg: string): boolean {
   if (status !== 400 && status !== 422) return false;
