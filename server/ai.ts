@@ -389,7 +389,7 @@ export function classifyAiApiError(err: unknown, httpStatus?: number): ErrorClas
     !isRateLimit &&
     !isAuth &&
     (Boolean((err as any)?.isToolValidationError) ||
-      /could not execute tool|tool_use_failed|tool call validation failed|expected (?:boolean|integer|number|array|object)|<value#/i.test(
+      /could not execute tool|tool_use_failed|tool call validation failed|expected (?:boolean|integer|number|string|array|object)|got (?:string|boolean|integer|number)|<value#/i.test(
         lower
       ));
 
@@ -670,7 +670,11 @@ const KNOWN_BOOLEAN_PARAM_KEYS = new Set([
   'includetargets',
   'resettodefault',
   'banned',
-  'active'
+  'active',
+  'force',
+  'summaryonly',
+  'includeinstruction',
+  'overwriteexisting'
 ]);
 
 function unwrapCleanToolString(input: string, stripAngleTags = false): string {
@@ -819,7 +823,7 @@ function isUpstreamToolValidationError(status: number, errObj: any, msg: string)
   if (status !== 400 && status !== 422) return false;
   const code = String(errObj?.code || errObj?.type || '').toLowerCase();
   const full = `${code} ${msg} ${String(errObj?.failed_generation || errObj?.failedGeneration || '')}`.toLowerCase();
-  return /tool_use_failed|could not execute tool|tool call validation failed|expected (?:boolean|integer|number|array|object)|<value#/i.test(
+  return /tool_use_failed|could not execute tool|tool call validation failed|expected (?:boolean|integer|number|string|array|object)|got (?:string|boolean|integer|number)|<value#/i.test(
     full
   );
 }
@@ -1036,10 +1040,39 @@ function buildToolFreeFallbackMessages(messages: any[], tools?: any[]): any[] {
   ];
 }
 
+type AdaptiveSchemaMode = 'default' | 'string' | 'union' | 'strip' | 'tool_free';
+const adaptiveToolSchemaCache = new Map<string, { mode: AdaptiveSchemaMode; expiresAt: number }>();
+
+function getAdaptiveToolSchemaMode(
+  endpoint: string,
+  model: string,
+  provider?: AiProviderKind
+): AdaptiveSchemaMode {
+  const key = `${endpoint}::${model}`;
+  const entry = adaptiveToolSchemaCache.get(key);
+  if (entry && entry.expiresAt > Date.now()) {
+    return entry.mode;
+  }
+  if (entry) {
+    adaptiveToolSchemaCache.delete(key);
+  }
+  // xKiro gateways frequently wrap scalar args in <value#...> strings; start with string-compatible schema
+  if (provider === 'xkiro' || /xkiro/i.test(endpoint)) {
+    return 'string';
+  }
+  return 'default';
+}
+
+function setAdaptiveToolSchemaMode(endpoint: string, model: string, mode: AdaptiveSchemaMode) {
+  const key = `${endpoint}::${model}`;
+  adaptiveToolSchemaCache.set(key, { mode, expiresAt: Date.now() + 30 * 60_000 });
+}
+
 async function callOpenAiCompatibleChat(params: {
   endpoint: string;
   apiKey: string;
   model: string;
+  provider?: AiProviderKind;
   messages: any[];
   tools?: any[];
   toolSchemaMap?: Map<string, any>;
@@ -1069,7 +1102,15 @@ async function callOpenAiCompatibleChat(params: {
       signal: AbortSignal.timeout(45_000)
     });
 
-    const data: any = await res.json().catch(() => ({}));
+    const rawBody = await res.text().catch(() => '');
+    let data: any = {};
+    if (rawBody) {
+      try {
+        data = JSON.parse(rawBody);
+      } catch {
+        data = { message: rawBody };
+      }
+    }
     return { res, data };
   };
 
@@ -1089,80 +1130,152 @@ async function callOpenAiCompatibleChat(params: {
     return [];
   };
 
-  let { res, data } = await runRequest(params.messages);
-  if (!res.ok || data?.error) {
+  const buildToolsForMode = (mode: AdaptiveSchemaMode): any[] | undefined => {
+    if (!params.tools || params.tools.length === 0) return params.tools;
+    if (mode === 'tool_free') return [];
+    if (mode === 'string') return relaxOpenAiToolSchemas(params.tools, 'string');
+    if (mode === 'union') return relaxOpenAiToolSchemas(params.tools, 'union');
+    if (mode === 'strip') return relaxOpenAiToolSchemas(params.tools, 'strip');
+    return params.tools;
+  };
+
+  const initialMode: AdaptiveSchemaMode =
+    params.tools && params.tools.length > 0
+      ? getAdaptiveToolSchemaMode(params.endpoint, params.model, params.provider)
+      : 'default';
+  const initialMessages =
+    initialMode === 'tool_free'
+      ? buildToolFreeFallbackMessages(params.messages, params.tools)
+      : params.messages;
+  const initialTools = buildToolsForMode(initialMode);
+
+  let { res, data } = await runRequest(initialMessages, initialTools);
+
+  // Detect HTTP 200 responses that embed an upstream tool validation error in content/reasoning
+  const initialMsgObj = data?.choices?.[0]?.message || {};
+  const initialContentText =
+    typeof initialMsgObj.content === 'string' ? initialMsgObj.content.trim() : '';
+  const initialRawCalls = Array.isArray(initialMsgObj.tool_calls) ? initialMsgObj.tool_calls : [];
+  const has200EmbeddedToolError =
+    res.ok &&
+    !data?.error &&
+    initialRawCalls.length === 0 &&
+    Boolean(initialContentText) &&
+    isUpstreamToolValidationError(400, {}, initialContentText);
+
+  if (!res.ok || data?.error || has200EmbeddedToolError) {
     const errObj = data?.error || data || {};
-    const msg = errObj?.message || data?.message || `HTTP ${res.status}`;
-    const effectiveStatus = !res.ok ? res.status : Number(errObj?.status || errObj?.code || 400);
+    const msg = has200EmbeddedToolError
+      ? initialContentText
+      : errObj?.message || data?.message || `HTTP ${res.status}`;
+    const effectiveStatus = has200EmbeddedToolError
+      ? 400
+      : !res.ok
+        ? res.status
+        : Number(errObj?.status || errObj?.code || 400);
+
     if (isUpstreamToolValidationError(effectiveStatus, errObj, msg)) {
       const recovered = tryRecoverFromErrorPayload(errObj, data, msg);
       if (recovered.length > 0) {
         return { contentText: '', toolCalls: recovered };
       }
 
-      const retryStrategies: Array<{ tools: any[] | undefined; messages: any[] }> = [
-        {
-          tools: relaxOpenAiToolSchemas(params.tools, 'union'),
-          messages: [
-            ...params.messages,
-            {
-              role: 'system',
-              content:
-                'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Use clean un-tagged integers (e.g. 3, 20), booleans (true, false), and strings.'
-            }
-          ]
-        },
-        {
-          tools: relaxOpenAiToolSchemas(params.tools, 'string'),
-          messages: [
-            ...params.messages,
-            {
-              role: 'system',
-              content:
-                'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Pass boolean, integer, or number fields as plain un-tagged strings (e.g. "true", "false", "3", "20").'
-            }
-          ]
-        },
-        {
-          tools: params.tools,
-          messages: [
-            ...params.messages,
-            {
-              role: 'system',
-              content: `TOOL FORMAT CORRECTION (${msg.slice(0, 140)}): Use strict native JSON primitives: unquoted integers (e.g. "limit": 3, NOT "3"), unquoted booleans (true or false, NOT "true"), valid JSON arrays, and NEVER use <value#...> tags.`
-            }
-          ]
-        },
-        {
-          tools: relaxOpenAiToolSchemas(params.tools, 'strip'),
-          messages: [
-            ...params.messages,
-            {
-              role: 'system',
-              content:
-                'TOOL FORMAT CORRECTION: Never include <value#...> tags. Output clean un-tagged tool arguments matching parameter names.'
-            }
-          ]
-        },
-        {
-          tools: [],
-          messages: buildToolFreeFallbackMessages(params.messages, params.tools)
-        }
-      ];
+      const sawGotString = /got string|<value#/i.test(msg);
+      const stringStrategy = {
+        mode: 'string' as AdaptiveSchemaMode,
+        tools: relaxOpenAiToolSchemas(params.tools, 'string'),
+        messages: [
+          ...params.messages,
+          {
+            role: 'system',
+            content:
+              'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Pass boolean, integer, or number fields as plain un-tagged strings (e.g. "true", "false", "3", "20").'
+          }
+        ]
+      };
+      const unionStrategy = {
+        mode: 'union' as AdaptiveSchemaMode,
+        tools: relaxOpenAiToolSchemas(params.tools, 'union'),
+        messages: [
+          ...params.messages,
+          {
+            role: 'system',
+            content:
+              'TOOL FORMAT CORRECTION: Never wrap or prefix any tool argument with <value#...> or markup tags. Use clean un-tagged integers (e.g. 3, 20), booleans (true, false), and strings.'
+          }
+        ]
+      };
+      const defaultStrategy = {
+        mode: 'default' as AdaptiveSchemaMode,
+        tools: params.tools,
+        messages: [
+          ...params.messages,
+          {
+            role: 'system',
+            content: `TOOL FORMAT CORRECTION (${msg.slice(0, 140)}): Use strict native JSON primitives: unquoted integers (e.g. "limit": 3, NOT "3"), unquoted booleans (true or false, NOT "true"), valid JSON arrays, and NEVER use <value#...> tags.`
+          }
+        ]
+      };
+      const stripStrategy = {
+        mode: 'strip' as AdaptiveSchemaMode,
+        tools: relaxOpenAiToolSchemas(params.tools, 'strip'),
+        messages: [
+          ...params.messages,
+          {
+            role: 'system',
+            content:
+              'TOOL FORMAT CORRECTION: Never include <value#...> tags. Output clean un-tagged tool arguments matching parameter names.'
+          }
+        ]
+      };
+      const toolFreeStrategy = {
+        mode: 'tool_free' as AdaptiveSchemaMode,
+        tools: [] as any[],
+        messages: buildToolFreeFallbackMessages(params.messages, params.tools)
+      };
+
+      const retryStrategies = sawGotString
+        ? [stringStrategy, unionStrategy, stripStrategy, defaultStrategy, toolFreeStrategy]
+        : [defaultStrategy, unionStrategy, stringStrategy, stripStrategy, toolFreeStrategy];
 
       let lastErrObj = errObj;
       let lastMsg = msg;
       let lastStatus = effectiveStatus;
+      let retrySucceeded = false;
+
       for (const strategy of retryStrategies) {
+        if (strategy.mode === initialMode && !sawGotString && strategy.mode !== 'default') {
+          continue;
+        }
         const retryAttempt = await runRequest(strategy.messages, strategy.tools);
         res = retryAttempt.res;
         data = retryAttempt.data;
-        if (res.ok && !data?.error) {
+        const rMsgObj = data?.choices?.[0]?.message || {};
+        const rContent = typeof rMsgObj.content === 'string' ? rMsgObj.content.trim() : '';
+        const rCalls = Array.isArray(rMsgObj.tool_calls) ? rMsgObj.tool_calls : [];
+        const rHas200Err =
+          res.ok &&
+          !data?.error &&
+          rCalls.length === 0 &&
+          Boolean(rContent) &&
+          isUpstreamToolValidationError(400, {}, rContent);
+
+        if (res.ok && !data?.error && !rHas200Err) {
+          if (params.tools && params.tools.length > 0) {
+            setAdaptiveToolSchemaMode(params.endpoint, params.model, strategy.mode);
+          }
+          retrySucceeded = true;
           break;
         }
         lastErrObj = data?.error || data || {};
-        lastMsg = lastErrObj?.message || data?.message || `HTTP ${res.status}`;
-        lastStatus = !res.ok ? res.status : Number(lastErrObj?.status || lastErrObj?.code || 400);
+        lastMsg = rHas200Err
+          ? rContent
+          : lastErrObj?.message || data?.message || `HTTP ${res.status}`;
+        lastStatus = rHas200Err
+          ? 400
+          : !res.ok
+            ? res.status
+            : Number(lastErrObj?.status || lastErrObj?.code || 400);
         if (isUpstreamToolValidationError(lastStatus, lastErrObj, lastMsg)) {
           const rRecovered = tryRecoverFromErrorPayload(lastErrObj, data, lastMsg);
           if (rRecovered.length > 0) {
@@ -1170,14 +1283,13 @@ async function callOpenAiCompatibleChat(params: {
           }
           continue;
         }
-        // If proxy rejected union/stripped schema syntax itself (e.g. invalid schema), keep trying simpler fallback strategies
         if ((lastStatus === 400 || lastStatus === 422) && /schema|anyof|parameters|type/i.test(lastMsg)) {
           continue;
         }
         break;
       }
 
-      if (!res.ok || data?.error) {
+      if (!retrySucceeded && (!res.ok || data?.error || isUpstreamToolValidationError(400, {}, lastMsg))) {
         const err: any = new Error(lastMsg);
         err.status = lastStatus;
         if (isUpstreamToolValidationError(lastStatus, lastErrObj, lastMsg)) {
@@ -1857,9 +1969,12 @@ export async function runMultiProviderAgentTurn(params: {
       toolSchemaMap.set(fd.name, convertSchemaToJsonSchema(fd.parameters));
     }
   }
-  // Alias for broadcastMessage if called with camelCase name
+  // Aliases for alternate tool names
   if (toolSchemaMap.has('broadcast_message') && !toolSchemaMap.has('broadcastMessage')) {
     toolSchemaMap.set('broadcastMessage', toolSchemaMap.get('broadcast_message'));
+  }
+  if (toolSchemaMap.has('list_users') && !toolSchemaMap.has('list_user')) {
+    toolSchemaMap.set('list_user', toolSchemaMap.get('list_users'));
   }
 
   const openAiTools = params.toolDeclarations.map((fd) => ({
@@ -1961,6 +2076,7 @@ export async function runMultiProviderAgentTurn(params: {
                 endpoint: resolveChatCompletionsEndpoint(cred.baseUrl, XKIRO_CHAT_ENDPOINT),
                 apiKey: cred.apiKey,
                 model: modelName,
+                provider: cred.provider,
                 messages,
                 tools: openAiTools,
                 toolSchemaMap,
@@ -2247,6 +2363,7 @@ export async function runMultiProviderAgentTurn(params: {
                 endpoint: resolveChatCompletionsEndpoint(cred.baseUrl, GROQ_CHAT_ENDPOINT),
                 apiKey: cred.apiKey,
                 model: modelName,
+                provider: cred.provider,
                 messages,
                 tools: openAiTools,
                 toolSchemaMap,
@@ -2392,6 +2509,7 @@ export async function runMultiProviderAgentTurn(params: {
             endpoint,
             apiKey: cred.apiKey,
             model,
+            provider: cred.provider,
             messages,
             tools: openAiTools,
             toolSchemaMap,

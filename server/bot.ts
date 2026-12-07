@@ -7208,11 +7208,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   if (aiToolSchemaLookup.has('broadcast_message') && !aiToolSchemaLookup.has('broadcastMessage')) {
     aiToolSchemaLookup.set('broadcastMessage', aiToolSchemaLookup.get('broadcast_message'));
   }
+  if (aiToolSchemaLookup.has('list_users') && !aiToolSchemaLookup.has('list_user')) {
+    aiToolSchemaLookup.set('list_user', aiToolSchemaLookup.get('list_users'));
+  }
 
   async function executeAdminAiTool(
     ctx: any,
     userId: number,
-    name: string,
+    rawToolName: string,
     rawArgs: any,
     onActivity?: (event: AiActivityEvent) => void
   ): Promise<any> {
@@ -7221,11 +7224,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return { ok: false, error: 'Unauthorized: strictly restricted to authorized bot admins.' };
     }
 
+    const name =
+      rawToolName === 'list_user'
+        ? 'list_users'
+        : rawToolName === 'broadcastMessage'
+          ? 'broadcast_message'
+          : rawToolName;
+
     const args = sanitizeAndCoerceToolArgs(rawArgs, aiToolSchemaLookup.get(name));
 
     const TOOL_PERMISSION_MAP: Record<string, AdminPermissionKey | AdminPermissionKey[]> = {
       get_bot_status: ['dashboard', 'admins'],
       list_users: 'users',
+      list_user: 'users',
       get_user_details: 'users',
       set_user_ban: 'users',
       bulk_manage_users: 'users',
@@ -7269,6 +7280,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         error: `Permission denied: your admin account does not have "${permLabel}" permission for "${name}".`
       };
     }
+
+    try {
 
     if (name === 'get_bot_status') {
       const postEmojiCount =
@@ -7355,7 +7368,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (name === 'list_users') {
       const q = String((args && args.query) || '').trim();
-      const filter = String((args && args.filter) || 'all').trim().toLowerCase();
+      const explicitBanned = coerceBooleanArg(args && args.banned);
+      let filter = String((args && args.filter) || '').trim().toLowerCase();
+      if (!filter) {
+        filter = explicitBanned === true ? 'banned' : explicitBanned === false ? 'active' : 'all';
+      }
       const parsedLimit =
         coerceNumberArg(args && args.limit, true) ??
         Number.parseInt(String((args && args.limit) ?? '').replace(/[^\d-]/g, ''), 10);
@@ -9127,6 +9144,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     return { ok: false, error: `Unknown tool: ${name}` };
+    } catch (toolErr: any) {
+      return {
+        ok: false,
+        tool: name,
+        error: String(toolErr?.message || toolErr || `Tool "${name}" failed cleanly.`)
+      };
+    }
   }
 
   function normalizeTelegramAudioMime(rawMime: any, fileUrlOrPath: string, isVoiceNote: boolean): string {
