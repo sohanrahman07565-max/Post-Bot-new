@@ -624,24 +624,71 @@ function parseJsonLenient(rawText: string): any {
   }
 }
 
-function coerceToolValueBySchema(val: unknown, schema?: any): unknown {
+const KNOWN_INTEGER_PARAM_KEYS = new Set([
+  'limit',
+  'page',
+  'offset',
+  'count',
+  'days',
+  'top',
+  'recenthours',
+  'recentdays',
+  'hoursback',
+  'daysback',
+  'rulenumber',
+  'priority',
+  'pausetimeoutminutes'
+]);
+
+const KNOWN_BOOLEAN_PARAM_KEYS = new Set([
+  'includedisabled',
+  'enabled',
+  'confirm',
+  'includetargets',
+  'resettodefault',
+  'banned',
+  'active'
+]);
+
+function unwrapCleanToolString(input: string): string {
+  let s = stripInjectedValueTags(input).trim();
+  if (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
+  ) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner.startsWith('{') && !inner.startsWith('[')) {
+      s = inner;
+    }
+  }
+  return s;
+}
+
+function coerceToolValueBySchema(val: unknown, schema?: any, propKey?: string): unknown {
   if (val === undefined || val === null) {
     return undefined;
   }
 
   const schemaType = schema && schema.type !== undefined ? String(schema.type).toLowerCase() : '';
+  const lowerKey = String(propKey || '').toLowerCase();
 
-  if (schemaType === 'boolean') {
-    return coerceBooleanArg(val);
+  if (schemaType === 'boolean' || (!schemaType && (typeof val === 'boolean' || KNOWN_BOOLEAN_PARAM_KEYS.has(lowerKey)))) {
+    const b = coerceBooleanArg(val);
+    if (b !== undefined) return b;
+    if (schemaType === 'boolean') return false;
   }
 
-  if (schemaType === 'integer' || schemaType === 'number') {
-    return coerceNumberArg(val, schemaType === 'integer');
+  if (schemaType === 'integer' || schemaType === 'number' || (!schemaType && KNOWN_INTEGER_PARAM_KEYS.has(lowerKey))) {
+    const isInt = schemaType === 'integer' || KNOWN_INTEGER_PARAM_KEYS.has(lowerKey);
+    const num = coerceNumberArg(val, isInt);
+    if (num !== undefined) return num;
+    if (lowerKey === 'limit') return 10;
+    return undefined;
   }
 
   if (schemaType === 'string') {
     if (typeof val === 'string') {
-      return stripInjectedValueTags(val);
+      return unwrapCleanToolString(val);
     }
     if (typeof val === 'boolean' || typeof val === 'number') {
       return String(val);
@@ -658,7 +705,7 @@ function coerceToolValueBySchema(val: unknown, schema?: any): unknown {
     if (Array.isArray(val)) {
       arr = val;
     } else if (typeof val === 'string') {
-      const cleaned = stripInjectedValueTags(val).trim();
+      const cleaned = unwrapCleanToolString(val);
       if (!cleaned) return [];
       const parsed = parseJsonLenient(cleaned);
       if (Array.isArray(parsed)) {
@@ -679,7 +726,13 @@ function coerceToolValueBySchema(val: unknown, schema?: any): unknown {
       .filter((item) => item !== undefined);
   }
 
-  if (schemaType === 'object' || (schema && schema.properties && typeof schema.properties === 'object')) {
+  const resolvedProps =
+    (schema && schema.properties && typeof schema.properties === 'object' ? schema.properties : null) ||
+    (schema && schema.inputSchema?.properties && typeof schema.inputSchema.properties === 'object'
+      ? schema.inputSchema.properties
+      : null);
+
+  if (schemaType === 'object' || resolvedProps) {
     let obj: Record<string, any> | null = null;
     if (typeof val === 'string') {
       const parsed = parseJsonLenient(val);
@@ -691,10 +744,10 @@ function coerceToolValueBySchema(val: unknown, schema?: any): unknown {
     }
     if (!obj) return {};
     const out: Record<string, any> = {};
-    const props = schema?.properties && typeof schema.properties === 'object' ? schema.properties : {};
+    const props = resolvedProps || {};
     for (const [k, rawPropVal] of Object.entries(obj)) {
       const propSchema = props[k];
-      const coerced = coerceToolValueBySchema(rawPropVal, propSchema);
+      const coerced = coerceToolValueBySchema(rawPropVal, propSchema, k);
       if (coerced !== undefined) {
         out[k] = coerced;
       }
@@ -704,7 +757,7 @@ function coerceToolValueBySchema(val: unknown, schema?: any): unknown {
 
   // Fallback recursive sanitization when no schema node is available
   if (typeof val === 'string') {
-    return stripInjectedValueTags(val);
+    return unwrapCleanToolString(val);
   }
   if (Array.isArray(val)) {
     return val
@@ -714,7 +767,7 @@ function coerceToolValueBySchema(val: unknown, schema?: any): unknown {
   if (typeof val === 'object') {
     const out: Record<string, any> = {};
     for (const [k, rawPropVal] of Object.entries(val as Record<string, any>)) {
-      const coerced = coerceToolValueBySchema(rawPropVal, undefined);
+      const coerced = coerceToolValueBySchema(rawPropVal, undefined, k);
       if (coerced !== undefined) {
         out[k] = coerced;
       }
@@ -741,6 +794,8 @@ export function sanitizeAndCoerceToolArgs(rawArgs: unknown, toolSchema?: any): R
     ? (coerced as Record<string, any>)
     : {};
 }
+
+export const sanitizeAndCoerceArgs = sanitizeAndCoerceToolArgs;
 
 function isUpstreamToolValidationError(status: number, errObj: any, msg: string): boolean {
   if (status !== 400 && status !== 422) return false;
