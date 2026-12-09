@@ -104,6 +104,7 @@ import {
   coerceBooleanArg,
   coerceNumberArg,
   sanitizeAndCoerceToolArgs,
+  hasForeignNonTargetScript,
   type AiActivityEvent,
   type AiActivityPhase
 } from './ai.ts';
@@ -10672,7 +10673,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '3. Always call the real tools to query database/bot state AND 7-day activity logs (`search_activity_logs`) before answering questions about recent events, who joined/left/blocked, deleted posts, config changes, users, stats, channels/groups, Force Sub, /ap, templates, bot_settings, emojis, or AI settings. NEVER fabricate counts, usernames, IDs, or tool results, and NEVER reveal secrets, API keys, tokens, or passwords.',
       '4. Always ask for confirmation before overwriting an existing non-empty post draft or doing irreversible deletions.',
       '5. If the admin asks (by text or voice) to exit, cancel, stop, end, or close AI Mode / this chat (e.g., "exit", "cancel", "stop", "chat cancel koro", "বন্ধ করো", "এক্সিট করো"), call exit_ai_agent and confirm briefly.',
-      '6. Match the admin language (Bangla, Banglish, or English) naturally and keep replies concise, clear, and well-structured.',
+      '6. STRICT SAME-LANGUAGE RULE: Always reply in the EXACT SAME language the admin uses in text or voice (if Bengali -> reply ONLY in natural Bengali script; if Banglish -> Banglish; if English -> English). NEVER reply in Korean, Chinese, Japanese, Russian, or any unrelated foreign language. When listening to voice messages, treat Bengali (বাংলা) and English as primary languages.',
       '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
       '',
       '=== SAVED AI INSTRUCTIONS (FOLLOW ALL ACTIVE RULES & MEMORY POINTS) ===',
@@ -10709,7 +10710,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         ? `[Voice + caption]: ${cleanPrompt}`
         : '[Admin sent a voice/audio message]'
       : cleanPrompt;
-    if (!agentRes.allFailed) {
+    if (!agentRes.allFailed && !hasForeignNonTargetScript(trimmedReply, cleanPrompt).hasForeign) {
       session.history = [
         ...session.history,
         { role: 'user' as const, text: historyUserEntry },
@@ -11081,15 +11082,17 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
               : '[Sent a voice/audio message]'
             : rawText;
 
-          const nextHist = [
-            ...history,
-            { role: 'user' as const, text: historyUserText },
-            { role: 'assistant' as const, text: replyText }
-          ].slice(-6);
-          aiInboxHistory.set(convKey, nextHist);
-          if (aiInboxHistory.size > 300) {
-            const oldest = aiInboxHistory.keys().next().value;
-            if (oldest) aiInboxHistory.delete(oldest);
+          if (!hasForeignNonTargetScript(replyText, rawText).hasForeign) {
+            const nextHist = [
+              ...history,
+              { role: 'user' as const, text: historyUserText },
+              { role: 'assistant' as const, text: replyText }
+            ].slice(-6);
+            aiInboxHistory.set(convKey, nextHist);
+            if (aiInboxHistory.size > 300) {
+              const oldest = aiInboxHistory.keys().next().value;
+              if (oldest) aiInboxHistory.delete(oldest);
+            }
           }
 
           logActivityEvent({
