@@ -237,6 +237,7 @@ export const DEFAULT_BUTTON_TEMPLATES: ButtonTemplateDef[] = [
   { key: 'kb_video_downloader', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Video Downloader', emoji: '🎬', style: 'success' },
   { key: 'kb_help_guide', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Help & Guide', emoji: '📖', style: 'success' },
   { key: 'kb_create_post', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Create Post', emoji: '✨', style: 'primary' },
+  { key: 'kb_poll_post', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Poll Post', emoji: '📊', style: 'success' },
   { key: 'kb_back_to_premium_bot', kind: 'keyboard', group_name: 'Video Downloader', label: 'Back to Premium Bot', emoji: '', style: 'primary' },
 
   // Inline buttons

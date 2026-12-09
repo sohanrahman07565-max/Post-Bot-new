@@ -183,7 +183,9 @@ interface SafeAiProviderItem {
   inCooldown: boolean;
   quotaCooldownUntil?: string;
   lastError?: string;
+  lastErrorAt?: string | null;
   lastSuccessAt?: string;
+  liveStatus?: 'online' | 'active' | 'error' | 'cooldown' | 'disabled';
 }
 
 interface OwnerPauseStateView {
@@ -747,6 +749,7 @@ export default function App() {
     xai: false
   });
   const [aiEnginePrimaryLabel, setAiEnginePrimaryLabel] = useState('');
+  const [aiEngineConfirmedOnline, setAiEngineConfirmedOnline] = useState(false);
   const [aiHasAnyKey, setAiHasAnyKey] = useState(false);
   const [aiRuleLabelInput, setAiRuleLabelInput] = useState('');
   const [aiRuleTextInput, setAiRuleTextInput] = useState('');
@@ -1222,8 +1225,10 @@ export default function App() {
       setAiEnginePrimaryLabel(
         typeof data.engineSummary.primaryLabel === 'string' ? data.engineSummary.primaryLabel : ''
       );
+      setAiEngineConfirmedOnline(Boolean(data.engineSummary.isConfirmedOnline));
     } else if (typeof data.hasGeminiKey === 'boolean') {
       setAiHasAnyKey(data.hasGeminiKey);
+      setAiEngineConfirmedOnline(false);
     }
     if (data.liveActivity && typeof data.liveActivity === 'object') {
       setAiLiveActivity(data.liveActivity as LiveAiActivityView);
@@ -3548,7 +3553,7 @@ export default function App() {
                                 : aiQuotaPause?.paused
                                   ? 'Paused · Quota limit'
                                   : aiHasAnyKey
-                                    ? `Active · ${aiEnginePrimaryLabel || 'Ready'}`
+                                    ? `${aiEngineConfirmedOnline ? 'Online' : 'Active'} · ${aiEnginePrimaryLabel || 'Ready'}`
                                     : 'No API key'}
                         </small>
                       </div>
@@ -3572,7 +3577,7 @@ export default function App() {
                         <b>All AI API</b>
                         <small>
                           {aiHasAnyKey
-                            ? `${aiEnginePrimaryLabel || 'Ready'} · ${aiProviders.length} keys`
+                            ? `${aiEngineConfirmedOnline ? 'Online · ' : ''}${aiEnginePrimaryLabel || 'Ready'} · ${aiProviders.length} keys`
                             : `${aiProviderCatalog.length} providers`}
                         </small>
                       </div>
@@ -3694,7 +3699,8 @@ export default function App() {
                             </small>
                           </div>
                         </div>
-                        {aiQuotaPause?.paused || aiProviders.some((p) => p.inCooldown) ? (
+                        {aiQuotaPause?.paused ||
+                        aiProviders.some((p) => p.inCooldown || Boolean(p.lastError)) ? (
                           <button
                             type="button"
                             className="ai-mini-btn"
@@ -3728,30 +3734,48 @@ export default function App() {
                         <div className="ai-prov-list">
                           {aiProviders.map((prov, idx) => {
                             const meta = AI_PROVIDER_META[prov.provider] || AI_PROVIDER_META.xkiro;
-                            const isPrimary = idx === 0 && prov.enabled;
-                            const statusText = !prov.enabled
-                              ? 'Disabled'
-                              : prov.inCooldown
-                                ? 'Cooldown'
-                                : isPrimary
-                                  ? 'Primary #1'
-                                  : prov.hasCustomKey || prov.usesEnvFallback
-                                    ? 'Ready'
-                                    : 'No Key';
-                            const statusCls = !prov.enabled
-                              ? ''
-                              : prov.inCooldown
-                                ? 'warn'
-                                : prov.hasCustomKey || prov.usesEnvFallback
-                                  ? 'ok'
-                                  : 'err';
+                            const hasKey = prov.hasCustomKey || prov.usesEnvFallback;
+                            const liveState =
+                              prov.liveStatus ||
+                              (!prov.enabled
+                                ? 'disabled'
+                                : prov.inCooldown
+                                  ? 'cooldown'
+                                  : prov.lastError || !hasKey
+                                    ? 'error'
+                                    : idx === 0 && prov.lastSuccessAt
+                                      ? 'online'
+                                      : 'active');
+                            const isOnline = liveState === 'online';
+                            const statusText =
+                              liveState === 'disabled'
+                                ? 'Disabled'
+                                : liveState === 'cooldown'
+                                  ? 'Cooldown'
+                                  : liveState === 'error'
+                                    ? hasKey
+                                      ? 'Error'
+                                      : 'No Key'
+                                    : liveState === 'online'
+                                      ? 'Online'
+                                      : 'Active';
+                            const statusCls =
+                              liveState === 'online'
+                                ? 'online'
+                                : liveState === 'active'
+                                  ? 'active'
+                                  : liveState === 'cooldown'
+                                    ? 'warn'
+                                    : liveState === 'error'
+                                      ? 'err'
+                                      : 'disabled';
                             const baseHost = prov.baseUrl
                               ? prov.baseUrl.replace(/^https?:\/\//i, '').split('/')[0]
                               : '';
                             return (
                               <div
                                 key={prov.id}
-                                className={`ai-prov-item${!prov.enabled ? ' off' : ''}${isPrimary ? ' primary' : ''}`}
+                                className={`ai-prov-item${!prov.enabled ? ' off' : ''}${isOnline ? ' primary' : ''}${liveState === 'error' ? ' err' : ''}`}
                               >
                                 {aiProviders.length > 1 ? (
                                   <div className="ai-prov-mv">
@@ -3785,7 +3809,8 @@ export default function App() {
                                       {meta.badge}
                                     </span>
                                     <span className="ai-prov-name">{prov.label}</span>
-                                    <span className={`ai-status-text ${statusCls}`}>
+                                    <span className={`ai-status-badge ${statusCls}`}>
+                                      {isOnline ? <i className="ai-online-dot" aria-hidden="true" /> : null}
                                       {statusText}
                                     </span>
                                   </div>

@@ -72,12 +72,27 @@ import {
   getBotSetting,
   setBotSetting,
   deleteBotSetting,
+  getOrCreatePollDraft,
+  savePollDraft,
+  resetPollDraft,
+  createPublishedPoll,
+  getPollById,
+  listPollsByCreator,
+  listAllPolls,
+  deletePollById,
+  togglePollVote,
+  normalizePollTextStyle,
+  normalizePollButtonStyle,
   type AdminPermissionKey,
   type ApButtonStyle,
   type ApOpenMode,
   type AiInstructionItem,
   type AiProviderKind,
-  type EmojiCandidate
+  type EmojiCandidate,
+  type PollButtonDef,
+  type PollRecord,
+  type PollTextStyle,
+  type PollButtonStyle
 } from './db.ts';
 import {
   runMultiProviderInboxReply,
@@ -1635,6 +1650,7 @@ function buildMainKeyboard() {
   const videoDownloaderBtn = makeTemplateButton('kb_video_downloader');
   const helpGuideBtn = makeTemplateButton('kb_help_guide');
   const createPostBtn = makeTemplateButton('kb_create_post');
+  const pollPostBtn = makeTemplateButton('kb_poll_post');
 
   return {
     reply_markup: {
@@ -1642,7 +1658,7 @@ function buildMainKeyboard() {
         [myAccountBtn, addChannelBtn],
         [myChannelBtn, addGroupBtn],
         [videoDownloaderBtn, helpGuideBtn],
-        [createPostBtn]
+        [createPostBtn, pollPostBtn]
       ],
       resize_keyboard: true,
       is_persistent: false,
@@ -1719,6 +1735,1208 @@ async function startCreatePostFlow(ctx: any, userId: number) {
     );
   }
   return openCreatePostInputStep(ctx, userId, false);
+}
+
+const POLL_FALLBACK_EMOJIS = [
+  '🔥',
+  '⭐',
+  '👍',
+  '❤️',
+  '🎯',
+  '🚀',
+  '✨',
+  '💎',
+  '🎉',
+  '🏆',
+  '⚡',
+  '🎵',
+  '🌟',
+  '💡',
+  '✅',
+  '🎉'
+];
+
+const POLL_KEYWORD_EMOJI_RULES: Array<{ pattern: RegExp; emoji: string }> = [
+  { pattern: /\b(yes|agree|accept|approve|right|true|ok|confirm|support|ha|হ্যাঁ|হ্যা|ঠিক|সাপোর্ট|সম্মতি)\b/i, emoji: '✅' },
+  { pattern: /\b(no|disagree|reject|wrong|false|cancel|decline|na|না|ভুল|বাতিল|বিরোধী)\b/i, emoji: '❌' },
+  { pattern: /\b(love|heart|crush|fav|favourite|favorite|bhalobasha|ভালোবাসা|লাভ|পছন্দ)\b/i, emoji: '❤️' },
+  { pattern: /\b(like|upvote|good|great|nice|cool|super|awesome|best|ভালো|দারুণ|সেরা|লাইক)\b/i, emoji: '👍' },
+  { pattern: /\b(dislike|downvote|bad|worst|খারাপ)\b/i, emoji: '👎' },
+  { pattern: /\b(fire|hot|trending|lit|viral|আগুন|হট|ভাইরাল)\b/i, emoji: '🔥' },
+  { pattern: /\b(star|rate|rating|vip|pro|premium|gold|তারকা|স্টার|প্রো)\b/i, emoji: '⭐' },
+  { pattern: /\b(win|winner|champion|trophy|first|1st|goal|জয়|জয়|উইনার|চ্যাম্পিয়ন)\b/i, emoji: '🏆' },
+  { pattern: /\b(fast|speed|flash|rocket|boost|quick|দ্রুত|রকেট)\b/i, emoji: '🚀' },
+  { pattern: /\b(music|song|audio|mp3|beat|sing|gaan|গান|মিউজিক|অডিও)\b/i, emoji: '🎵' },
+  { pattern: /\b(video|movie|film|reel|clip|show|natok|watch|ভিডিও|মুভি|নাটক|রিল)\b/i, emoji: '🎬' },
+  { pattern: /\b(photo|pic|image|art|design|dp|wallpaper|ছবি|ফটো|ডিজাইন)\b/i, emoji: '🖼️' },
+  { pattern: /\b(game|play|gaming|pubg|freefire|ff|cricket|football|match|গেম|খেলা|ক্রিকেট|ফুটবল)\b/i, emoji: '🎮' },
+  { pattern: /\b(gift|giveaway|bonus|prize|reward|গিফট|বোনাস|পুরস্কার)\b/i, emoji: '🎁' },
+  { pattern: /\b(money|cash|price|pay|buy|sell|taka|earn|টাকা|দাম|আয়|আয়)\b/i, emoji: '💰' },
+  { pattern: /\b(download|link|app|apk|file|bot|ডাউনলোড|লিংক|অ্যাপ|বট)\b/i, emoji: '📥' },
+  { pattern: /\b(news|update|info|book|study|note|tip|খবর|আপডেট|তথ্য|বই)\b/i, emoji: '📰' },
+  { pattern: /\b(laugh|funny|meme|comedy|joke|haha|lol|মজা|হাসি|মিম)\b/i, emoji: '😂' },
+  { pattern: /\b(sad|cry|miss|দুঃখ|কষ্ট)\b/i, emoji: '😢' },
+  { pattern: /\b(think|maybe|neutral|confuse|ভাবছি|হয়তো|হয়তো)\b/i, emoji: '🤔' },
+  { pattern: /\b(question|why|how|help|doubt|প্রশ্ন|কেন|কিভাবে)\b/i, emoji: '❓' }
+];
+
+export function pickFittingPollButtonEmoji(label: string, existingButtons: PollButtonDef[] = []): string {
+  const clean = String(label || '').trim();
+  for (const rule of POLL_KEYWORD_EMOJI_RULES) {
+    if (rule.pattern.test(clean)) {
+      return rule.emoji;
+    }
+  }
+  const used = new Set(existingButtons.map((b) => String(b.emoji || '').trim()).filter(Boolean));
+  for (const candidate of POLL_FALLBACK_EMOJIS) {
+    if (!used.has(candidate)) {
+      return candidate;
+    }
+  }
+  return POLL_FALLBACK_EMOJIS[existingButtons.length % POLL_FALLBACK_EMOJIS.length] || '📊';
+}
+
+export function formatPollButtonText(btn: PollButtonDef, count = 0): string {
+  const safeEmoji = String(btn?.emoji || '📊').trim() || '📊';
+  const safeCount = Math.max(0, Number(count) || 0);
+  const safeLabel = String(btn?.label || 'Option').trim() || 'Option';
+  return `${safeEmoji} ${safeCount} ${safeLabel}`;
+}
+
+export function buildPollInlineKeyboard(
+  pollId: string,
+  buttons: PollButtonDef[],
+  counts: number[] = [],
+  isPreview = false
+) {
+  const rows = (Array.isArray(buttons) ? buttons : []).map((btn, idx) => {
+    const btnStyle = normalizePollButtonStyle(btn?.style);
+    const item: any = {
+      text: formatPollButtonText(btn, Number(counts[idx] || 0)),
+      callback_data: isPreview ? `poll:preview_btn:${idx}` : `pollvote:${pollId}:${idx}`
+    };
+    if (btnStyle !== 'default') {
+      item.style = btnStyle;
+    }
+    return [item];
+  });
+  return { inline_keyboard: rows };
+}
+
+export function formatPollButtonColorLabel(style: PollButtonStyle | string | null | undefined): string {
+  const norm = normalizePollButtonStyle(style);
+  if (norm === 'danger') return 'Danger';
+  if (norm === 'success') return 'Success';
+  if (norm === 'default') return 'Default';
+  return 'Primary';
+}
+
+export function formatPollStyleLabel(style: PollTextStyle | string | null | undefined): string {
+  const norm = normalizePollTextStyle(style);
+  if (norm === 'bold') return 'Bold';
+  if (norm === 'italic') return 'Italic';
+  if (norm === 'mono') return 'Mono';
+  return 'Normal';
+}
+
+export function applyPollTextStyle(
+  text: string,
+  incomingEntities: any[] = [],
+  style: PollTextStyle | string | null | undefined = 'none'
+): { text: string; entities: any[] } {
+  const baseText = String(text || '');
+  const baseEntities = Array.isArray(incomingEntities)
+    ? incomingEntities.map((e) => ({ ...e }))
+    : [];
+  const norm = normalizePollTextStyle(style);
+
+  if (!baseText || norm === 'none') {
+    return { text: baseText, entities: baseEntities };
+  }
+
+  const strippedEntities = baseEntities.filter((ent) => {
+    const t = String(ent?.type || '');
+    return t !== 'bold' && t !== 'italic' && t !== 'code' && t !== 'pre';
+  });
+
+  if (norm === 'bold' || norm === 'italic') {
+    const styled = [
+      { type: norm, offset: 0, length: baseText.length },
+      ...strippedEntities
+    ].sort((a, b) => a.offset - b.offset || b.length - a.length);
+    return { text: baseText, entities: styled };
+  }
+
+  // Telegram Bot API rejects overlapping entities inside `code` (including `custom_emoji`, `text_link`, etc.).
+  // Emit `code` segments strictly on the non-overlapping slices around preserved entities so custom emojis & links remain intact.
+  const preserved = strippedEntities
+    .map((e) => ({
+      start: Math.max(0, Number(e.offset) || 0),
+      end: Math.min(baseText.length, (Number(e.offset) || 0) + Math.max(0, Number(e.length) || 0))
+    }))
+    .filter((r) => r.end > r.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const mergedForbidden: Array<{ start: number; end: number }> = [];
+  for (const rng of preserved) {
+    const prev = mergedForbidden[mergedForbidden.length - 1];
+    if (!prev || rng.start > prev.end) {
+      mergedForbidden.push({ ...rng });
+    } else if (rng.end > prev.end) {
+      prev.end = rng.end;
+    }
+  }
+
+  const codeEntities: any[] = [];
+  let cursor = 0;
+  for (const rng of mergedForbidden) {
+    if (rng.start > cursor) {
+      codeEntities.push({
+        type: 'code',
+        offset: cursor,
+        length: rng.start - cursor
+      });
+    }
+    cursor = Math.max(cursor, rng.end);
+  }
+  if (cursor < baseText.length) {
+    codeEntities.push({
+      type: 'code',
+      offset: cursor,
+      length: baseText.length - cursor
+    });
+  }
+
+  const finalEntities = [...codeEntities, ...strippedEntities].sort(
+    (a, b) => a.offset - b.offset || b.length - a.length
+  );
+  return { text: baseText, entities: finalEntities };
+}
+
+function buildPollPostContentPayload(source: {
+  media_type?: string;
+  media_file_id?: string | null;
+  raw_text?: string;
+  raw_entities?: any[];
+  rendered_text?: string;
+  rendered_entities?: any[];
+  text_style?: PollTextStyle | string;
+  buttons?: PollButtonDef[];
+}, pollId = 'preview', counts: number[] = [], isPreview = false) {
+  const rawText = source.rendered_text || source.raw_text || '';
+  const rawEntities = Array.isArray(source.rendered_text ? source.rendered_entities : source.raw_entities)
+    ? [...(source.rendered_text ? source.rendered_entities! : source.raw_entities || [])]
+    : [];
+  const converted = rawText
+    ? applyPremiumEmojis(rawText, rawEntities, { darkBold: false, normalizeBullets: false })
+    : { text: rawText, entities: rawEntities };
+  const styled = applyPollTextStyle(converted.text, converted.entities, source.text_style || 'none');
+  const replyMarkup =
+    Array.isArray(source.buttons) && source.buttons.length > 0
+      ? buildPollInlineKeyboard(pollId, source.buttons, counts, isPreview)
+      : undefined;
+
+  return {
+    text: styled.text,
+    entities: styled.entities,
+    mediaType: String(source.media_type || 'none'),
+    mediaFileId: source.media_file_id || null,
+    replyMarkup
+  };
+}
+
+async function sendPollPostMessagePayload(ctx: any, chatId: string | number, payload: ReturnType<typeof buildPollPostContentPayload>) {
+  const hasMedia = payload.mediaType !== 'none' && Boolean(payload.mediaFileId);
+  if (hasMedia && payload.mediaFileId) {
+    const opts = {
+      caption: payload.text || undefined,
+      caption_entities: payload.text && payload.entities.length ? payload.entities : undefined,
+      reply_markup: payload.replyMarkup
+    };
+    if (payload.mediaType === 'photo')
+      return sendWithStyleFallback((o) => ctx.telegram.sendPhoto(chatId, payload.mediaFileId, o), opts);
+    if (payload.mediaType === 'video')
+      return sendWithStyleFallback((o) => ctx.telegram.sendVideo(chatId, payload.mediaFileId, o), opts);
+    if (payload.mediaType === 'document')
+      return sendWithStyleFallback((o) => ctx.telegram.sendDocument(chatId, payload.mediaFileId, o), opts);
+    if (payload.mediaType === 'audio')
+      return sendWithStyleFallback((o) => ctx.telegram.sendAudio(chatId, payload.mediaFileId, o), opts);
+    if (payload.mediaType === 'voice')
+      return sendWithStyleFallback((o) => ctx.telegram.sendVoice(chatId, payload.mediaFileId, o), opts);
+    if (payload.mediaType === 'animation')
+      return sendWithStyleFallback((o) => ctx.telegram.sendAnimation(chatId, payload.mediaFileId, o), opts);
+  }
+  return sendWithStyleFallback(
+    (o) => ctx.telegram.sendMessage(chatId, payload.text || '(Empty Poll)', o),
+    {
+      entities: payload.text && payload.entities.length ? payload.entities : undefined,
+      reply_markup: payload.replyMarkup
+    }
+  );
+}
+
+async function clearPollDraftAndMessagesNow(ctx: any, userId: number, fallbackChatId: any = null) {
+  const pd = getOrCreatePollDraft(userId);
+  const chatId = pd.panel_chat_id || ctx?.callbackQuery?.message?.chat?.id || ctx?.chat?.id || fallbackChatId || userId;
+  const previewId = pd.preview_message_id || null;
+  const panelId = pd.panel_message_id || null;
+  resetPollDraft(userId);
+  deleteMessagesBackground(ctx, chatId, [previewId, panelId]);
+  return { chatId, previewId, panelId };
+}
+
+async function sendPollPanelMessage(
+  ctx: any,
+  userId: number,
+  rawText: string,
+  markupExtra: any = buildMainKeyboard(),
+  options: { forceNew?: boolean } = {}
+) {
+  const pd = getOrCreatePollDraft(userId);
+  const chatId = pd.panel_chat_id || ctx?.callbackQuery?.message?.chat?.id || ctx?.chat?.id || userId;
+  const oldPanelId = pd.panel_message_id;
+  const rendered = renderBotText(rawText);
+  const isKeyboardMarkup = Boolean(markupExtra?.reply_markup?.keyboard);
+
+  if (isKeyboardMarkup) {
+    const sent: any = await sendWithStyleFallback(
+      (opts) => ctx.telegram.sendMessage(chatId, rendered.text || '(Empty)', opts),
+      {
+        entities: rendered.entities.length ? rendered.entities : undefined,
+        ...markupExtra
+      }
+    );
+    if (chatId && sent?.message_id) {
+      savePollDraft(userId, {
+        panel_chat_id: Number(chatId),
+        panel_message_id: null,
+        panel_is_media: 0,
+        preview_message_id: null
+      });
+      if (oldPanelId && Number(oldPanelId) !== Number(sent.message_id)) {
+        deleteMsgBackground(ctx, chatId, oldPanelId);
+      }
+    }
+    return sent;
+  }
+
+  if (!options.forceNew && chatId && oldPanelId) {
+    try {
+      return await sendWithStyleFallback(
+        (opts) =>
+          ctx.telegram.editMessageText(
+            chatId,
+            oldPanelId,
+            undefined,
+            rendered.text || '(Empty)',
+            opts
+          ),
+        {
+          entities: rendered.entities.length ? rendered.entities : [],
+          ...markupExtra
+        }
+      );
+    } catch (err: any) {
+      if (isMessageNotModifiedError(err)) {
+        return { message_id: oldPanelId };
+      }
+      if (!isUneditableMessageError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  const sent: any = await sendWithStyleFallback(
+    (opts) => ctx.telegram.sendMessage(chatId, rendered.text || '(Empty)', opts),
+    {
+      entities: rendered.entities.length ? rendered.entities : undefined,
+      ...markupExtra
+    }
+  );
+  if (chatId && sent?.message_id) {
+    savePollDraft(userId, {
+      panel_chat_id: Number(chatId),
+      panel_message_id: Number(sent.message_id),
+      panel_is_media: 0
+    });
+    if (oldPanelId && Number(oldPanelId) !== Number(sent.message_id)) {
+      deleteMsgBackground(ctx, chatId, oldPanelId);
+    }
+  }
+  return sent;
+}
+
+async function openPollEntryMenu(ctx: any, userId: number, forceNew = false) {
+  const missing = await getMissingForceSubChannels(ctx, userId);
+  if (missing.length > 0) return sendForceSubPrompt(ctx, userId, false, missing);
+
+  const curDraft = getOrCreateDraft(userId);
+  if (curDraft.step !== 'idle' && curDraft.step !== 'preview' && curDraft.step !== 'posted' && curDraft.step !== 'deleted') {
+    saveDraft(userId, { step: 'idle', btn_draft: {}, pending_bot_emoji: null });
+  }
+
+  const chatId = ctx?.callbackQuery?.message?.chat?.id || ctx?.chat?.id || userId;
+  savePollDraft(userId, {
+    step: 'idle',
+    panel_chat_id: Number(chatId)
+  });
+
+  const existingPolls = listPollsByCreator(userId, 50);
+  const text = [
+    '📊 Poll Post Manager',
+    `• আপনার তৈরি Poll: ${existingPolls.length} টি`,
+    '• নিচের অপশন থেকে নির্বাচন করুন 👇'
+  ].join('\n');
+
+  const keyboard = {
+    inline_keyboard: attachCancelOnlyRow(
+      [
+        [
+          applyMappedEmojiToButton({
+            text: toDarkBold('📋 Your Polls'),
+            callback_data: 'poll:list',
+            style: 'primary'
+          }),
+          applyMappedEmojiToButton({
+            text: toDarkBold('➕ Create Poll'),
+            callback_data: 'poll:create',
+            style: 'success'
+          })
+        ]
+      ],
+      'poll:cancel'
+    )
+  };
+
+  return sendPollPanelMessage(ctx, userId, text, { reply_markup: keyboard }, { forceNew });
+}
+
+async function startCreatePollFlow(ctx: any, userId: number) {
+  const missing = await getMissingForceSubChannels(ctx, userId);
+  if (missing.length > 0) return sendForceSubPrompt(ctx, userId, false, missing);
+
+  const targets = getUserTargets(userId);
+  if (targets.length === 0) {
+    return sendPollPanelMessage(
+      ctx,
+      userId,
+      formatMessageTemplate('create_post_no_target', getCtxUserVars(ctx)),
+      buildMainKeyboard()
+    );
+  }
+
+  const pd = getOrCreatePollDraft(userId);
+  const chatId = ctx?.callbackQuery?.message?.chat?.id || ctx?.chat?.id || pd.panel_chat_id || userId;
+  if (pd.preview_message_id) {
+    deleteMsgBackground(ctx, chatId, pd.preview_message_id);
+  }
+
+  savePollDraft(userId, {
+    step: 'await_post',
+    media_type: 'none',
+    media_file_id: null,
+    raw_text: '',
+    raw_entities: [],
+    rendered_text: '',
+    rendered_entities: [],
+    text_style: 'none',
+    pending_btn: null,
+    buttons: [],
+    panel_chat_id: Number(chatId),
+    preview_message_id: null
+  });
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    '📊 নতুন Poll Post তৈরি করুন\n\n✏️ আপনার Poll পোস্টের মেসেজ বা ছবি/ভিডিও ক্যাপশনসহ পাঠান (ইমোজি অটোমেটিক প্রিমিয়াম ইমোজিতে রূপান্তর হবে) 👇',
+    {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow([], 'poll:entry', 'poll:cancel')
+      }
+    }
+  );
+}
+
+async function upsertPollPreviewMessage(
+  ctx: any,
+  userId: number,
+  options: { recreatePreview?: boolean; ensurePreview?: boolean; mediaChanged?: boolean } = {}
+): Promise<{ chatId: number | string; previewMessageId: number | null; recreated: boolean }> {
+  const pd = getOrCreatePollDraft(userId);
+  const chatId = pd.panel_chat_id || ctx?.callbackQuery?.message?.chat?.id || ctx?.chat?.id || userId;
+  const hasPost =
+    Boolean((pd.rendered_text || pd.raw_text || '').trim()) ||
+    (pd.media_type !== 'none' && Boolean(pd.media_file_id));
+
+  if (!hasPost) {
+    return { chatId, previewMessageId: pd.preview_message_id || null, recreated: false };
+  }
+
+  if (!options.ensurePreview && !options.recreatePreview && !pd.preview_message_id) {
+    return { chatId, previewMessageId: null, recreated: false };
+  }
+
+  const zeroCounts = (pd.buttons || []).map(() => 0);
+  const payload = buildPollPostContentPayload(pd, 'preview', zeroCounts, true);
+  const oldPreviewId = pd.preview_message_id ? Number(pd.preview_message_id) : null;
+
+  if (!options.recreatePreview && oldPreviewId) {
+    try {
+      const hasMedia = payload.mediaType !== 'none' && Boolean(payload.mediaFileId);
+      if (hasMedia && payload.mediaFileId) {
+        const captionText =
+          payload.text.length > 1024 ? `${payload.text.slice(0, 1020)}...` : payload.text;
+        if (options.mediaChanged) {
+          await sendWithStyleFallback(
+            (o) =>
+              ctx.telegram.editMessageMedia(
+                chatId,
+                oldPreviewId,
+                undefined,
+                {
+                  type: payload.mediaType,
+                  media: payload.mediaFileId,
+                  caption: captionText,
+                  caption_entities: payload.entities.length && payload.text.length <= 1024 ? payload.entities : []
+                },
+                o
+              ),
+            {
+              reply_markup: payload.replyMarkup || { inline_keyboard: [] }
+            }
+          );
+        } else {
+          await sendWithStyleFallback(
+            (o) =>
+              ctx.telegram.editMessageCaption(
+                chatId,
+                oldPreviewId,
+                undefined,
+                captionText,
+                o
+              ),
+            {
+              caption_entities: payload.entities.length && payload.text.length <= 1024 ? payload.entities : [],
+              reply_markup: payload.replyMarkup || { inline_keyboard: [] }
+            }
+          );
+        }
+      } else {
+        await sendWithStyleFallback(
+          (o) =>
+            ctx.telegram.editMessageText(
+              chatId,
+              oldPreviewId,
+              undefined,
+              payload.text || '(Empty Poll)',
+              o
+            ),
+          {
+            entities: payload.entities.length ? payload.entities : [],
+            reply_markup: payload.replyMarkup || { inline_keyboard: [] }
+          }
+        );
+      }
+      return { chatId, previewMessageId: oldPreviewId, recreated: false };
+    } catch (err: any) {
+      if (isMessageNotModifiedError(err)) {
+        return { chatId, previewMessageId: oldPreviewId, recreated: false };
+      }
+    }
+  }
+
+  const sentPreview: any = await sendPollPostMessagePayload(ctx, chatId, payload);
+  const nextPreviewId = sentPreview?.message_id ? Number(sentPreview.message_id) : null;
+  if (nextPreviewId) {
+    savePollDraft(userId, { preview_message_id: nextPreviewId, panel_chat_id: Number(chatId) });
+  }
+  if (oldPreviewId && oldPreviewId !== nextPreviewId) {
+    deleteMsgBackground(ctx, chatId, oldPreviewId);
+  }
+  return { chatId, previewMessageId: nextPreviewId, recreated: true };
+}
+
+async function openPollStyleStep(
+  ctx: any,
+  userId: number,
+  options: { forceNewPanel?: boolean; ensurePreview?: boolean; mediaChanged?: boolean } = {}
+) {
+  let pd = getOrCreatePollDraft(userId);
+  const hasPost =
+    Boolean((pd.rendered_text || pd.raw_text || '').trim()) ||
+    (pd.media_type !== 'none' && Boolean(pd.media_file_id));
+
+  if (!hasPost) {
+    return startCreatePollFlow(ctx, userId);
+  }
+
+  savePollDraft(userId, { step: 'choose_style' });
+  const previewResult = await upsertPollPreviewMessage(ctx, userId, {
+    ensurePreview: options.ensurePreview !== false,
+    mediaChanged: Boolean(options.mediaChanged)
+  });
+  pd = getOrCreatePollDraft(userId);
+  const activeStyle = normalizePollTextStyle(pd.text_style);
+
+  const styleRows: any[] = [
+    [
+      applyMappedEmojiToButton({
+        text: toDarkBold(activeStyle === 'bold' ? '✅ Bold' : 'Bold'),
+        callback_data: 'poll:style:bold',
+        style: activeStyle === 'bold' ? 'success' : 'primary'
+      }),
+      applyMappedEmojiToButton({
+        text: toDarkBold(activeStyle === 'italic' ? '✅ Italic' : 'Italic'),
+        callback_data: 'poll:style:italic',
+        style: activeStyle === 'italic' ? 'success' : 'primary'
+      }),
+      applyMappedEmojiToButton({
+        text: toDarkBold(activeStyle === 'mono' ? '✅ Mono' : 'Mono'),
+        callback_data: 'poll:style:mono',
+        style: activeStyle === 'mono' ? 'success' : 'primary'
+      })
+    ]
+  ];
+
+  if (activeStyle !== 'none') {
+    styleRows.push([
+      applyMappedEmojiToButton({
+        text: toDarkBold('🔄 Normal'),
+        callback_data: 'poll:style:none',
+        style: 'default'
+      }),
+      applyMappedEmojiToButton({
+        text: toDarkBold('➡️ Continue'),
+        callback_data: 'poll:style_done',
+        style: 'success'
+      })
+    ]);
+  } else {
+    styleRows.push([
+      applyMappedEmojiToButton({
+        text: toDarkBold('➡️ Continue'),
+        callback_data: 'poll:style_done',
+        style: 'success'
+      })
+    ]);
+  }
+
+  styleRows.push([
+    applyMappedEmojiToButton({
+      text: toDarkBold('✏️ Edit Post'),
+      callback_data: 'poll:edit_post',
+      style: 'default'
+    }),
+    applyMappedEmojiToButton({
+      text: toDarkBold('❌ Cancel'),
+      callback_data: 'poll:cancel',
+      style: 'danger'
+    })
+  ]);
+
+  const panelText = [
+    '🎨 Poll Text Style নির্বাচন করুন',
+    `• বর্তমান স্টাইল: ${formatPollStyleLabel(activeStyle)}`,
+    '• উপরের লাইভ প্রিভিউতে সাথে সাথেই স্টাইল আপডেট হবে। পছন্দ হলে “➡️ Continue” চাপুন 👇'
+  ].join('\n');
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    panelText,
+    { reply_markup: { inline_keyboard: styleRows } },
+    { forceNew: Boolean(options.forceNewPanel || previewResult.recreated) }
+  );
+}
+
+async function openPollButtonColorStep(ctx: any, userId: number, forceNewPanel = false) {
+  const pd = getOrCreatePollDraft(userId);
+  const pending = pd.pending_btn;
+  if (!pending || !pending.label) {
+    return openPollBuilderMenu(ctx, userId, forceNewPanel);
+  }
+
+  savePollDraft(userId, { step: 'choose_btn_color' });
+  const previewBtnText = formatPollButtonText(
+    { emoji: pending.emoji || '📊', label: pending.label },
+    0
+  );
+
+  const panelText = [
+    '🎨 বাটনের রঙ নির্বাচন করুন',
+    `• বাটন: ${previewBtnText}`,
+    '• নিচের ৪টি রঙের যেকোনো একটি বাছাই করুন — সাথে সাথেই উপরের Live Preview-তে যুক্ত হবে 👇'
+  ].join('\n');
+
+  const keyboard = {
+    inline_keyboard: attachBackCancelRow(
+      [
+        [
+          applyMappedEmojiToButton({
+            text: toDarkBold('🔵 Primary'),
+            callback_data: 'poll:btn_color:primary',
+            style: 'primary'
+          }),
+          applyMappedEmojiToButton({
+            text: toDarkBold('🔴 Danger'),
+            callback_data: 'poll:btn_color:danger',
+            style: 'danger'
+          })
+        ],
+        [
+          applyMappedEmojiToButton({
+            text: toDarkBold('🟢 Success'),
+            callback_data: 'poll:btn_color:success',
+            style: 'success'
+          }),
+          applyMappedEmojiToButton({
+            text: toDarkBold('⚪ Default'),
+            callback_data: 'poll:btn_color:default',
+            style: 'default'
+          })
+        ]
+      ],
+      'poll:add_btn',
+      'poll:cancel'
+    )
+  };
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    panelText,
+    { reply_markup: keyboard },
+    { forceNew: forceNewPanel }
+  );
+}
+
+async function openPollBuilderMenu(ctx: any, userId: number, forceNew = false) {
+  let pd = getOrCreatePollDraft(userId);
+  const hasPost =
+    Boolean((pd.rendered_text || pd.raw_text || '').trim()) ||
+    (pd.media_type !== 'none' && Boolean(pd.media_file_id));
+
+  if (!hasPost) {
+    return startCreatePollFlow(ctx, userId);
+  }
+
+  savePollDraft(userId, { step: 'menu', pending_btn: null });
+
+  const previewResult = await upsertPollPreviewMessage(ctx, userId, { ensurePreview: true }).catch(() => ({
+    recreated: false
+  }));
+  pd = getOrCreatePollDraft(userId);
+
+  const textSnippetRaw = String(pd.raw_text || pd.rendered_text || '').trim();
+  const textSnippet = textSnippetRaw.length > 120 ? `${textSnippetRaw.slice(0, 117)}...` : textSnippetRaw;
+  const mediaLabel = pd.media_type && pd.media_type !== 'none' ? `📎 Media: ${pd.media_type}` : '📝 Text Post';
+  const styleLabel = `🎨 Text Style: ${formatPollStyleLabel(pd.text_style)}`;
+
+  const buttonLines =
+    pd.buttons.length > 0
+      ? pd.buttons.map((b, idx) => `${idx + 1}. ${formatPollButtonText(b, 0)} (${formatPollButtonColorLabel(b.style)})`)
+      : ['• এখনো কোনো বাটন যোগ করা হয়নি। নিচের “➕ Create Button” চাপুন।'];
+
+  const panelText = [
+    '📊 Poll Post Builder',
+    `${mediaLabel} | ${styleLabel}`,
+    textSnippet ? `💬 ${textSnippet}` : '',
+    '',
+    `🔘 বাটনসমূহ (${pd.buttons.length}):`,
+    ...buttonLines,
+    '',
+    'আরও বাটন যোগ করতে “➕ Create Button” চাপুন — উপরের Live Preview স্বয়ংক্রিয়ভাবে আপডেট থাকবে।'
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+
+  const rows: any[] = [
+    [
+      applyMappedEmojiToButton({
+        text: toDarkBold('➕ Create Button'),
+        callback_data: 'poll:add_btn',
+        style: 'primary'
+      })
+    ]
+  ];
+
+  if (pd.buttons.length > 0) {
+    rows.push([
+      applyMappedEmojiToButton({
+        text: toDarkBold('👁️ Preview'),
+        callback_data: 'poll:preview',
+        style: 'primary'
+      }),
+      applyMappedEmojiToButton({
+        text: toDarkBold('🚀 Post Now'),
+        callback_data: 'poll:post_menu',
+        style: 'success'
+      })
+    ]);
+    rows.push([
+      applyMappedEmojiToButton({
+        text: toDarkBold(`🎨 Text Style (${formatPollStyleLabel(pd.text_style)})`),
+        callback_data: 'poll:style_menu',
+        style: 'primary'
+      }),
+      applyMappedEmojiToButton({
+        text: toDarkBold('✏️ Edit Post'),
+        callback_data: 'poll:edit_post',
+        style: 'default'
+      })
+    ]);
+    rows.push([
+      applyMappedEmojiToButton({
+        text: toDarkBold('🗑️ Remove Last'),
+        callback_data: 'poll:rm_last_btn',
+        style: 'danger'
+      })
+    ]);
+  } else {
+    rows.push([
+      applyMappedEmojiToButton({
+        text: toDarkBold(`🎨 Text Style (${formatPollStyleLabel(pd.text_style)})`),
+        callback_data: 'poll:style_menu',
+        style: 'primary'
+      }),
+      applyMappedEmojiToButton({
+        text: toDarkBold('✏️ Edit Post'),
+        callback_data: 'poll:edit_post',
+        style: 'default'
+      })
+    ]);
+  }
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    panelText,
+    {
+      reply_markup: {
+        inline_keyboard: attachCancelOnlyRow(rows, 'poll:cancel')
+      }
+    },
+    { forceNew: Boolean(forceNew || previewResult.recreated) }
+  );
+}
+
+async function openPollChannelSelectionStep(ctx: any, userId: number) {
+  const pd = getOrCreatePollDraft(userId);
+  if (!pd.buttons.length) {
+    await ctx.answerCbQuery('⚠️ আগে অন্তত ১টি বাটন যোগ করুন।', { show_alert: true }).catch(() => {});
+    return;
+  }
+
+  const targets = getUserTargets(userId);
+  if (!targets.length) {
+    return sendPollPanelMessage(
+      ctx,
+      userId,
+      formatMessageTemplate('create_post_no_target', getCtxUserVars(ctx)),
+      {
+        reply_markup: {
+          inline_keyboard: attachBackCancelRow([], 'poll:menu', 'poll:cancel')
+        }
+      }
+    );
+  }
+
+  savePollDraft(userId, { step: 'select_channel' });
+  const rows = targets.map((t: any) => [
+    applyMappedEmojiToButton({
+      text: toDarkBold(`${t.chat_type === 'group' ? '👥' : '📢'} ${t.title}`),
+      callback_data: `poll:post_to:${t.id}`,
+      style: 'success'
+    })
+  ]);
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    `🚀 কোন চ্যানেল বা গ্রুপে Poll পোস্টটি পাঠাবেন (${targets.length})?`,
+    {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow(rows, 'poll:menu', 'poll:cancel')
+      }
+    }
+  );
+}
+
+async function publishPollDraftToTarget(ctx: any, userId: number, target: any) {
+  const pd = getOrCreatePollDraft(userId);
+  const hasPost =
+    Boolean((pd.rendered_text || pd.raw_text || '').trim()) ||
+    (pd.media_type !== 'none' && Boolean(pd.media_file_id));
+
+  if (!hasPost || !pd.buttons.length) {
+    return openPollBuilderMenu(ctx, userId, false);
+  }
+
+  const check = await verifyBotAdminInChat(ctx, target.chat_id);
+  if (!check.ok) {
+    return sendPollPanelMessage(
+      ctx,
+      userId,
+      `❌ ${target.title}-এ Poll পাঠানো যায়নি: বটকে অ্যাডমিন ও পোস্ট পারমিশন দিন।`,
+      {
+        reply_markup: {
+          inline_keyboard: attachBackCancelRow([], 'poll:post_menu', 'poll:cancel')
+        }
+      }
+    );
+  }
+
+  const pollId = crypto.randomBytes(6).toString('hex');
+  const zeroCounts = pd.buttons.map(() => 0);
+  const payload = buildPollPostContentPayload(pd, pollId, zeroCounts, false);
+
+  let sentToTarget: any = null;
+  try {
+    sentToTarget = await sendPollPostMessagePayload(ctx, target.chat_id, payload);
+  } catch (err: any) {
+    return sendPollPanelMessage(
+      ctx,
+      userId,
+      `❌ ${target.title}-এ Poll পাঠানো যায়নি: ${String(err?.message || 'Error')}`,
+      {
+        reply_markup: {
+          inline_keyboard: attachBackCancelRow([], 'poll:post_menu', 'poll:cancel')
+        }
+      }
+    );
+  }
+
+  if (!sentToTarget || !sentToTarget.message_id) {
+    return sendPollPanelMessage(
+      ctx,
+      userId,
+      '❌ Poll পোস্ট পাঠাতে সমস্যা হয়েছে।',
+      {
+        reply_markup: {
+          inline_keyboard: attachBackCancelRow([], 'poll:post_menu', 'poll:cancel')
+        }
+      }
+    );
+  }
+
+  const savedPoll = createPublishedPoll({
+    id: pollId,
+    creatorId: userId,
+    channelId: String(target.chat_id),
+    channelTitle: String(target.title || target.chat_id),
+    channelUsername: target.username ? String(target.username) : null,
+    channelMessageId: Number(sentToTarget.message_id),
+    mediaType: pd.media_type,
+    mediaFileId: pd.media_file_id,
+    rawText: pd.raw_text,
+    rawEntities: pd.raw_entities,
+    renderedText: payload.text,
+    renderedEntities: payload.entities,
+    textStyle: normalizePollTextStyle(pd.text_style),
+    buttons: pd.buttons
+  });
+
+  incrementUserUses(userId);
+  logActivityEvent({
+    actorRole: isAuthorizedAdmin(userId) ? 'admin' : 'user',
+    actorId: String(userId),
+    actorName: getUserDisplayName(ctx?.from),
+    actionType: 'poll_created',
+    targetType: String(target.chat_type || 'channel'),
+    targetId: String(target.chat_id),
+    targetName: String(target.title || target.chat_id),
+    details: `Published poll ${savedPoll.id} (${savedPoll.buttons.length} buttons, style: ${savedPoll.textStyle}) to ${target.title || target.chat_id}`,
+    metadata: {
+      pollId: savedPoll.id,
+      messageId: Number(sentToTarget.message_id),
+      buttonsCount: savedPoll.buttons.length,
+      textStyle: savedPoll.textStyle
+    }
+  });
+
+  const chatId = pd.panel_chat_id || ctx?.callbackQuery?.message?.chat?.id || ctx?.chat?.id || userId;
+  const oldPreviewId = pd.preview_message_id;
+  resetPollDraft(userId);
+  savePollDraft(userId, {
+    panel_chat_id: Number(chatId),
+    panel_message_id: pd.panel_message_id
+  });
+  if (oldPreviewId) {
+    deleteMsgBackground(ctx, chatId, oldPreviewId);
+  }
+
+  const buttonSummary = savedPoll.buttons.map((b, i) => `• ${formatPollButtonText(b, 0)}${i === 0 ? '' : ''}`).join('\n');
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    `✅ Poll পোস্ট সফলভাবে পাঠানো হয়েছে!\n\n📢 চ্যানেল: ${savedPoll.channelTitle}\n🎨 স্টাইল: ${formatPollStyleLabel(savedPoll.textStyle)}\n🆔 Poll ID: ${savedPoll.id}\n🔘 বাটন (${savedPoll.buttons.length}):\n${buttonSummary}`,
+    {
+      reply_markup: {
+        inline_keyboard: attachCancelOnlyRow(
+          [
+            [
+              applyMappedEmojiToButton({
+                text: toDarkBold('📋 Your Polls'),
+                callback_data: 'poll:list',
+                style: 'primary'
+              }),
+              applyMappedEmojiToButton({
+                text: toDarkBold('➕ Create Poll'),
+                callback_data: 'poll:create',
+                style: 'success'
+              })
+            ]
+          ],
+          'poll:cancel'
+        )
+      }
+    }
+  );
+}
+
+async function openYourPollsList(ctx: any, userId: number, page = 0) {
+  const polls = listPollsByCreator(userId, 100);
+  if (polls.length === 0) {
+    return sendPollPanelMessage(
+      ctx,
+      userId,
+      '📋 আপনার কোনো Poll এখনো তৈরি করা হয়নি।\n\nনতুন Poll বানাতে “➕ Create Poll” চাপুন 👇',
+      {
+        reply_markup: {
+          inline_keyboard: attachBackCancelRow(
+            [
+              [
+                applyMappedEmojiToButton({
+                  text: toDarkBold('➕ Create Poll'),
+                  callback_data: 'poll:create',
+                  style: 'success'
+                })
+              ]
+            ],
+            'poll:entry',
+            'poll:cancel'
+          )
+        }
+      }
+    );
+  }
+
+  const perPage = 6;
+  const totalPages = Math.max(1, Math.ceil(polls.length / perPage));
+  const safePage = Math.max(0, Math.min(totalPages - 1, Number(page) || 0));
+  const slice = polls.slice(safePage * perPage, safePage * perPage + perPage);
+
+  const lines = [
+    `📋 Your Polls (মোট: ${polls.length} | পৃষ্ঠা ${safePage + 1}/${totalPages})`,
+    'বিস্তারিত দেখতে ও ডিলিট করতে যেকোনো Poll-এ ক্লিক করুন 👇'
+  ];
+
+  const rows: any[] = slice.map((p, idx) => {
+    const num = safePage * perPage + idx + 1;
+    const rawSnippet = String(p.rawText || p.renderedText || '').replace(/\s+/g, ' ').trim();
+    const shortTitle = rawSnippet ? (rawSnippet.length > 26 ? `${rawSnippet.slice(0, 23)}...` : rawSnippet) : `${p.mediaType} poll`;
+    return [
+      applyMappedEmojiToButton({
+        text: toDarkBold(`${num}. ${shortTitle} • ${p.totalVotes} ভোট`),
+        callback_data: `poll:view:${p.id}`,
+        style: 'primary'
+      })
+    ];
+  });
+
+  if (totalPages > 1) {
+    const navRow: any[] = [];
+    if (safePage > 0) {
+      navRow.push(
+        applyMappedEmojiToButton({
+          text: toDarkBold('⬅️ Prev'),
+          callback_data: `poll:page:${safePage - 1}`,
+          style: 'default'
+        })
+      );
+    }
+    if (safePage < totalPages - 1) {
+      navRow.push(
+        applyMappedEmojiToButton({
+          text: toDarkBold('Next ➡️'),
+          callback_data: `poll:page:${safePage + 1}`,
+          style: 'default'
+        })
+      );
+    }
+    if (navRow.length) rows.push(navRow);
+  }
+
+  rows.push([
+    applyMappedEmojiToButton({
+      text: toDarkBold('➕ Create Poll'),
+      callback_data: 'poll:create',
+      style: 'success'
+    })
+  ]);
+
+  return sendPollPanelMessage(ctx, userId, lines.join('\n'), {
+    reply_markup: {
+      inline_keyboard: attachBackCancelRow(rows, 'poll:entry', 'poll:cancel')
+    }
+  });
+}
+
+async function openPollDetailView(ctx: any, userId: number, pollId: string) {
+  const poll = getPollById(pollId);
+  if (!poll || (Number(poll.creatorId) !== Number(userId) && !isAuthorizedAdmin(userId))) {
+    return openYourPollsList(ctx, userId, 0);
+  }
+
+  const rawPreview = String(poll.rawText || poll.renderedText || '').trim();
+  const postPreview = rawPreview ? (rawPreview.length > 220 ? `${rawPreview.slice(0, 217)}...` : rawPreview) : '(Media-only poll)';
+  const mediaLine = poll.mediaType && poll.mediaType !== 'none' ? `📎 Media: ${poll.mediaType}` : '📝 Media: Text only';
+  const breakdownLines = poll.buttons.map((b, idx) => {
+    const cnt = Number(poll.counts[idx] || 0);
+    const pct = poll.totalVotes > 0 ? Math.round((cnt / poll.totalVotes) * 100) : 0;
+    return `${idx + 1}. ${b.emoji} ${b.label}: ${cnt} votes (${pct}%)`;
+  });
+
+  const detailText = [
+    `📊 Poll Analytics (${poll.id})`,
+    `📢 Channel: ${poll.channelTitle}${poll.channelUsername ? ` (${poll.channelUsername})` : ''} [ID: ${poll.channelId}]`,
+    `🆔 Post Msg ID: #${poll.channelMessageId} • Style: ${formatPollStyleLabel(poll.textStyle)} • Created: ${poll.createdAt}`,
+    mediaLine,
+    `💬 Post: ${postPreview}`,
+    '',
+    `🗳️ Total Votes: ${poll.totalVotes}`,
+    ...breakdownLines
+  ].join('\n');
+
+  const rows = [
+    [
+      applyMappedEmojiToButton({
+        text: toDarkBold('🔄 Refresh'),
+        callback_data: `poll:view:${poll.id}`,
+        style: 'primary'
+      }),
+      applyMappedEmojiToButton({
+        text: toDarkBold('🗑️ Delete Poll'),
+        callback_data: `poll:del:${poll.id}`,
+        style: 'danger'
+      })
+    ]
+  ];
+
+  return sendPollPanelMessage(ctx, userId, detailText, {
+    reply_markup: {
+      inline_keyboard: attachBackCancelRow(rows, 'poll:list', 'poll:cancel')
+    }
+  });
+}
+
+async function handleDeletePollAction(ctx: any, userId: number, pollId: string) {
+  const poll = getPollById(pollId);
+  if (!poll || (Number(poll.creatorId) !== Number(userId) && !isAuthorizedAdmin(userId))) {
+    await ctx.answerCbQuery('⚠️ Poll পাওয়া যায়নি।').catch(() => {});
+    return openYourPollsList(ctx, userId, 0);
+  }
+
+  let deletedChannelMsg = false;
+  if (poll.channelId && poll.channelMessageId) {
+    try {
+      await ctx.telegram.deleteMessage(poll.channelId, Number(poll.channelMessageId));
+      deletedChannelMsg = true;
+    } catch {
+      deletedChannelMsg = false;
+    }
+  }
+
+  deletePollById(poll.id);
+  logActivityEvent({
+    actorRole: isAuthorizedAdmin(userId) ? 'admin' : 'user',
+    actorId: String(userId),
+    actorName: getUserDisplayName(ctx?.from),
+    actionType: 'poll_deleted',
+    targetType: 'poll',
+    targetId: poll.id,
+    targetName: poll.channelTitle || poll.channelId,
+    details: `Deleted poll ${poll.id} from ${poll.channelTitle || poll.channelId} (channel msg deleted: ${deletedChannelMsg})`,
+    metadata: {
+      pollId: poll.id,
+      channelId: poll.channelId,
+      channelMessageId: poll.channelMessageId,
+      totalVotes: poll.totalVotes,
+      deletedChannelMsg
+    }
+  });
+
+  await ctx.answerCbQuery('🗑️ Poll ডিলিট করা হয়েছে!').catch(() => {});
+  return openYourPollsList(ctx, userId, 0);
+}
+
+async function handlePollVoteCallback(ctx: any, data: string) {
+  const voterId = ctx.from?.id;
+  if (!voterId) {
+    return ctx.answerCbQuery().catch(() => {});
+  }
+  if (isUserBanned(voterId)) {
+    return ctx.answerCbQuery('🚫 You are banned.', { show_alert: true }).catch(() => {});
+  }
+
+  const parts = String(data || '').split(':');
+  const pollId = String(parts[1] || '').trim();
+  const buttonIndex = Number(parts[2]);
+
+  if (!pollId || !Number.isInteger(buttonIndex) || buttonIndex < 0) {
+    return ctx.answerCbQuery('⚠️ Invalid vote option.').catch(() => {});
+  }
+
+  const outcome = togglePollVote(pollId, voterId, buttonIndex);
+  if (!outcome.ok || !outcome.poll) {
+    return ctx.answerCbQuery('⚠️ This poll is no longer active.').catch(() => {});
+  }
+
+  const btn = outcome.poll.buttons[buttonIndex];
+  const newCount = Number(outcome.counts[buttonIndex] || 0);
+  const label = btn ? `${btn.emoji} ${btn.label}` : 'Option';
+  const feedback =
+    outcome.action === 'removed'
+      ? `↩️ Vote removed (${label})`
+      : outcome.action === 'switched'
+        ? `🔄 Vote switched to: ${label} (${newCount})`
+        : `✅ Voted: ${label} (${newCount})`;
+
+  await ctx.answerCbQuery(feedback).catch(() => {});
+
+  const nextMarkup = buildPollInlineKeyboard(outcome.poll.id, outcome.poll.buttons, outcome.counts, false);
+  const targetChatId = outcome.poll.channelId;
+  const targetMsgId = outcome.poll.channelMessageId;
+
+  if (targetChatId && targetMsgId) {
+    try {
+      await sendWithStyleFallback(
+        (o) =>
+          ctx.telegram.editMessageReplyMarkup(
+            targetChatId,
+            Number(targetMsgId),
+            undefined,
+            o.reply_markup
+          ),
+        { reply_markup: nextMarkup }
+      );
+    } catch (err: any) {
+      if (!isMessageNotModifiedError(err)) {
+        const cbChat = ctx.callbackQuery?.message?.chat?.id;
+        const cbMsg = ctx.callbackQuery?.message?.message_id;
+        if (cbChat && cbMsg && (String(cbChat) !== String(targetChatId) || Number(cbMsg) !== Number(targetMsgId))) {
+          try {
+            await sendWithStyleFallback(
+              (o) => ctx.telegram.editMessageReplyMarkup(cbChat, Number(cbMsg), undefined, o.reply_markup),
+              { reply_markup: nextMarkup }
+            );
+          } catch {}
+        }
+      }
+    }
+  }
 }
 
 function buildPostManagerInlineKeyboard() {
@@ -2289,7 +3507,9 @@ async function upsertPostPreviewMessage(
                 },
                 o
               ),
-            { reply_markup: built.replyMarkup }
+            {
+              reply_markup: built.replyMarkup || { inline_keyboard: [] }
+            }
           );
         }
         return await sendWithStyleFallback(
@@ -2303,7 +3523,7 @@ async function upsertPostPreviewMessage(
             ),
           {
             caption_entities: built.text && built.entities.length ? built.entities : [],
-            reply_markup: built.replyMarkup
+            reply_markup: built.replyMarkup || { inline_keyboard: [] }
           }
         );
       }
@@ -2318,7 +3538,7 @@ async function upsertPostPreviewMessage(
           ),
         {
           entities: built.text && built.entities.length ? built.entities : [],
-          reply_markup: built.replyMarkup
+          reply_markup: built.replyMarkup || { inline_keyboard: [] }
         }
       );
     } catch (err: any) {
@@ -5869,35 +7089,44 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const lines = [
       '🔑 All AI API (AI Management)',
       '',
-      `• সক্রিয় Primary ইঞ্জিন: ${providerSummary.hasAnyKey ? providerSummary.primaryLabel : '⚠️ সেট করা নেই'}`,
+      `• সক্রিয় ইঞ্জিন: ${
+        providerSummary.hasAnyKey
+          ? `${providerSummary.isConfirmedOnline ? '🟢 Online · ' : ''}${providerSummary.primaryLabel}`
+          : '⚠️ সেট করা নেই'
+      }`,
       `• মোট সক্রিয়: ${providerSummary.availableCount} / ${providerSummary.totalConfiguredCount}`,
       ...(quota.paused
         ? [`• ⏸️ Quota Pause চালু (~${Math.max(1, Math.ceil(quota.remainingSeconds / 60))}m বাকি)`]
-        : []),
-      '',
-      '📋 সমর্থিত AI Providers ও Models:'
+        : [])
     ];
 
-    for (const cat of AI_PROVIDER_CATALOG) {
-      const savedList = providers.filter((p) => p.provider === cat.provider);
-      const first = savedList[0];
-      const hasEnv = envMap[cat.provider];
-      let statusBadge = '⚪ Not Set';
-      if (first) {
-        if (!first.enabled) statusBadge = '🔴 Disabled';
-        else if (first.inCooldown) statusBadge = '⏸️ Cooldown';
-        else if (first.priority === 0) statusBadge = '⭐ Primary';
-        else statusBadge = '🟢 Ready';
-      } else if (hasEnv) {
-        statusBadge = '🔑 .env Ready';
+    if (providers.length > 0) {
+      lines.push('', '📋 All AI API তালিকা (Online শীর্ষে):');
+      providers.forEach((p, idx) => {
+        const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === p.provider);
+        const badgeName = cat ? cat.badge : p.provider;
+        const statusBadge =
+          p.liveStatus === 'online'
+            ? '🟢 Online'
+            : p.liveStatus === 'active'
+              ? '🔵 Active'
+              : p.liveStatus === 'cooldown'
+                ? '⏸️ Cooldown'
+                : p.liveStatus === 'error'
+                  ? '🔴 Error'
+                  : '⚫ Disabled';
+        const activeModel = p.model || cat?.defaultModel || 'default';
+        const keyNote = p.hasCustomKey ? p.maskedKey : p.usesEnvFallback ? '.env' : 'No Key';
+        const errSnippet = p.lastError && p.liveStatus !== 'disabled' ? ` — ${p.lastError.slice(0, 48)}` : '';
+        lines.push(`${idx + 1}. ${p.label} [${badgeName}]: ${statusBadge} | ${activeModel} (${keyNote})${errSnippet}`);
+      });
+    } else {
+      lines.push('', '📋 সমর্থিত AI Providers ও Models:');
+      for (const cat of AI_PROVIDER_CATALOG) {
+        const hasEnv = envMap[cat.provider];
+        const statusBadge = hasEnv ? '🔑 .env Ready' : '⚪ Not Set';
+        lines.push(`• ${cat.badge}: ${statusBadge} | ${cat.defaultModel}`);
       }
-      const activeModel = first?.model || cat.defaultModel;
-      const keyNote = first?.hasCustomKey
-        ? `Key: ${first.maskedKey}`
-        : hasEnv
-          ? 'Key: .env'
-          : 'কোনো Key নেই';
-      lines.push(`• ${cat.badge}: ${statusBadge} | ${activeModel} (${keyNote})`);
     }
 
     lines.push('', 'যেকোনো Provider বেছে নিয়ে Key ও Model সেট/পরিবর্তন করুন 👇');
@@ -5915,20 +7144,20 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const pair = btnConfigs.slice(i, i + 2).map((b) => {
         const cat = AI_PROVIDER_CATALOG.find((c) => c.provider === b.kind)!;
         const saved = providers.find((p) => p.provider === b.kind);
-        const isPrimary = Boolean(saved && saved.enabled && saved.priority === 0);
+        const isOnlineProv = Boolean(saved && saved.liveStatus === 'online');
         return applyMappedEmojiToButton({
-          text: toDarkBold(`${b.icon} ${cat.badge}${isPrimary ? ' ★' : ''}`),
+          text: toDarkBold(`${b.icon} ${cat.badge}${isOnlineProv ? ' ● Online' : ''}`),
           callback_data: `admin:ai_prov:${b.kind}`,
-          style: isPrimary ? 'success' : 'primary'
+          style: isOnlineProv ? 'success' : 'primary'
         });
       });
       rows.push(pair);
     }
 
-    if (quota.paused || providers.some((p) => p.inCooldown)) {
+    if (quota.paused || providers.some((p) => p.inCooldown || Boolean(p.lastError))) {
       rows.push([
         applyMappedEmojiToButton({
-          text: toDarkBold('🔄 Reset Cooldowns'),
+          text: toDarkBold('🔄 Reset Errors & Cooldowns'),
           callback_data: 'admin:ai_reset_cooldowns',
           style: 'primary'
         })
@@ -5955,13 +7184,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const activeModel = saved?.model || cat.defaultModel;
 
     const statusLine = saved
-      ? !saved.enabled
-        ? '🔴 Disabled'
-        : saved.inCooldown
+      ? saved.liveStatus === 'disabled'
+        ? '⚫ Disabled'
+        : saved.liveStatus === 'cooldown'
           ? '⏸️ Cooldown (Rate/Quota Limit)'
-          : saved.priority === 0
-            ? '⭐ Primary (#1)'
-            : `🟢 Active (#${saved.priority + 1})`
+          : saved.liveStatus === 'error'
+            ? '🔴 Error (Failed / Fallback)'
+            : saved.liveStatus === 'online'
+              ? '🟢 Online (#1 Working)'
+              : `🔵 Active (#${saved.priority + 1})`
       : hasEnv
         ? '🔑 .env Fallback Ready'
         : '⚪ Not Configured';
@@ -6183,7 +7414,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       ? '⚠️ কোনো AI API Key সেট করা নেই'
       : quota.paused
         ? `⏸️ সব Provider Quota শেষ (${Math.max(1, Math.ceil(quota.remainingSeconds / 60))}m)`
-        : `✅ ${providerSummary.primaryLabel} (${providerSummary.availableCount}/${providerSummary.totalConfiguredCount} ready)`;
+        : `${providerSummary.isConfirmedOnline ? '🟢 Online · ' : '✅ '}${providerSummary.primaryLabel} (${providerSummary.availableCount}/${providerSummary.totalConfiguredCount} ready)`;
 
     const lines = [
       '🤖 AI Management',
@@ -7146,6 +8377,58 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         },
         required: ['key', 'value']
       }
+    },
+    {
+      name: 'list_polls',
+      description:
+        'List persistent channel polls created by bot users or admins, including poll IDs, channel info, total votes, and per-button vote breakdown.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          creatorId: {
+            type: Type.INTEGER,
+            description: 'Optional numeric Telegram user ID of the poll creator to filter by.'
+          },
+          limit: {
+            type: Type.INTEGER,
+            description: 'Maximum number of polls to return (1 to 100, default 20).'
+          }
+        }
+      }
+    },
+    {
+      name: 'get_poll_details',
+      description:
+        'Get full details, target channel info, post text, and per-button vote counts for a specific poll by pollId.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          pollId: {
+            type: Type.STRING,
+            description: 'The poll ID to inspect.'
+          }
+        },
+        required: ['pollId']
+      }
+    },
+    {
+      name: 'delete_poll',
+      description:
+        'Delete a published poll record from the database and optionally delete the channel post message. ONLY call when explicitly instructed by admin.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          pollId: {
+            type: Type.STRING,
+            description: 'The poll ID to delete.'
+          },
+          deleteChannelMessage: {
+            type: Type.BOOLEAN,
+            description: 'Whether to also delete the published post from the Telegram channel (default true).'
+          }
+        },
+        required: ['pollId']
+      }
     }
   ];
 
@@ -7267,7 +8550,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       list_emoji_mappings: 'emoji',
       delete_bot_emoji_mapping: 'emoji',
       upsert_bot_emoji_mapping: 'emoji',
-      manage_post_emoji_mapping: 'emoji'
+      manage_post_emoji_mapping: 'emoji',
+      list_polls: ['dashboard', 'templates', 'users'],
+      get_poll_details: ['dashboard', 'templates', 'users'],
+      delete_poll: ['templates', 'admins']
     };
 
     const requiredToolPerm = TOOL_PERMISSION_MAP[name];
@@ -7313,6 +8599,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         (db.prepare(`SELECT COUNT(*) AS cnt FROM force_sub_chats`).get() || {}).cnt || 0;
       const totalTargetsCount =
         (db.prepare(`SELECT COUNT(*) AS cnt FROM user_targets`).get() || {}).cnt || 0;
+      const totalPollsCount =
+        (db.prepare(`SELECT COUNT(*) AS cnt FROM polls`).get() || {}).cnt || 0;
       const adminIdSet = new Set<string>(Array.from(ADMIN_IDS).map((id) => String(id)));
       const adminAccountRows = db
         .prepare(`SELECT admin_id FROM admin_accounts`)
@@ -7338,6 +8626,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         totalUsesCount: Number(userStats.totalUsesCount || 0),
         forceSubCount,
         totalTargetsCount,
+        totalPollsCount,
         postEmojiCount,
         botEmojiCount,
         categoriesCount,
@@ -7682,6 +8971,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           model: p.model,
           enabled: p.enabled,
           priority: p.priority,
+          liveStatus: p.liveStatus,
+          lastError: p.lastError,
           maskedKey: p.maskedKey,
           inCooldown: p.inCooldown
         })),
@@ -9143,6 +10434,110 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       };
     }
 
+    if (name === 'list_polls') {
+      const creatorId = coerceNumberArg(args && args.creatorId, true);
+      const limit = Math.max(1, Math.min(100, coerceNumberArg(args && args.limit, true) ?? 20));
+      const polls = listAllPolls(limit, creatorId);
+      return {
+        ok: true,
+        count: polls.length,
+        polls: polls.map((p) => ({
+          pollId: p.id,
+          creatorId: p.creatorId,
+          channelId: p.channelId,
+          channelTitle: p.channelTitle,
+          channelUsername: p.channelUsername,
+          channelMessageId: p.channelMessageId,
+          mediaType: p.mediaType,
+          textStyle: p.textStyle,
+          textPreview: String(p.rawText || p.renderedText || '').slice(0, 140),
+          totalVotes: p.totalVotes,
+          buttons: p.buttons.map((b, i) => ({
+            emoji: b.emoji,
+            label: b.label,
+            votes: Number(p.counts[i] || 0)
+          })),
+          createdAt: p.createdAt
+        }))
+      };
+    }
+
+    if (name === 'get_poll_details') {
+      const pollId = String((args && args.pollId) || '').trim();
+      if (!pollId) {
+        return { ok: false, error: 'pollId is required.' };
+      }
+      const p = getPollById(pollId);
+      if (!p) {
+        return { ok: false, error: `Poll "${pollId}" not found.` };
+      }
+      return {
+        ok: true,
+        pollId: p.id,
+        creatorId: p.creatorId,
+        channelId: p.channelId,
+        channelTitle: p.channelTitle,
+        channelUsername: p.channelUsername,
+        channelMessageId: p.channelMessageId,
+        mediaType: p.mediaType,
+        textStyle: p.textStyle,
+        rawText: p.rawText,
+        totalVotes: p.totalVotes,
+        buttons: p.buttons.map((b, i) => ({
+          emoji: b.emoji,
+          label: b.label,
+          votes: Number(p.counts[i] || 0)
+        })),
+        createdAt: p.createdAt,
+        updatedAt: p.updatedAt
+      };
+    }
+
+    if (name === 'delete_poll') {
+      const pollId = String((args && args.pollId) || '').trim();
+      if (!pollId) {
+        return { ok: false, error: 'pollId is required.' };
+      }
+      const p = getPollById(pollId);
+      if (!p) {
+        return { ok: false, error: `Poll "${pollId}" not found.` };
+      }
+      const deleteChannelMessage = coerceBooleanArg(args && args.deleteChannelMessage) !== false;
+      let deletedChannelMsg = false;
+      if (deleteChannelMessage && p.channelId && p.channelMessageId) {
+        try {
+          await ctx.telegram.deleteMessage(p.channelId, Number(p.channelMessageId));
+          deletedChannelMsg = true;
+        } catch {
+          deletedChannelMsg = false;
+        }
+      }
+      deletePollById(p.id);
+      logActivityEvent({
+        actorRole: 'ai',
+        actorId: String(userId),
+        actorName: getUserDisplayName(ctx?.from),
+        actionType: 'poll_deleted',
+        targetType: 'poll',
+        targetId: p.id,
+        targetName: p.channelTitle || p.channelId,
+        details: `Deleted poll ${p.id} from ${p.channelTitle || p.channelId} via /ai Agent (channel msg deleted: ${deletedChannelMsg})`,
+        metadata: {
+          pollId: p.id,
+          channelId: p.channelId,
+          channelMessageId: p.channelMessageId,
+          totalVotes: p.totalVotes,
+          deletedChannelMsg
+        }
+      });
+      return {
+        ok: true,
+        pollId: p.id,
+        channelTitle: p.channelTitle,
+        deletedChannelMsg
+      };
+    }
+
     return { ok: false, error: `Unknown tool: ${name}` };
     } catch (toolErr: any) {
       return {
@@ -9490,7 +10885,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       ? '⚠️ API Key নেই'
       : quota.paused
         ? `⏸️ Quota Paused (~${Math.max(1, Math.ceil(quota.remainingSeconds / 60))}m)`
-        : `✅ ${providerSummary.primaryLabel} (${providerSummary.availableCount}/${providerSummary.totalConfiguredCount} active)`;
+        : `${providerSummary.isConfirmedOnline ? '🟢 Online · ' : '✅ '}${providerSummary.primaryLabel} (${providerSummary.availableCount}/${providerSummary.totalConfiguredCount} active)`;
 
     const lines = [
       '🤖 Telegram Business AI Inbox',
@@ -9873,6 +11268,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (ctx.callbackQuery && ctx.callbackQuery.data === 'fsub:verify') {
+      return next();
+    }
+
+    if (
+      ctx.callbackQuery &&
+      typeof ctx.callbackQuery.data === 'string' &&
+      ctx.callbackQuery.data.startsWith('pollvote:')
+    ) {
       return next();
     }
 
@@ -10477,6 +11880,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     const snap = snapshotAndResetDraft(ctx, userId, chatId);
+    await clearPollDraftAndMessagesNow(ctx, userId, chatId);
 
     const sent = await sendPanelMessage(
       ctx,
@@ -10490,6 +11894,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       ctx.message && ctx.message.message_id
     ]);
     return sent;
+  });
+
+  bot.command('poll', async (ctx: any) => {
+    const userId = ctx.from?.id;
+    const chatId = ctx.chat && ctx.chat.id;
+    if (!userId || !chatId) return;
+    apSetupSessions.delete(Number(userId));
+    clearAllAiSetupInputs(userId);
+    aiAgentSessions.delete(Number(userId));
+    downloaderModeUsers.delete(userId);
+    const res = await openPollEntryMenu(ctx, userId, true);
+    deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+    return res;
   });
 
   bot.command('addemoji', async (ctx: any) => {
@@ -10526,9 +11943,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const hadApSession = apSetupSessions.delete(Number(userId));
     const hadAiInboxPrompt = clearAllAiSetupInputs(userId);
     const hadAiAgent = aiAgentSessions.delete(Number(userId));
+    const curPollDraft = getOrCreatePollDraft(userId);
+    const hadPollDraft = Boolean(curPollDraft.step && curPollDraft.step !== 'idle');
     downloaderModeUsers.delete(userId);
 
     if (hadApSession || hadAiInboxPrompt || hadAiAgent) {
+      if (hadPollDraft) {
+        await clearPollDraftAndMessagesNow(ctx, userId, chatId);
+      }
       const sent = await sendApSetupMessage(
         ctx,
         chatId,
@@ -10540,6 +11962,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     const snap = snapshotAndResetDraft(ctx, userId, chatId);
+    const pollSnap = await clearPollDraftAndMessagesNow(ctx, userId, chatId);
 
     const sent = await sendPanelMessage(
       ctx,
@@ -10547,9 +11970,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       formatMessageTemplate('cancelled', getCtxUserVars(ctx)),
       buildMainKeyboard()
     );
-    deleteMessagesBackground(ctx, snap.chatId || chatId, [
+    deleteMessagesBackground(ctx, snap.chatId || pollSnap.chatId || chatId, [
       snap.previewId,
       snap.panelId,
+      pollSnap.previewId,
+      pollSnap.panelId,
       ctx.message && ctx.message.message_id
     ]);
     return sent;
@@ -10572,6 +11997,201 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const data = ctx.callbackQuery.data || '';
     if (/^(?:dlv|dla|dlcancel|songcancel|songpick|canceljob|cancel|fmt|mode):/.test(data))
       return next();
+
+    if (data.startsWith('pollvote:')) {
+      return handlePollVoteCallback(ctx, data);
+    }
+
+    if (data.startsWith('poll:')) {
+      const cbChatId = ctx.callbackQuery?.message?.chat?.id || ctx.chat?.id || userId;
+      const cbMsgId = ctx.callbackQuery?.message?.message_id;
+
+      if (data.startsWith('poll:preview_btn:')) {
+        await ctx.answerCbQuery('ℹ️ Preview button — চ্যানেলে পোস্ট করার পর লাইভ ভোট কাউন্ট হবে।').catch(() => {});
+        return;
+      }
+
+      if (data === 'poll:cancel') {
+        await ctx.answerCbQuery().catch(() => {});
+        const pollSnap = await clearPollDraftAndMessagesNow(ctx, userId, cbChatId);
+        const sent = await sendPollPanelMessage(
+          ctx,
+          userId,
+          formatMessageTemplate('cancelled', getCtxUserVars(ctx)),
+          buildMainKeyboard()
+        );
+        deleteMessagesBackground(ctx, pollSnap.chatId || cbChatId, [
+          pollSnap.previewId,
+          pollSnap.panelId,
+          cbMsgId
+        ]);
+        return sent;
+      }
+
+      if (data === 'poll:entry') {
+        await ctx.answerCbQuery().catch(() => {});
+        return openPollEntryMenu(ctx, userId, false);
+      }
+
+      if (data === 'poll:list') {
+        await ctx.answerCbQuery().catch(() => {});
+        return openYourPollsList(ctx, userId, 0);
+      }
+
+      if (data.startsWith('poll:page:')) {
+        await ctx.answerCbQuery().catch(() => {});
+        const p = Number(data.replace('poll:page:', '')) || 0;
+        return openYourPollsList(ctx, userId, p);
+      }
+
+      if (data.startsWith('poll:view:')) {
+        await ctx.answerCbQuery().catch(() => {});
+        const pollId = data.replace('poll:view:', '').trim();
+        return openPollDetailView(ctx, userId, pollId);
+      }
+
+      if (data.startsWith('poll:del:')) {
+        const pollId = data.replace('poll:del:', '').trim();
+        return handleDeletePollAction(ctx, userId, pollId);
+      }
+
+      if (data === 'poll:create') {
+        await ctx.answerCbQuery().catch(() => {});
+        return startCreatePollFlow(ctx, userId);
+      }
+
+      if (data === 'poll:edit_post') {
+        await ctx.answerCbQuery().catch(() => {});
+        const pd = getOrCreatePollDraft(userId);
+        savePollDraft(userId, { step: 'await_post', panel_chat_id: Number(cbChatId) });
+        return sendPollPanelMessage(
+          ctx,
+          userId,
+          '✏️ নতুন Poll পোস্টের মেসেজ বা মিডিয়া+ক্যাপশন পাঠান (আগের বাটনগুলো সংরক্ষিত থাকবে) 👇',
+          {
+            reply_markup: {
+              inline_keyboard: attachBackCancelRow([], pd.buttons.length ? 'poll:menu' : 'poll:entry', 'poll:cancel')
+            }
+          }
+        );
+      }
+
+      if (data === 'poll:style_menu') {
+        await ctx.answerCbQuery().catch(() => {});
+        return openPollStyleStep(ctx, userId, { forceNewPanel: false, ensurePreview: true });
+      }
+
+      if (data.startsWith('poll:style:')) {
+        const pickedRaw = data.replace('poll:style:', '').trim();
+        const nextStyle = normalizePollTextStyle(pickedRaw);
+        savePollDraft(userId, {
+          step: 'choose_style',
+          text_style: nextStyle,
+          panel_chat_id: Number(cbChatId)
+        });
+        await ctx.answerCbQuery(`🎨 ${formatPollStyleLabel(nextStyle)} স্টাইল প্রয়োগ করা হয়েছে!`).catch(() => {});
+        return openPollStyleStep(ctx, userId, { forceNewPanel: false, ensurePreview: true });
+      }
+
+      if (data === 'poll:style_done') {
+        await ctx.answerCbQuery().catch(() => {});
+        return openPollBuilderMenu(ctx, userId, false);
+      }
+
+      if (data === 'poll:menu') {
+        await ctx.answerCbQuery().catch(() => {});
+        return openPollBuilderMenu(ctx, userId, false);
+      }
+
+      if (data === 'poll:add_btn') {
+        await ctx.answerCbQuery().catch(() => {});
+        savePollDraft(userId, {
+          step: 'await_btn_name',
+          pending_btn: null,
+          panel_chat_id: Number(cbChatId)
+        });
+        return sendPollPanelMessage(
+          ctx,
+          userId,
+          '➕ বাটনের নাম লিখে পাঠান (শুধু বাটনের নাম দিন — উপযুক্ত ইমোজি ও `0` ভোট কাউন্টার অটোমেটিক যুক্ত হবে, এরপর রঙ বাছাই করবেন) 👇',
+          {
+            reply_markup: {
+              inline_keyboard: attachBackCancelRow([], 'poll:menu', 'poll:cancel')
+            }
+          }
+        );
+      }
+
+      if (data.startsWith('poll:btn_color:')) {
+        const chosenColor = normalizePollButtonStyle(data.replace('poll:btn_color:', '').trim());
+        const pd = getOrCreatePollDraft(userId);
+        const pending = pd.pending_btn;
+        if (!pending || !pending.label) {
+          await ctx.answerCbQuery().catch(() => {});
+          return openPollBuilderMenu(ctx, userId, false);
+        }
+
+        const newButton: PollButtonDef = {
+          emoji: String(pending.emoji || pickFittingPollButtonEmoji(pending.label, pd.buttons)).trim() || '📊',
+          label: String(pending.label).trim().slice(0, 48),
+          style: chosenColor
+        };
+        const nextButtons: PollButtonDef[] = [...(pd.buttons || []), newButton];
+
+        savePollDraft(userId, {
+          step: 'menu',
+          buttons: nextButtons,
+          pending_btn: null,
+          panel_chat_id: Number(cbChatId)
+        });
+
+        await ctx
+          .answerCbQuery(`✅ বাটন যুক্ত হয়েছে (${formatPollButtonColorLabel(chosenColor)})!`)
+          .catch(() => {});
+        return openPollBuilderMenu(ctx, userId, false);
+      }
+
+      if (data === 'poll:rm_last_btn') {
+        const pd = getOrCreatePollDraft(userId);
+        if (pd.buttons.length > 0) {
+          savePollDraft(userId, { buttons: pd.buttons.slice(0, -1), pending_btn: null, step: 'menu' });
+        }
+        await ctx.answerCbQuery('🗑️ শেষ বাটনটি মুছে ফেলা হয়েছে।').catch(() => {});
+        return openPollBuilderMenu(ctx, userId, false);
+      }
+
+      if (data === 'poll:preview') {
+        const pd = getOrCreatePollDraft(userId);
+        const hasPost =
+          Boolean((pd.rendered_text || pd.raw_text || '').trim()) ||
+          (pd.media_type !== 'none' && Boolean(pd.media_file_id));
+        if (!hasPost) {
+          await ctx.answerCbQuery('⚠️ আগে Poll পোস্টের লেখা বা মিডিয়া দিন।', { show_alert: true }).catch(() => {});
+          return;
+        }
+        await upsertPollPreviewMessage(ctx, userId, { ensurePreview: true });
+        await ctx.answerCbQuery('✨ উপরের Live Preview আপডেট করা হয়েছে!').catch(() => {});
+        return openPollBuilderMenu(ctx, userId, false);
+      }
+
+      if (data === 'poll:post_menu') {
+        return openPollChannelSelectionStep(ctx, userId);
+      }
+
+      if (data.startsWith('poll:post_to:')) {
+        const rowId = Number(data.replace('poll:post_to:', ''));
+        const target = getUserTargetById(userId, rowId);
+        if (!target) {
+          await ctx.answerCbQuery('⚠️ চ্যানেল পাওয়া যায়নি।').catch(() => {});
+          return;
+        }
+        await ctx.answerCbQuery().catch(() => {});
+        return publishPollDraftToTarget(ctx, userId, target);
+      }
+
+      await ctx.answerCbQuery().catch(() => {});
+      return;
+    }
 
     if (data.startsWith('aiinbox:')) {
       if (!isAuthorizedAdmin(userId, 'admins')) return ctx.answerCbQuery().catch(() => {});
@@ -11528,6 +13148,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         custom_buttons: updatedButtons,
         btn_draft: { ...(draft.btn_draft || {}), layout_per_row: pickedRow }
       });
+      await upsertPostPreviewMessage(ctx, userId).catch(() => {});
       return openArrangeButtonsMenu(ctx, userId);
     }
 
@@ -11540,6 +13161,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         list[idx - 1] = list[idx];
         list[idx] = tmp;
         saveDraft(userId, { step: 'arrange_buttons', custom_buttons: list });
+        await upsertPostPreviewMessage(ctx, userId).catch(() => {});
       }
       return openArrangeButtonsMenu(ctx, userId);
     }
@@ -11553,6 +13175,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         list[idx + 1] = list[idx];
         list[idx] = tmp;
         saveDraft(userId, { step: 'arrange_buttons', custom_buttons: list });
+        await upsertPostPreviewMessage(ctx, userId).catch(() => {});
       }
       return openArrangeButtonsMenu(ctx, userId);
     }
@@ -11665,11 +13288,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         custom_buttons: nextButtons,
         btn_draft: { layout_per_row: defaultRow }
       });
+      await upsertPostPreviewMessage(ctx, userId).catch(() => {});
 
       return sendPanelMessage(
         ctx,
         userId,
-        `✅ বাটন যোগ হয়েছে (${newBtn.style.toUpperCase()} | মোট: ${nextButtons.length})। আরও যোগ করবেন নাকি Done?`,
+        `✅ বাটন যোগ হয়েছে (${newBtn.style.toUpperCase()} | মোট: ${nextButtons.length}) — উপরের Live Preview আপডেট করা হয়েছে। আরও যোগ করবেন নাকি Done?`,
         { reply_markup: buildAddMoreOrDoneKeyboard() }
       );
     }
@@ -11687,7 +13311,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return openCreatePostInputStep(ctx, userId, false);
       }
       saveDraft(userId, { step: 'preview', btn_draft: {} });
-      return upsertPostEditorMessage(ctx, userId, { recreatePreview: true });
+      return upsertPostEditorMessage(ctx, userId, { recreatePreview: !cur.preview_message_id });
     }
 
     if (data === 'post:back_to_input') {
@@ -11711,7 +13335,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return openCreatePostInputStep(ctx, userId, false);
       }
       saveDraft(userId, { step: 'preview', btn_draft: {} });
-      return upsertPostEditorMessage(ctx, userId, { recreatePreview: true });
+      return upsertPostEditorMessage(ctx, userId, { recreatePreview: !cur.preview_message_id });
     }
 
     if (data === 'post:cancel') {
@@ -11744,6 +13368,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const incomingText = (msg.text || '').trim();
     const incomingPanelKey = normalizeButtonCompareKey(incomingText);
     const isCreatePostBtn = matchesKeyboardBtn(incomingPanelKey, 'kb_create_post', 'create post');
+    const isPollPostBtn =
+      matchesKeyboardBtn(incomingPanelKey, 'kb_poll_post', 'poll post') ||
+      incomingPanelKey === 'poll';
     const isVideoDownloaderBtn = matchesKeyboardBtn(
       incomingPanelKey,
       'kb_video_downloader',
@@ -11764,6 +13391,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       downloaderModeUsers.has(userId) &&
       !isBackToPremiumBotBtn &&
       !isCreatePostBtn &&
+      !isPollPostBtn &&
       !isVideoDownloaderBtn &&
       !isMyAccountBtn &&
       !isMyChannelBtn &&
@@ -11776,6 +13404,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       apSetupSessions.delete(Number(userId));
       clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
+      await clearPollDraftAndMessagesNow(ctx, userId, chatId);
       const res = await exitDownloaderMode(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
       return res;
@@ -11785,6 +13414,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       apSetupSessions.delete(Number(userId));
       clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
+      await clearPollDraftAndMessagesNow(ctx, userId, chatId);
       const res = await enterDownloaderMode(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
       return res;
@@ -11795,7 +13425,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
+      await clearPollDraftAndMessagesNow(ctx, userId, chatId);
       const res = await startCreatePostFlow(ctx, userId);
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return res;
+    }
+
+    if (isPollPostBtn) {
+      apSetupSessions.delete(Number(userId));
+      clearAllAiSetupInputs(userId);
+      aiAgentSessions.delete(Number(userId));
+      downloaderModeUsers.delete(userId);
+      const res = await openPollEntryMenu(ctx, userId, true);
       deleteMsgBackground(ctx, chatId, msg.message_id);
       return res;
     }
@@ -11805,6 +13446,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
+      await clearPollDraftAndMessagesNow(ctx, userId, chatId);
       const res = await openMyAccountView(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
       return res;
@@ -11815,6 +13457,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
+      await clearPollDraftAndMessagesNow(ctx, userId, chatId);
       if (draft.step !== 'idle' && draft.step !== 'preview' && draft.step !== 'posted' && draft.step !== 'deleted') {
         saveDraft(userId, { step: 'idle', btn_draft: {}, pending_bot_emoji: null });
       }
@@ -11828,6 +13471,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       clearAllAiSetupInputs(userId);
       aiAgentSessions.delete(Number(userId));
       downloaderModeUsers.delete(userId);
+      await clearPollDraftAndMessagesNow(ctx, userId, chatId);
       const res = await openHelpAndGuide(ctx, userId);
       deleteMsgBackground(ctx, chatId, msg.message_id);
       return res;
@@ -12293,6 +13937,127 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
     }
 
+    const activePollDraft = getOrCreatePollDraft(userId);
+    if (activePollDraft.step === 'await_post') {
+      let mediaType = 'none';
+      let mediaFileId: string | null = null;
+      if (msg.animation) {
+        mediaType = 'animation';
+        mediaFileId = msg.animation.file_id;
+      } else if (msg.photo && msg.photo.length) {
+        mediaType = 'photo';
+        mediaFileId = msg.photo[msg.photo.length - 1].file_id;
+      } else if (msg.video) {
+        mediaType = 'video';
+        mediaFileId = msg.video.file_id;
+      } else if (msg.document) {
+        mediaType = 'document';
+        mediaFileId = msg.document.file_id;
+      } else if (msg.audio) {
+        mediaType = 'audio';
+        mediaFileId = msg.audio.file_id;
+      } else if (msg.voice) {
+        mediaType = 'voice';
+        mediaFileId = msg.voice.file_id;
+      }
+
+      const rawText = msg.text || msg.caption || '';
+      const rawEntities = msg.entities || msg.caption_entities || [];
+
+      if (!rawText && mediaType !== 'none') {
+        savePollDraft(userId, {
+          step: 'await_post',
+          media_type: mediaType,
+          media_file_id: mediaFileId,
+          panel_chat_id: Number(chatId)
+        });
+        const res = await sendPollPanelMessage(
+          ctx,
+          userId,
+          formatMessageTemplate('media_saved_ask_caption', getCtxUserVars(ctx)),
+          {
+            reply_markup: {
+              inline_keyboard: attachCancelOnlyRow([], 'poll:cancel')
+            }
+          }
+        );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
+      }
+
+      if (!rawText) {
+        const res = await sendPollPanelMessage(
+          ctx,
+          userId,
+          '⚠️ অনুগ্রহ করে Poll পোস্টের মেসেজ বা মিডিয়া+ক্যাপশন পাঠান 👇',
+          {
+            reply_markup: {
+              inline_keyboard: attachCancelOnlyRow([], 'poll:cancel')
+            }
+          }
+        );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
+      }
+
+      const hadExistingPreview = Boolean(activePollDraft.preview_message_id);
+      const mediaChanged =
+        mediaType !== 'none' &&
+        Boolean(mediaFileId) &&
+        (mediaType !== activePollDraft.media_type || mediaFileId !== activePollDraft.media_file_id);
+
+      const transformed = transformPostEmojis(rawText, rawEntities, { isRefresh: false });
+      incrementUserUses(userId);
+      savePollDraft(userId, {
+        step: 'choose_style',
+        media_type: mediaType !== 'none' ? mediaType : activePollDraft.media_type,
+        media_file_id: mediaFileId || activePollDraft.media_file_id,
+        raw_text: rawText,
+        raw_entities: rawEntities,
+        rendered_text: transformed.text,
+        rendered_entities: transformed.entities,
+        text_style: normalizePollTextStyle(activePollDraft.text_style),
+        panel_chat_id: Number(chatId)
+      });
+
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return openPollStyleStep(ctx, userId, {
+        forceNewPanel: !hadExistingPreview,
+        ensurePreview: true,
+        mediaChanged
+      });
+    }
+
+    if (activePollDraft.step === 'await_btn_name') {
+      const rawLabel = (msg.text || msg.caption || '').trim().replace(/\s+/g, ' ');
+      if (!rawLabel) {
+        const res = await sendPollPanelMessage(
+          ctx,
+          userId,
+          '⚠️ সঠিক বাটনের নাম লিখুন 👇',
+          {
+            reply_markup: {
+              inline_keyboard: attachBackCancelRow([], 'poll:menu', 'poll:cancel')
+            }
+          }
+        );
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return res;
+      }
+
+      const cleanLabel = rawLabel.slice(0, 48);
+      const fittingEmoji = pickFittingPollButtonEmoji(cleanLabel, activePollDraft.buttons);
+
+      savePollDraft(userId, {
+        step: 'choose_btn_color',
+        pending_btn: { emoji: fittingEmoji, label: cleanLabel },
+        panel_chat_id: Number(chatId)
+      });
+
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return openPollButtonColorStep(ctx, userId, false);
+    }
+
     if (draft.step === 'await_btn_name') {
       const rawBtnName = (msg.text || '').trim();
 
@@ -12743,12 +14508,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       details: `Created post draft (${mediaType}) manually: "${rawText.slice(0, 80)}"`
     });
 
-    const res = await upsertPostEditorMessage(ctx, userId, {
-      mediaChanged,
-      previousPanelId: draft.panel_message_id
-    });
     deleteMsgBackground(ctx, chatId, msg.message_id);
-    return res;
+    return upsertPostEditorMessage(ctx, userId, {
+      mediaChanged,
+      previousPanelId: draft.preview_message_id ? null : draft.panel_message_id
+    });
   });
 
   bot.on('message', async (ctx: any, next) => {

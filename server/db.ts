@@ -279,6 +279,8 @@ export const AI_PROVIDER_CATALOG: AiProviderCatalogEntry[] = [
   }
 ];
 
+export type AiProviderLiveStatus = 'online' | 'active' | 'error' | 'cooldown' | 'disabled';
+
 export interface AiProviderRecord {
   id: string;
   provider: AiProviderKind;
@@ -291,6 +293,7 @@ export interface AiProviderRecord {
   maskedKey: string;
   quotaCooldownUntil: string | null;
   lastError: string | null;
+  lastErrorAt?: string | null;
   lastSuccessAt: string | null;
   updatedAt: string;
 }
@@ -310,7 +313,9 @@ export interface SafeAiProviderView {
   inCooldown: boolean;
   quotaCooldownUntil: string | null;
   lastError: string | null;
+  lastErrorAt: string | null;
   lastSuccessAt: string | null;
+  liveStatus: AiProviderLiveStatus;
   updatedAt: string;
 }
 
@@ -341,6 +346,7 @@ export interface AiInboxConfig {
   connections: Record<string, BusinessConnectionRecord>;
   ownerPresence: OwnerPresenceConfig;
   providers: AiProviderRecord[];
+  activeOnlineProviderId: string | null;
   allQuotaPausedUntil: string | null;
   allQuotaLastTriggeredAt: string | null;
   updatedAt: string | null;
@@ -478,10 +484,10 @@ export function clearProviderRateLimitHints(): void {
   providerRateLimitHints.clear();
 }
 
-export function markProviderRateLimitHint(credId: string, cooldownMs = 12_000): void {
+export function markProviderRateLimitHint(credId: string, cooldownMs = 15_000): void {
   const clean = String(credId || '').trim();
   if (!clean) return;
-  providerRateLimitHints.set(clean, Date.now() + Math.min(20_000, Math.max(4_000, cooldownMs)));
+  providerRateLimitHints.set(clean, Date.now() + Math.min(120_000, Math.max(4_000, cooldownMs)));
 }
 
 export function isProviderRateLimited(credId: string, nowMs = Date.now()): boolean {
@@ -696,6 +702,8 @@ function parseAiProvidersList(raw: unknown): AiProviderRecord[] {
           : null,
       lastError:
         typeof obj.lastError === 'string' && obj.lastError ? obj.lastError.slice(0, 160) : null,
+      lastErrorAt:
+        typeof obj.lastErrorAt === 'string' && obj.lastErrorAt ? obj.lastErrorAt : null,
       lastSuccessAt:
         typeof obj.lastSuccessAt === 'string' && obj.lastSuccessAt ? obj.lastSuccessAt : null,
       updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : now
@@ -705,6 +713,52 @@ function parseAiProvidersList(raw: unknown): AiProviderRecord[] {
   return out
     .sort((a, b) => a.priority - b.priority)
     .map((p, idx) => ({ ...p, priority: idx }));
+}
+
+function getProviderOperationalBucket(
+  p: AiProviderRecord,
+  activeOnlineId: string | null,
+  envMap: Record<AiProviderKind, boolean>,
+  nowMs: number
+): number {
+  if (!p.enabled) return 3;
+  const cdMs = p.quotaCooldownUntil ? Date.parse(p.quotaCooldownUntil) : 0;
+  const inCooldown = Boolean(cdMs && Number.isFinite(cdMs) && cdMs > nowMs);
+  const hasCustomKey = Boolean(p.encryptedKey && decryptAiApiKey(p.encryptedKey));
+  const hasUsableKey = hasCustomKey || envMap[p.provider];
+  if (inCooldown || Boolean(p.lastError) || !hasUsableKey) {
+    return 2;
+  }
+  if (activeOnlineId && p.id === activeOnlineId) {
+    return 0;
+  }
+  return 1;
+}
+
+export function sortProvidersByOperationalHealth(
+  providers: AiProviderRecord[],
+  activeOnlineId: string | null,
+  promoteId?: string | null,
+  nowMs = Date.now()
+): AiProviderRecord[] {
+  const envMap = getEnvAiFallbackAvailability();
+  const winnerId = promoteId || activeOnlineId || null;
+  const indexed = providers.map((p, idx) => ({ p, idx }));
+  indexed.sort((a, b) => {
+    const aIsPromoted = Boolean(promoteId && a.p.id === promoteId && a.p.enabled);
+    const bIsPromoted = Boolean(promoteId && b.p.id === promoteId && b.p.enabled);
+    if (aIsPromoted !== bIsPromoted) return aIsPromoted ? -1 : 1;
+
+    const ba = getProviderOperationalBucket(a.p, winnerId, envMap, nowMs);
+    const bb = getProviderOperationalBucket(b.p, winnerId, envMap, nowMs);
+    if (ba !== bb) return ba - bb;
+    if (a.p.priority !== b.p.priority) return a.p.priority - b.p.priority;
+    return a.idx - b.idx;
+  });
+  return indexed.map((entry, idx) => ({
+    ...entry.p,
+    priority: idx
+  }));
 }
 
 function makeAiInstructionItem(
@@ -781,6 +835,7 @@ export function readAiInboxConfig(): AiInboxConfig {
     connections: {},
     ownerPresence: parseOwnerPresence({}),
     providers: [],
+    activeOnlineProviderId: null,
     allQuotaPausedUntil: null,
     allQuotaLastTriggeredAt: null,
     updatedAt: null
@@ -815,6 +870,10 @@ export function readAiInboxConfig(): AiInboxConfig {
       connections,
       ownerPresence: parseOwnerPresence(parsed.ownerPresence),
       providers: parseAiProvidersList(parsed.providers),
+      activeOnlineProviderId:
+        typeof parsed.activeOnlineProviderId === 'string' && parsed.activeOnlineProviderId
+          ? parsed.activeOnlineProviderId
+          : null,
       allQuotaPausedUntil:
         typeof parsed.allQuotaPausedUntil === 'string' && parsed.allQuotaPausedUntil
           ? parsed.allQuotaPausedUntil
@@ -861,6 +920,10 @@ export function saveAiInboxConfig(patch: Partial<AiInboxConfig>): AiInboxConfig 
     connections: patch.connections ? patch.connections : cur.connections,
     ownerPresence: patch.ownerPresence ? parseOwnerPresence(patch.ownerPresence) : cur.ownerPresence,
     providers: Array.isArray(patch.providers) ? parseAiProvidersList(patch.providers) : cur.providers,
+    activeOnlineProviderId:
+      patch.activeOnlineProviderId !== undefined
+        ? patch.activeOnlineProviderId
+        : cur.activeOnlineProviderId,
     allQuotaPausedUntil:
       patch.allQuotaPausedUntil !== undefined ? patch.allQuotaPausedUntil : cur.allQuotaPausedUntil,
     allQuotaLastTriggeredAt:
@@ -1099,11 +1162,32 @@ export function getSafeAiProviders(): SafeAiProviderView[] {
   const cfg = readAiInboxConfig();
   const nowMs = Date.now();
   const envMap = getEnvAiFallbackAvailability();
-  return cfg.providers.map((p) => {
+  const ordered = sortProvidersByOperationalHealth(cfg.providers, cfg.activeOnlineProviderId, null, nowMs);
+
+  let assignedFallbackOnline = false;
+  return ordered.map((p) => {
     const cooldownMs = p.quotaCooldownUntil ? Date.parse(p.quotaCooldownUntil) : 0;
     const inCooldown = Boolean(cooldownMs && Number.isFinite(cooldownMs) && cooldownMs > nowMs);
     const hasCustomKey = Boolean(p.encryptedKey && decryptAiApiKey(p.encryptedKey));
     const envAvailable = envMap[p.provider];
+    const hasUsableKey = hasCustomKey || envAvailable;
+
+    let liveStatus: AiProviderLiveStatus = 'active';
+    if (!p.enabled) {
+      liveStatus = 'disabled';
+    } else if (inCooldown) {
+      liveStatus = 'cooldown';
+    } else if (Boolean(p.lastError) || !hasUsableKey) {
+      liveStatus = 'error';
+    } else if (cfg.activeOnlineProviderId && p.id === cfg.activeOnlineProviderId) {
+      liveStatus = 'online';
+    } else if (!cfg.activeOnlineProviderId && !assignedFallbackOnline && Boolean(p.lastSuccessAt)) {
+      assignedFallbackOnline = true;
+      liveStatus = 'online';
+    } else {
+      liveStatus = 'active';
+    }
+
     return {
       id: p.id,
       provider: p.provider,
@@ -1118,8 +1202,10 @@ export function getSafeAiProviders(): SafeAiProviderView[] {
       usesEnvFallback: !hasCustomKey && envAvailable,
       inCooldown,
       quotaCooldownUntil: inCooldown ? p.quotaCooldownUntil : null,
-      lastError: inCooldown ? p.lastError : null,
+      lastError: p.lastError || null,
+      lastErrorAt: p.lastErrorAt || null,
       lastSuccessAt: p.lastSuccessAt,
+      liveStatus,
       updatedAt: p.updatedAt
     };
   });
@@ -1142,6 +1228,12 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
   totalConfiguredCount: number;
 } {
   const cfg = readAiInboxConfig();
+  const orderedProviders = sortProvidersByOperationalHealth(
+    cfg.providers,
+    cfg.activeOnlineProviderId,
+    null,
+    nowMs
+  );
   const healthy: ResolvedAiCredential[] = [];
   const deprioritized: ResolvedAiCredential[] = [];
   let inCooldownCount = 0;
@@ -1149,7 +1241,7 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
   let totalConfiguredCount = 0;
   const usedFingerprints = new Set<string>();
 
-  for (const p of cfg.providers) {
+  for (const p of orderedProviders) {
     if (!p.enabled) continue;
     const customKey = p.encryptedKey ? decryptAiApiKey(p.encryptedKey) : null;
     const envKey = getEnvApiKeyForProvider(p.provider);
@@ -1179,14 +1271,14 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
       apiKey,
       source: customKey ? 'panel' : 'env'
     };
-    if (isProviderRateLimited(cred.id, nowMs)) {
+    if (isProviderRateLimited(cred.id, nowMs) || Boolean(p.lastError)) {
       deprioritized.push(cred);
     } else {
       healthy.push(cred);
     }
   }
 
-  // Always include available .env provider keys as seamless automatic fallbacks when no UI providers are enabled
+  // Always include available .env provider keys as seamless automatic fallbacks
   const defaultOrder: AiProviderKind[] = ['xkiro', 'gemini', 'openai', 'anthropic', 'groq', 'xai'];
   for (const prov of defaultOrder) {
     const envKey = getEnvApiKeyForProvider(prov);
@@ -1230,7 +1322,7 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
     }
   }
 
-  // Healthy providers are tried first; briefly RPM-limited providers stay available as last-resort in the same list
+  // Healthy providers (including active Online winner first) run before any recently-errored fallback
   const available = [...healthy, ...deprioritized];
   return { available, inCooldownCount, hardQuotaCooldownCount, totalConfiguredCount };
 }
@@ -1265,23 +1357,31 @@ export function upsertAiProviderConfig(input: {
   const idx = cleanId ? list.findIndex((p) => p.id === cleanId) : -1;
 
   let targetId = cleanId;
+  let nextActiveOnlineId = cur.activeOnlineProviderId;
   if (idx >= 0) {
     const prev = list[idx];
     const nextEncrypted = cleanKey ? encryptAiApiKey(cleanKey) : prev.encryptedKey;
     const nextMasked = cleanKey ? maskApiKey(cleanKey) : prev.maskedKey;
     const modelChanged = typeof input.model === 'string' && cleanModel !== prev.model;
     const nextBaseUrl = hasBaseUrlInput ? cleanBaseUrl : prev.baseUrl || '';
+    const baseUrlChanged = hasBaseUrlInput && cleanBaseUrl !== (prev.baseUrl || '');
+    const nextEnabled = typeof input.enabled === 'boolean' ? input.enabled : prev.enabled;
+    const clearErr = Boolean(cleanKey || input.enabled === true || modelChanged || baseUrlChanged);
+    if (!nextEnabled && nextActiveOnlineId === prev.id) {
+      nextActiveOnlineId = null;
+    }
     list[idx] = {
       ...prev,
       provider: providerKind,
       label: typeof input.label === 'string' ? cleanLabel : prev.label,
       model: typeof input.model === 'string' ? cleanModel : prev.model,
       ...(nextBaseUrl ? { baseUrl: nextBaseUrl } : { baseUrl: undefined }),
-      enabled: typeof input.enabled === 'boolean' ? input.enabled : prev.enabled,
+      enabled: nextEnabled,
       encryptedKey: nextEncrypted,
       maskedKey: nextMasked,
-      quotaCooldownUntil: cleanKey || input.enabled === true || modelChanged ? null : prev.quotaCooldownUntil,
-      lastError: cleanKey || input.enabled === true || modelChanged ? null : prev.lastError,
+      quotaCooldownUntil: clearErr ? null : prev.quotaCooldownUntil,
+      lastError: clearErr ? null : prev.lastError,
+      lastErrorAt: clearErr ? null : prev.lastErrorAt || null,
       updatedAt: nowIso
     };
   } else {
@@ -1302,6 +1402,7 @@ export function upsertAiProviderConfig(input: {
       maskedKey: cleanKey ? maskApiKey(cleanKey) : '',
       quotaCooldownUntil: null,
       lastError: null,
+      lastErrorAt: null,
       lastSuccessAt: null,
       updatedAt: nowIso
     });
@@ -1317,8 +1418,10 @@ export function upsertAiProviderConfig(input: {
   try {
     db.prepare(`DELETE FROM bot_settings WHERE setting_key = ?`).run(`ai_env_cd_${providerKind}`);
   } catch {}
+  const sortedProviders = sortProvidersByOperationalHealth(list, nextActiveOnlineId);
   const nextCfg = saveAiInboxConfig({
-    providers: list,
+    providers: sortedProviders,
+    activeOnlineProviderId: nextActiveOnlineId,
     allQuotaPausedUntil: null,
     allQuotaLastTriggeredAt: null
   });
@@ -1333,8 +1436,10 @@ export function deleteAiProviderConfig(id: string): { config: AiInboxConfig; del
   if (next.length === cur.providers.length) {
     return { config: cur, deleted: false };
   }
+  const nextActiveOnlineId = cur.activeOnlineProviderId === cleanId ? null : cur.activeOnlineProviderId;
   const config = saveAiInboxConfig({
-    providers: next,
+    providers: sortProvidersByOperationalHealth(next, nextActiveOnlineId),
+    activeOnlineProviderId: nextActiveOnlineId,
     allQuotaPausedUntil: null,
     allQuotaLastTriggeredAt: null
   });
@@ -1377,6 +1482,7 @@ export function setAiProviderAsPrimary(id: string): {
     enabled: true,
     quotaCooldownUntil: null,
     lastError: null,
+    lastErrorAt: null,
     updatedAt: new Date().toISOString()
   };
   list.unshift(promoted);
@@ -1386,8 +1492,10 @@ export function setAiProviderAsPrimary(id: string): {
     clearGroqModelCooldowns();
   }
   clearProviderRateLimitHints();
+  const sorted = sortProvidersByOperationalHealth(list, cleanId, cleanId);
   const config = saveAiInboxConfig({
-    providers: list.map((p, pIdx) => ({ ...p, priority: pIdx })),
+    providers: sorted,
+    activeOnlineProviderId: cleanId,
     allQuotaPausedUntil: null,
     allQuotaLastTriggeredAt: null
   });
@@ -1403,12 +1511,14 @@ export function clearAllAiCooldowns(): AiInboxConfig {
   try {
     db.prepare(`DELETE FROM bot_settings WHERE setting_key LIKE 'ai_env_cd_%'`).run();
   } catch {}
+  const cleaned = cur.providers.map((p) => ({
+    ...p,
+    quotaCooldownUntil: null,
+    lastError: null,
+    lastErrorAt: null
+  }));
   return saveAiInboxConfig({
-    providers: cur.providers.map((p) => ({
-      ...p,
-      quotaCooldownUntil: null,
-      lastError: null
-    })),
+    providers: sortProvidersByOperationalHealth(cleaned, cur.activeOnlineProviderId),
     allQuotaPausedUntil: null,
     allQuotaLastTriggeredAt: null
   });
@@ -1423,6 +1533,7 @@ export function markAiProviderExecutionResult(
     isRateLimit?: boolean;
     isAuth?: boolean;
     isQuota?: boolean;
+    isToolValidationError?: boolean;
     cooldownMs?: number;
     errorSummary?: string;
   }
@@ -1430,8 +1541,12 @@ export function markAiProviderExecutionResult(
   const nowIso = new Date().toISOString();
   if (result.ok) {
     providerRateLimitHints.delete(credId);
-  } else if (result.isRateLimit && !result.isHardQuota) {
-    markProviderRateLimitHint(credId, result.cooldownMs || 12_000);
+  } else {
+    // Immediately deprioritize ANY failing entry so subsequent calls try healthy providers first
+    const hintMs = result.isRateLimit
+      ? result.cooldownMs || 15_000
+      : Math.max(result.cooldownMs || 0, 45_000);
+    markProviderRateLimitHint(credId, hintMs);
   }
 
   if (credId.startsWith('env:')) {
@@ -1440,17 +1555,27 @@ export function markAiProviderExecutionResult(
       if (result.ok) {
         db.prepare(`DELETE FROM bot_settings WHERE setting_key = ?`).run(key);
         const cur = readAiInboxConfig();
-        if (cur.allQuotaPausedUntil) {
-          saveAiInboxConfig({ allQuotaPausedUntil: null, allQuotaLastTriggeredAt: null });
+        const sortedProviders = sortProvidersByOperationalHealth(cur.providers, credId);
+        saveAiInboxConfig({
+          providers: sortedProviders,
+          activeOnlineProviderId: credId,
+          allQuotaPausedUntil: null,
+          allQuotaLastTriggeredAt: null
+        });
+      } else {
+        const cur = readAiInboxConfig();
+        if (cur.activeOnlineProviderId === credId) {
+          saveAiInboxConfig({ activeOnlineProviderId: null });
         }
-      } else if (result.isHardQuota && result.cooldownMs && result.cooldownMs > 0) {
-        // ONLY persist env provider cooldown on true daily/billing hard quota exhaustion
-        const untilIso = new Date(Date.now() + result.cooldownMs).toISOString();
-        db.prepare(
-          `INSERT INTO bot_settings (setting_key, setting_value, category, updated_at)
-           VALUES (?, ?, 'ai_cooldown', datetime('now'))
-           ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = datetime('now')`
-        ).run(key, untilIso);
+        if (result.isHardQuota && result.cooldownMs && result.cooldownMs > 0) {
+          // ONLY persist env provider cooldown on true daily/billing hard quota exhaustion
+          const untilIso = new Date(Date.now() + result.cooldownMs).toISOString();
+          db.prepare(
+            `INSERT INTO bot_settings (setting_key, setting_value, category, updated_at)
+             VALUES (?, ?, 'ai_cooldown', datetime('now'))
+             ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = datetime('now')`
+          ).run(key, untilIso);
+        }
       }
     } catch {}
     return;
@@ -1466,9 +1591,17 @@ export function markAiProviderExecutionResult(
       ...existing,
       quotaCooldownUntil: null,
       lastError: null,
-      lastSuccessAt: nowIso
+      lastErrorAt: null,
+      lastSuccessAt: nowIso,
+      updatedAt: nowIso
     };
-    saveAiInboxConfig({ providers: list, allQuotaPausedUntil: null, allQuotaLastTriggeredAt: null });
+    const sorted = sortProvidersByOperationalHealth(list, credId, credId);
+    saveAiInboxConfig({
+      providers: sorted,
+      activeOnlineProviderId: credId,
+      allQuotaPausedUntil: null,
+      allQuotaLastTriggeredAt: null
+    });
   } else {
     // ONLY persist quotaCooldownUntil on true hard quota (or explicit auth error) — NEVER on brief RPM rate limits or transient errors
     const shouldPersistCooldown =
@@ -1480,9 +1613,18 @@ export function markAiProviderExecutionResult(
     list[idx] = {
       ...existing,
       quotaCooldownUntil: untilIso,
-      lastError: result.errorSummary ? String(result.errorSummary).slice(0, 160) : existing.lastError
+      lastError: result.errorSummary
+        ? String(result.errorSummary).slice(0, 160)
+        : existing.lastError || 'Provider failed',
+      lastErrorAt: nowIso,
+      updatedAt: nowIso
     };
-    saveAiInboxConfig({ providers: list });
+    const nextActiveOnlineId = cur.activeOnlineProviderId === credId ? null : cur.activeOnlineProviderId;
+    const sorted = sortProvidersByOperationalHealth(list, nextActiveOnlineId);
+    saveAiInboxConfig({
+      providers: sorted,
+      activeOnlineProviderId: nextActiveOnlineId
+    });
   }
 }
 
@@ -1706,6 +1848,56 @@ function initializeMainDbSchema(targetDb: InstanceType<typeof DatabaseSync>): vo
     CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_activity_logs_action_type ON activity_logs(action_type, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_activity_logs_target ON activity_logs(target_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS polls (
+      id TEXT PRIMARY KEY,
+      creator_id INTEGER NOT NULL,
+      channel_id TEXT NOT NULL,
+      channel_title TEXT NOT NULL DEFAULT '',
+      channel_username TEXT,
+      channel_message_id INTEGER NOT NULL,
+      media_type TEXT NOT NULL DEFAULT 'none',
+      media_file_id TEXT,
+      raw_text TEXT NOT NULL DEFAULT '',
+      raw_entities_json TEXT NOT NULL DEFAULT '[]',
+      rendered_text TEXT NOT NULL DEFAULT '',
+      rendered_entities_json TEXT NOT NULL DEFAULT '[]',
+      buttons_json TEXT NOT NULL DEFAULT '[]',
+      text_style TEXT NOT NULL DEFAULT 'none',
+      status TEXT NOT NULL DEFAULT 'published',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_polls_creator ON polls(creator_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS poll_votes (
+      poll_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      button_index INTEGER NOT NULL,
+      voted_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (poll_id, user_id),
+      FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_poll_votes_poll_btn ON poll_votes(poll_id, button_index);
+
+    CREATE TABLE IF NOT EXISTS poll_drafts (
+      user_id INTEGER PRIMARY KEY,
+      step TEXT NOT NULL DEFAULT 'idle',
+      media_type TEXT NOT NULL DEFAULT 'none',
+      media_file_id TEXT,
+      raw_text TEXT NOT NULL DEFAULT '',
+      raw_entities_json TEXT NOT NULL DEFAULT '[]',
+      rendered_text TEXT NOT NULL DEFAULT '',
+      rendered_entities_json TEXT NOT NULL DEFAULT '[]',
+      buttons_json TEXT NOT NULL DEFAULT '[]',
+      text_style TEXT NOT NULL DEFAULT 'none',
+      pending_btn_json TEXT NOT NULL DEFAULT '{}',
+      panel_chat_id INTEGER,
+      panel_message_id INTEGER,
+      panel_is_media INTEGER NOT NULL DEFAULT 0,
+      preview_message_id INTEGER,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
 
   for (const col of [
@@ -1720,7 +1912,10 @@ function initializeMainDbSchema(targetDb: InstanceType<typeof DatabaseSync>): vo
     "ALTER TABLE post_drafts ADD COLUMN custom_buttons_json TEXT NOT NULL DEFAULT '[]'",
     "ALTER TABLE post_drafts ADD COLUMN btn_draft_json TEXT NOT NULL DEFAULT '{}'",
     'ALTER TABLE bot_users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0',
-    'ALTER TABLE bot_users ADD COLUMN uses INTEGER NOT NULL DEFAULT 0'
+    'ALTER TABLE bot_users ADD COLUMN uses INTEGER NOT NULL DEFAULT 0',
+    "ALTER TABLE polls ADD COLUMN text_style TEXT NOT NULL DEFAULT 'none'",
+    "ALTER TABLE poll_drafts ADD COLUMN text_style TEXT NOT NULL DEFAULT 'none'",
+    "ALTER TABLE poll_drafts ADD COLUMN pending_btn_json TEXT NOT NULL DEFAULT '{}'"
   ]) {
     try {
       targetDb.exec(col);
@@ -1742,6 +1937,9 @@ interface SalvagedTables {
   user_targets: any[];
   bot_message_templates: any[];
   bot_button_templates: any[];
+  polls: any[];
+  poll_votes: any[];
+  poll_drafts: any[];
 }
 
 function salvageIntactTables(sourceDb: InstanceType<typeof DatabaseSync> | null): SalvagedTables {
@@ -1756,7 +1954,10 @@ function salvageIntactTables(sourceDb: InstanceType<typeof DatabaseSync> | null)
     bot_settings: [],
     user_targets: [],
     bot_message_templates: [],
-    bot_button_templates: []
+    bot_button_templates: [],
+    polls: [],
+    poll_votes: [],
+    poll_drafts: []
   };
   if (!sourceDb) return out;
   const readAll = (sql: string): any[] => {
@@ -1777,6 +1978,13 @@ function salvageIntactTables(sourceDb: InstanceType<typeof DatabaseSync> | null)
   out.user_targets = readAll(`SELECT user_id, chat_id, chat_type, title, username, created_at FROM user_targets`);
   out.bot_message_templates = readAll(`SELECT template_key, label, category, text, default_text, variables_json, updated_at FROM bot_message_templates`);
   out.bot_button_templates = readAll(`SELECT button_key, kind, group_name, label, emoji, style, default_label, default_emoji, default_style, updated_at FROM bot_button_templates`);
+  out.polls = readAll(
+    `SELECT id, creator_id, channel_id, channel_title, channel_username, channel_message_id, media_type, media_file_id, raw_text, raw_entities_json, rendered_text, rendered_entities_json, buttons_json, text_style, status, created_at, updated_at FROM polls`
+  );
+  out.poll_votes = readAll(`SELECT poll_id, user_id, button_index, voted_at FROM poll_votes`);
+  out.poll_drafts = readAll(
+    `SELECT user_id, step, media_type, media_file_id, raw_text, raw_entities_json, rendered_text, rendered_entities_json, buttons_json, text_style, pending_btn_json, panel_chat_id, panel_message_id, panel_is_media, preview_message_id, updated_at FROM poll_drafts`
+  );
   return out;
 }
 
@@ -1847,6 +2055,56 @@ function restoreSalvagedTables(targetDb: InstanceType<typeof DatabaseSync>, salv
     salvaged.bot_button_templates,
     `INSERT OR REPLACE INTO bot_button_templates (button_key, kind, group_name, label, emoji, style, default_label, default_emoji, default_style, updated_at) VALUES (?, ?, ?, ?, COALESCE(?, ''), COALESCE(?, 'primary'), ?, COALESCE(?, ''), COALESCE(?, 'primary'), COALESCE(?, datetime('now')))`,
     (r) => [r.button_key, r.kind, r.group_name, r.label, r.emoji, r.style, r.default_label, r.default_emoji, r.default_style, r.updated_at]
+  );
+  safeInsert(
+    salvaged.polls,
+    `INSERT OR IGNORE INTO polls (id, creator_id, channel_id, channel_title, channel_username, channel_message_id, media_type, media_file_id, raw_text, raw_entities_json, rendered_text, rendered_entities_json, buttons_json, text_style, status, created_at, updated_at) VALUES (?, ?, ?, COALESCE(?, ''), ?, ?, COALESCE(?, 'none'), ?, COALESCE(?, ''), COALESCE(?, '[]'), COALESCE(?, ''), COALESCE(?, '[]'), COALESCE(?, '[]'), COALESCE(?, 'none'), COALESCE(?, 'published'), COALESCE(?, datetime('now')), COALESCE(?, datetime('now')))`,
+    (r) => [
+      r.id,
+      r.creator_id,
+      r.channel_id,
+      r.channel_title,
+      r.channel_username ?? null,
+      r.channel_message_id,
+      r.media_type,
+      r.media_file_id ?? null,
+      r.raw_text,
+      r.raw_entities_json,
+      r.rendered_text,
+      r.rendered_entities_json,
+      r.buttons_json,
+      r.text_style ?? 'none',
+      r.status,
+      r.created_at,
+      r.updated_at
+    ]
+  );
+  safeInsert(
+    salvaged.poll_votes,
+    `INSERT OR IGNORE INTO poll_votes (poll_id, user_id, button_index, voted_at) VALUES (?, ?, ?, COALESCE(?, datetime('now')))`,
+    (r) => [r.poll_id, r.user_id, r.button_index, r.voted_at]
+  );
+  safeInsert(
+    salvaged.poll_drafts,
+    `INSERT OR REPLACE INTO poll_drafts (user_id, step, media_type, media_file_id, raw_text, raw_entities_json, rendered_text, rendered_entities_json, buttons_json, text_style, pending_btn_json, panel_chat_id, panel_message_id, panel_is_media, preview_message_id, updated_at) VALUES (?, COALESCE(?, 'idle'), COALESCE(?, 'none'), ?, COALESCE(?, ''), COALESCE(?, '[]'), COALESCE(?, ''), COALESCE(?, '[]'), COALESCE(?, '[]'), COALESCE(?, 'none'), COALESCE(?, '{}'), ?, ?, COALESCE(?, 0), ?, COALESCE(?, datetime('now')))`,
+    (r) => [
+      r.user_id,
+      r.step,
+      r.media_type,
+      r.media_file_id ?? null,
+      r.raw_text,
+      r.raw_entities_json,
+      r.rendered_text,
+      r.rendered_entities_json,
+      r.buttons_json,
+      r.text_style ?? 'none',
+      r.pending_btn_json ?? '{}',
+      r.panel_chat_id ?? null,
+      r.panel_message_id ?? null,
+      r.panel_is_media,
+      r.preview_message_id ?? null,
+      r.updated_at
+    ]
   );
 }
 
@@ -2636,5 +2894,494 @@ export function searchActivityLogs(params: {
 
 // Run initial cleanup on startup
 pruneExpiredActivityLogs(true);
+
+// ==========================================
+// PERSISTENT POLL POSTS & LIVE VOTES
+// ==========================================
+
+export type PollTextStyle = 'none' | 'bold' | 'italic' | 'mono';
+export type PollButtonStyle = 'primary' | 'danger' | 'success' | 'default';
+
+export function normalizePollTextStyle(val: unknown): PollTextStyle {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'bold' || s === 'italic' || s === 'mono') return s;
+  return 'none';
+}
+
+export function normalizePollButtonStyle(val: unknown): PollButtonStyle {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'primary' || s === 'danger' || s === 'success' || s === 'default') return s;
+  return 'primary';
+}
+
+export interface PollButtonDef {
+  emoji: string;
+  label: string;
+  style?: PollButtonStyle;
+}
+
+export interface PollPendingButtonDraft {
+  emoji?: string;
+  label?: string;
+  style?: PollButtonStyle;
+}
+
+export interface PollDraftRecord {
+  user_id: number;
+  step: string;
+  media_type: string;
+  media_file_id: string | null;
+  raw_text: string;
+  raw_entities: any[];
+  rendered_text: string;
+  rendered_entities: any[];
+  buttons: PollButtonDef[];
+  text_style: PollTextStyle;
+  pending_btn: PollPendingButtonDraft | null;
+  panel_chat_id: number | null;
+  panel_message_id: number | null;
+  panel_is_media: number;
+  preview_message_id: number | null;
+  updated_at: string;
+}
+
+export interface PollRecord {
+  id: string;
+  creatorId: number;
+  channelId: string;
+  channelTitle: string;
+  channelUsername: string | null;
+  channelMessageId: number;
+  mediaType: string;
+  mediaFileId: string | null;
+  rawText: string;
+  rawEntities: any[];
+  renderedText: string;
+  renderedEntities: any[];
+  buttons: PollButtonDef[];
+  textStyle: PollTextStyle;
+  counts: number[];
+  totalVotes: number;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function safeParseJsonArray<T = any>(raw: unknown, fallback: T[] = []): T[] {
+  try {
+    const parsed = JSON.parse(String(raw || '[]'));
+    return Array.isArray(parsed) ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeParsePendingBtn(raw: unknown): PollPendingButtonDraft | null {
+  try {
+    const parsed = JSON.parse(String(raw || '{}'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const label = String((parsed as any).label || '').trim();
+    const emoji = String((parsed as any).emoji || '').trim();
+    if (!label && !emoji) return null;
+    return {
+      emoji: emoji || undefined,
+      label: label ? label.slice(0, 64) : undefined,
+      style: (parsed as any).style ? normalizePollButtonStyle((parsed as any).style) : undefined
+    };
+  } catch {
+    return null;
+  }
+}
+
+function normalizePollButtonsArray(raw: unknown): PollButtonDef[] {
+  const arr = safeParseJsonArray<any>(typeof raw === 'string' ? raw : JSON.stringify(raw || []));
+  return arr
+    .filter((b) => b && typeof b === 'object' && String(b.label || '').trim())
+    .map((b) => ({
+      emoji: String(b.emoji || '📊').trim() || '📊',
+      label: String(b.label || '').trim().slice(0, 64),
+      style: normalizePollButtonStyle(b.style)
+    }));
+}
+
+export function getOrCreatePollDraft(userId: number): PollDraftRecord {
+  const uid = Number(userId);
+  let row = db.prepare(`SELECT * FROM poll_drafts WHERE user_id = ?`).get(uid) as any;
+  if (!row) {
+    db.prepare(`INSERT INTO poll_drafts (user_id) VALUES (?)`).run(uid);
+    row = db.prepare(`SELECT * FROM poll_drafts WHERE user_id = ?`).get(uid) as any;
+  }
+  return {
+    user_id: Number(row.user_id),
+    step: String(row.step || 'idle'),
+    media_type: String(row.media_type || 'none'),
+    media_file_id: row.media_file_id ? String(row.media_file_id) : null,
+    raw_text: String(row.raw_text || ''),
+    raw_entities: safeParseJsonArray(row.raw_entities_json),
+    rendered_text: String(row.rendered_text || ''),
+    rendered_entities: safeParseJsonArray(row.rendered_entities_json),
+    buttons: normalizePollButtonsArray(row.buttons_json),
+    text_style: normalizePollTextStyle(row.text_style),
+    pending_btn: safeParsePendingBtn(row.pending_btn_json),
+    panel_chat_id: row.panel_chat_id != null ? Number(row.panel_chat_id) : null,
+    panel_message_id: row.panel_message_id != null ? Number(row.panel_message_id) : null,
+    panel_is_media: Number(row.panel_is_media || 0),
+    preview_message_id: row.preview_message_id != null ? Number(row.preview_message_id) : null,
+    updated_at: String(row.updated_at || '')
+  };
+}
+
+export function savePollDraft(
+  userId: number,
+  patch: Partial<{
+    step: string;
+    media_type: string;
+    media_file_id: string | null;
+    raw_text: string;
+    raw_entities: any[];
+    rendered_text: string;
+    rendered_entities: any[];
+    buttons: PollButtonDef[];
+    text_style: PollTextStyle;
+    pending_btn: PollPendingButtonDraft | null;
+    panel_chat_id: number | null;
+    panel_message_id: number | null;
+    panel_is_media: number;
+    preview_message_id: number | null;
+  }>
+): PollDraftRecord {
+  const cur = getOrCreatePollDraft(userId);
+  const next: PollDraftRecord = {
+    ...cur,
+    ...patch,
+    text_style: patch.text_style !== undefined ? normalizePollTextStyle(patch.text_style) : cur.text_style,
+    pending_btn: patch.pending_btn !== undefined ? patch.pending_btn : cur.pending_btn,
+    user_id: Number(userId)
+  };
+  db.prepare(
+    `UPDATE poll_drafts
+     SET step = ?,
+         media_type = ?,
+         media_file_id = ?,
+         raw_text = ?,
+         raw_entities_json = ?,
+         rendered_text = ?,
+         rendered_entities_json = ?,
+         buttons_json = ?,
+         text_style = ?,
+         pending_btn_json = ?,
+         panel_chat_id = ?,
+         panel_message_id = ?,
+         panel_is_media = ?,
+         preview_message_id = ?,
+         updated_at = datetime('now')
+     WHERE user_id = ?`
+  ).run(
+    String(next.step || 'idle'),
+    String(next.media_type || 'none'),
+    next.media_file_id ?? null,
+    String(next.raw_text || ''),
+    JSON.stringify(Array.isArray(next.raw_entities) ? next.raw_entities : []),
+    String(next.rendered_text || ''),
+    JSON.stringify(Array.isArray(next.rendered_entities) ? next.rendered_entities : []),
+    JSON.stringify(Array.isArray(next.buttons) ? next.buttons : []),
+    normalizePollTextStyle(next.text_style),
+    JSON.stringify(next.pending_btn && typeof next.pending_btn === 'object' ? next.pending_btn : {}),
+    next.panel_chat_id ?? null,
+    next.panel_message_id ?? null,
+    Number(next.panel_is_media || 0),
+    next.preview_message_id ?? null,
+    Number(userId)
+  );
+  return getOrCreatePollDraft(userId);
+}
+
+export function resetPollDraft(userId: number): PollDraftRecord {
+  return savePollDraft(userId, {
+    step: 'idle',
+    media_type: 'none',
+    media_file_id: null,
+    raw_text: '',
+    raw_entities: [],
+    rendered_text: '',
+    rendered_entities: [],
+    buttons: [],
+    text_style: 'none',
+    pending_btn: null,
+    panel_message_id: null,
+    panel_is_media: 0,
+    preview_message_id: null
+  });
+}
+
+export function getPollVoteCounts(pollId: string, buttonCount: number): number[] {
+  const len = Math.max(0, Number(buttonCount) || 0);
+  const counts = new Array<number>(len).fill(0);
+  if (!pollId || len === 0) return counts;
+  const rows = db
+    .prepare(
+      `SELECT button_index, COUNT(*) AS cnt
+       FROM poll_votes
+       WHERE poll_id = ?
+       GROUP BY button_index`
+    )
+    .all(String(pollId)) as Array<{ button_index: number; cnt: number }>;
+  for (const r of rows) {
+    const idx = Number(r.button_index);
+    if (Number.isInteger(idx) && idx >= 0 && idx < len) {
+      counts[idx] = Number(r.cnt || 0);
+    }
+  }
+  return counts;
+}
+
+function mapPollRow(row: any): PollRecord {
+  const buttons = normalizePollButtonsArray(row.buttons_json);
+  const id = String(row.id);
+  const counts = getPollVoteCounts(id, buttons.length);
+  const totalVotes = counts.reduce((acc, n) => acc + n, 0);
+  return {
+    id,
+    creatorId: Number(row.creator_id),
+    channelId: String(row.channel_id || ''),
+    channelTitle: String(row.channel_title || row.channel_id || ''),
+    channelUsername: row.channel_username ? String(row.channel_username) : null,
+    channelMessageId: Number(row.channel_message_id || 0),
+    mediaType: String(row.media_type || 'none'),
+    mediaFileId: row.media_file_id ? String(row.media_file_id) : null,
+    rawText: String(row.raw_text || ''),
+    rawEntities: safeParseJsonArray(row.raw_entities_json),
+    renderedText: String(row.rendered_text || ''),
+    renderedEntities: safeParseJsonArray(row.rendered_entities_json),
+    buttons,
+    textStyle: normalizePollTextStyle(row.text_style),
+    counts,
+    totalVotes,
+    status: String(row.status || 'published'),
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || '')
+  };
+}
+
+export function createPublishedPoll(input: {
+  id?: string;
+  creatorId: number;
+  channelId: string;
+  channelTitle: string;
+  channelUsername?: string | null;
+  channelMessageId: number;
+  mediaType?: string;
+  mediaFileId?: string | null;
+  rawText?: string;
+  rawEntities?: any[];
+  renderedText?: string;
+  renderedEntities?: any[];
+  buttons: PollButtonDef[];
+  textStyle?: PollTextStyle;
+}): PollRecord {
+  const pollId = String(input.id || crypto.randomBytes(6).toString('hex')).trim();
+  const cleanButtons = (Array.isArray(input.buttons) ? input.buttons : [])
+    .filter((b) => b && String(b.label || '').trim())
+    .map((b) => ({
+      emoji: String(b.emoji || '📊').trim() || '📊',
+      label: String(b.label || '').trim().slice(0, 64),
+      style: normalizePollButtonStyle(b.style)
+    }));
+  const cleanStyle = normalizePollTextStyle(input.textStyle);
+
+  db.prepare(
+    `INSERT INTO polls (
+      id, creator_id, channel_id, channel_title, channel_username, channel_message_id,
+      media_type, media_file_id, raw_text, raw_entities_json, rendered_text, rendered_entities_json,
+      buttons_json, text_style, status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', datetime('now'), datetime('now'))`
+  ).run(
+    pollId,
+    Number(input.creatorId),
+    String(input.channelId),
+    String(input.channelTitle || input.channelId),
+    input.channelUsername ?? null,
+    Number(input.channelMessageId),
+    String(input.mediaType || 'none'),
+    input.mediaFileId ?? null,
+    String(input.rawText || ''),
+    JSON.stringify(Array.isArray(input.rawEntities) ? input.rawEntities : []),
+    String(input.renderedText || input.rawText || ''),
+    JSON.stringify(Array.isArray(input.renderedEntities) ? input.renderedEntities : []),
+    JSON.stringify(cleanButtons),
+    cleanStyle
+  );
+  return getPollById(pollId)!;
+}
+
+export function updatePollChannelMessageId(pollId: string, channelMessageId: number): PollRecord | null {
+  db.prepare(`UPDATE polls SET channel_message_id = ?, updated_at = datetime('now') WHERE id = ?`).run(
+    Number(channelMessageId),
+    String(pollId)
+  );
+  return getPollById(pollId);
+}
+
+export function getPollById(pollId: string): PollRecord | null {
+  const cleanId = String(pollId || '').trim();
+  if (!cleanId) return null;
+  const row = db.prepare(`SELECT * FROM polls WHERE id = ?`).get(cleanId);
+  return row ? mapPollRow(row) : null;
+}
+
+export function listPollsByCreator(creatorId: number, limit = 50): PollRecord[] {
+  const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+  const rows = db
+    .prepare(
+      `SELECT * FROM polls
+       WHERE creator_id = ?
+       ORDER BY datetime(created_at) DESC, rowid DESC
+       LIMIT ?`
+    )
+    .all(Number(creatorId), safeLimit) as any[];
+  return rows.map(mapPollRow);
+}
+
+export function listAllPolls(limit = 50, creatorId?: number): PollRecord[] {
+  const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+  const rows =
+    creatorId != null && Number.isFinite(Number(creatorId))
+      ? (db
+          .prepare(
+            `SELECT * FROM polls
+             WHERE creator_id = ?
+             ORDER BY datetime(created_at) DESC, rowid DESC
+             LIMIT ?`
+          )
+          .all(Number(creatorId), safeLimit) as any[])
+      : (db
+          .prepare(
+            `SELECT * FROM polls
+             ORDER BY datetime(created_at) DESC, rowid DESC
+             LIMIT ?`
+          )
+          .all(safeLimit) as any[]);
+  return rows.map(mapPollRow);
+}
+
+export function deletePollById(pollId: string, requiredCreatorId?: number): PollRecord | null {
+  const existing = getPollById(pollId);
+  if (!existing) return null;
+  if (requiredCreatorId != null && Number(existing.creatorId) !== Number(requiredCreatorId)) {
+    return null;
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`DELETE FROM poll_votes WHERE poll_id = ?`).run(existing.id);
+    db.prepare(`DELETE FROM polls WHERE id = ?`).run(existing.id);
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {}
+    throw err;
+  }
+  return existing;
+}
+
+export interface PollVoteOutcome {
+  ok: boolean;
+  action: 'added' | 'switched' | 'removed' | 'not_found' | 'invalid_option';
+  poll: PollRecord | null;
+  counts: number[];
+  totalVotes: number;
+  selectedButtonIndex: number | null;
+}
+
+export function togglePollVote(pollId: string, userId: number, buttonIndex: number): PollVoteOutcome {
+  const cleanId = String(pollId || '').trim();
+  const uid = Number(userId);
+  const idx = Number(buttonIndex);
+
+  if (!cleanId || !Number.isFinite(uid) || uid <= 0 || !Number.isInteger(idx) || idx < 0) {
+    return {
+      ok: false,
+      action: 'invalid_option',
+      poll: null,
+      counts: [],
+      totalVotes: 0,
+      selectedButtonIndex: null
+    };
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = db.prepare(`SELECT * FROM polls WHERE id = ?`).get(cleanId) as any;
+    if (!row) {
+      db.exec('COMMIT');
+      return {
+        ok: false,
+        action: 'not_found',
+        poll: null,
+        counts: [],
+        totalVotes: 0,
+        selectedButtonIndex: null
+      };
+    }
+
+    const buttons = normalizePollButtonsArray(row.buttons_json);
+    if (idx >= buttons.length) {
+      db.exec('COMMIT');
+      const counts = getPollVoteCounts(cleanId, buttons.length);
+      return {
+        ok: false,
+        action: 'invalid_option',
+        poll: mapPollRow(row),
+        counts,
+        totalVotes: counts.reduce((a, b) => a + b, 0),
+        selectedButtonIndex: null
+      };
+    }
+
+    const existingVote = db
+      .prepare(`SELECT button_index FROM poll_votes WHERE poll_id = ? AND user_id = ?`)
+      .get(cleanId, uid) as { button_index: number } | undefined;
+
+    let action: 'added' | 'switched' | 'removed' = 'added';
+    let selectedButtonIndex: number | null = idx;
+
+    if (!existingVote) {
+      db.prepare(
+        `INSERT INTO poll_votes (poll_id, user_id, button_index, voted_at) VALUES (?, ?, ?, datetime('now'))`
+      ).run(cleanId, uid, idx);
+      action = 'added';
+      selectedButtonIndex = idx;
+    } else if (Number(existingVote.button_index) === idx) {
+      db.prepare(`DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?`).run(cleanId, uid);
+      action = 'removed';
+      selectedButtonIndex = null;
+    } else {
+      db.prepare(
+        `UPDATE poll_votes SET button_index = ?, voted_at = datetime('now') WHERE poll_id = ? AND user_id = ?`
+      ).run(idx, cleanId, uid);
+      action = 'switched';
+      selectedButtonIndex = idx;
+    }
+
+    db.prepare(`UPDATE polls SET updated_at = datetime('now') WHERE id = ?`).run(cleanId);
+    db.exec('COMMIT');
+
+    const updatedPoll = getPollById(cleanId)!;
+    return {
+      ok: true,
+      action,
+      poll: updatedPoll,
+      counts: updatedPoll.counts,
+      totalVotes: updatedPoll.totalVotes,
+      selectedButtonIndex
+    };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {}
+    throw err;
+  }
+}
+
 
 

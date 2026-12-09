@@ -2,12 +2,14 @@ import { GoogleGenAI, ThinkingLevel, type FunctionDeclaration } from '@google/ge
 import {
   getDefaultModelForProvider,
   getOrderedActiveAiCredentials,
+  getSafeAiProviders,
   GROQ_AUDIO_TRANSCRIPTION_ENDPOINT,
   GROQ_CHAT_ENDPOINT,
   logActivityEvent,
   markAiProviderExecutionResult,
   markGroqModelCooldown,
   markXkiroModelCooldown,
+  readAiInboxConfig,
   resolveGroqModelChain,
   resolveXkiroModelChain,
   setAllAiQuotaPaused,
@@ -92,7 +94,11 @@ export function describeAiToolAction(toolName?: string): string {
     case 'list_ai_instructions':
     case 'get_ap_config':
     case 'get_post_draft':
+    case 'list_polls':
+    case 'get_poll_details':
       return 'Reading bot data';
+    case 'delete_poll':
+      return 'Deleting poll';
     case 'update_ap_config':
     case 'set_ap_config':
     case 'clear_ap_config':
@@ -1423,6 +1429,12 @@ function recordAllQuotaPausedAudit(mode: 'inbox' | 'agent') {
   }
 }
 
+function createEmptyResponseError(label: string): Error {
+  const err: any = new Error(`${label} returned an empty response`);
+  err.status = 502;
+  return err;
+}
+
 export async function runMultiProviderInboxReply(params: {
   senderName: string;
   messageText: string;
@@ -1536,7 +1548,7 @@ export async function runMultiProviderInboxReply(params: {
             providerUsed: `${cred.label}`
           };
         }
-        continue;
+        throw createEmptyResponseError(cred.label);
       }
 
       if (cred.provider === 'xkiro') {
@@ -1606,6 +1618,7 @@ export async function runMultiProviderInboxReply(params: {
                 providerUsed: `${cred.label} (${modelName})`
               };
             }
+            throw createEmptyResponseError(modelName);
           } catch (mErr: any) {
             xkiroLastErr = mErr;
             const mCls = classifyAiApiError(mErr, mErr?.status);
@@ -1626,7 +1639,10 @@ export async function runMultiProviderInboxReply(params: {
           }
           throw xkiroLastErr;
         }
-        continue;
+        if (hasAudio && !cleanMsg) {
+          continue;
+        }
+        throw createEmptyResponseError(cred.label);
       }
 
       if (cred.provider === 'groq') {
@@ -1685,6 +1701,7 @@ export async function runMultiProviderInboxReply(params: {
                 providerUsed: `${cred.label} (${modelName})`
               };
             }
+            throw createEmptyResponseError(modelName);
           } catch (mErr: any) {
             groqLastErr = mErr;
             const mCls = classifyAiApiError(mErr, mErr?.status);
@@ -1704,7 +1721,7 @@ export async function runMultiProviderInboxReply(params: {
           }
           throw groqLastErr;
         }
-        continue;
+        throw createEmptyResponseError(cred.label);
       }
 
       // Non-Gemini provider (OpenAI, Anthropic, xAI)
@@ -1768,7 +1785,7 @@ export async function runMultiProviderInboxReply(params: {
             providerUsed: `${cred.label}`
           };
         }
-        continue;
+        throw createEmptyResponseError(cred.label);
       }
 
       if (cred.provider === 'anthropic') {
@@ -1795,6 +1812,7 @@ export async function runMultiProviderInboxReply(params: {
             providerUsed: `${cred.label}`
           };
         }
+        throw createEmptyResponseError(cred.label);
       }
     } catch (err: any) {
       const cls = classifyAiApiError(err, err?.status);
@@ -2007,7 +2025,8 @@ export async function runMultiProviderAgentTurn(params: {
     }
     const passCreds = available;
 
-    for (const cred of passCreds) {
+    for (let credIdx = 0; credIdx < passCreds.length; credIdx++) {
+      const cred = passCreds[credIdx];
       let toolsExecutedInThisAttempt = 0;
       try {
       if (cred.provider === 'xkiro') {
@@ -2128,6 +2147,9 @@ export async function runMultiProviderAgentTurn(params: {
               break;
             }
 
+            if (!String(finalReply || '').trim() && !exited) {
+              throw createEmptyResponseError(modelName);
+            }
             markAiProviderExecutionResult(cred.id, cred.provider, { ok: true });
             return {
               text: finalReply,
@@ -2160,7 +2182,10 @@ export async function runMultiProviderAgentTurn(params: {
           }
           throw xkiroLastErr;
         }
-        continue;
+        if (hasAudio && !cleanPrompt) {
+          continue;
+        }
+        throw createEmptyResponseError(cred.label);
       }
 
       if (cred.provider === 'gemini') {
@@ -2297,6 +2322,9 @@ export async function runMultiProviderAgentTurn(params: {
           break;
         }
 
+        if (!String(finalReply || '').trim() && !exited) {
+          throw createEmptyResponseError(cred.label);
+        }
         markAiProviderExecutionResult(cred.id, cred.provider, { ok: true });
         return {
           text: finalReply,
@@ -2415,6 +2443,9 @@ export async function runMultiProviderAgentTurn(params: {
               break;
             }
 
+            if (!String(finalReply || '').trim() && !exited) {
+              throw createEmptyResponseError(modelName);
+            }
             markAiProviderExecutionResult(cred.id, cred.provider, { ok: true });
             return {
               text: finalReply,
@@ -2447,7 +2478,7 @@ export async function runMultiProviderAgentTurn(params: {
           }
           throw groqLastErr;
         }
-        continue;
+        throw createEmptyResponseError(cred.label);
       }
 
       // Voice handling for non-Gemini providers
@@ -2561,6 +2592,9 @@ export async function runMultiProviderAgentTurn(params: {
           break;
         }
 
+        if (!String(finalReply || '').trim() && !exited) {
+          throw createEmptyResponseError(cred.label);
+        }
         markAiProviderExecutionResult(cred.id, cred.provider, { ok: true });
         return {
           text: finalReply,
@@ -2632,6 +2666,9 @@ export async function runMultiProviderAgentTurn(params: {
           break;
         }
 
+        if (!String(finalReply || '').trim() && !exited) {
+          throw createEmptyResponseError(cred.label);
+        }
         markAiProviderExecutionResult(cred.id, cred.provider, { ok: true });
         return {
           text: finalReply,
@@ -2651,13 +2688,19 @@ export async function runMultiProviderAgentTurn(params: {
         isRateLimit: cls.isRateLimit,
         isAuth: cls.isAuth,
         isQuota: cls.isQuota,
+        isToolValidationError: cls.isToolValidationError,
         cooldownMs: cls.cooldownMs,
         errorSummary: cls.summary
       });
       if (pass === 0) {
         recordFailoverAudit(cred.label, cred.provider, cls.summary, 'agent');
       }
-      if (toolsExecutedInThisAttempt > 0 && !cls.isHardQuota && !cls.isRateLimit) {
+      if (
+        toolsExecutedInThisAttempt > 0 &&
+        !cls.isHardQuota &&
+        !cls.isRateLimit &&
+        credIdx >= passCreds.length - 1
+      ) {
         return {
           text: '⚠️ টুল চালানোর পর AI রেসপন্স সম্পূর্ণ হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
           exited: false,
@@ -2697,13 +2740,31 @@ export function buildProviderSafeStatusSummary(): {
   inCooldownCount: number;
   totalConfiguredCount: number;
   primaryLabel: string | null;
+  onlineProviderId: string | null;
+  isConfirmedOnline: boolean;
 } {
   const { available, inCooldownCount, totalConfiguredCount } = getOrderedActiveAiCredentials();
+  const cfg = readAiInboxConfig();
+  const safeProviders = getSafeAiProviders();
+  const onlinePanel = safeProviders.find((p) => p.liveStatus === 'online');
+  const onlineEnvCred =
+    !onlinePanel && cfg.activeOnlineProviderId?.startsWith('env:')
+      ? available.find((c) => c.id === cfg.activeOnlineProviderId)
+      : undefined;
+  const primaryLabel = onlinePanel
+    ? onlinePanel.label
+    : onlineEnvCred
+      ? onlineEnvCred.label
+      : available[0]
+        ? available[0].label
+        : null;
   return {
     hasAnyKey: totalConfiguredCount > 0,
     availableCount: available.length,
     inCooldownCount,
     totalConfiguredCount,
-    primaryLabel: available[0] ? available[0].label : null
+    primaryLabel,
+    onlineProviderId: onlinePanel?.id || onlineEnvCred?.id || null,
+    isConfirmedOnline: Boolean(onlinePanel || onlineEnvCred)
   };
 }
