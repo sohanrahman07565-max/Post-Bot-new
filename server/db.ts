@@ -2918,12 +2918,14 @@ export interface PollButtonDef {
   emoji: string;
   label: string;
   style?: PollButtonStyle;
+  icon_custom_emoji_id?: string | null;
 }
 
 export interface PollPendingButtonDraft {
   emoji?: string;
   label?: string;
   style?: PollButtonStyle;
+  icon_custom_emoji_id?: string | null;
 }
 
 export interface PollDraftRecord {
@@ -2982,11 +2984,15 @@ function safeParsePendingBtn(raw: unknown): PollPendingButtonDraft | null {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const label = String((parsed as any).label || '').trim();
     const emoji = String((parsed as any).emoji || '').trim();
+    const iconId = (parsed as any).icon_custom_emoji_id
+      ? String((parsed as any).icon_custom_emoji_id).trim()
+      : null;
     if (!label && !emoji) return null;
     return {
-      emoji: emoji || undefined,
+      emoji,
       label: label ? label.slice(0, 64) : undefined,
-      style: (parsed as any).style ? normalizePollButtonStyle((parsed as any).style) : undefined
+      style: (parsed as any).style ? normalizePollButtonStyle((parsed as any).style) : undefined,
+      icon_custom_emoji_id: iconId || null
     };
   } catch {
     return null;
@@ -2998,9 +3004,10 @@ function normalizePollButtonsArray(raw: unknown): PollButtonDef[] {
   return arr
     .filter((b) => b && typeof b === 'object' && String(b.label || '').trim())
     .map((b) => ({
-      emoji: String(b.emoji || '📊').trim() || '📊',
+      emoji: String(b.emoji || '').trim(),
       label: String(b.label || '').trim().slice(0, 64),
-      style: normalizePollButtonStyle(b.style)
+      style: normalizePollButtonStyle(b.style),
+      ...(b.icon_custom_emoji_id ? { icon_custom_emoji_id: String(b.icon_custom_emoji_id).trim() } : {})
     }));
 }
 

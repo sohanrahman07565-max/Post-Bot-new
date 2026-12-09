@@ -1658,7 +1658,7 @@ function buildMainKeyboard() {
         [myAccountBtn, addChannelBtn],
         [myChannelBtn, addGroupBtn],
         [videoDownloaderBtn, helpGuideBtn],
-        [createPostBtn, pollPostBtn]
+        [pollPostBtn, createPostBtn]
       ],
       resize_keyboard: true,
       is_persistent: false,
@@ -1780,27 +1780,15 @@ const POLL_KEYWORD_EMOJI_RULES: Array<{ pattern: RegExp; emoji: string }> = [
   { pattern: /\b(question|why|how|help|doubt|প্রশ্ন|কেন|কিভাবে)\b/i, emoji: '❓' }
 ];
 
-export function pickFittingPollButtonEmoji(label: string, existingButtons: PollButtonDef[] = []): string {
-  const clean = String(label || '').trim();
-  for (const rule of POLL_KEYWORD_EMOJI_RULES) {
-    if (rule.pattern.test(clean)) {
-      return rule.emoji;
-    }
-  }
-  const used = new Set(existingButtons.map((b) => String(b.emoji || '').trim()).filter(Boolean));
-  for (const candidate of POLL_FALLBACK_EMOJIS) {
-    if (!used.has(candidate)) {
-      return candidate;
-    }
-  }
-  return POLL_FALLBACK_EMOJIS[existingButtons.length % POLL_FALLBACK_EMOJIS.length] || '📊';
+export function pickFittingPollButtonEmoji(_label: string, _existingButtons: PollButtonDef[] = []): string {
+  return '';
 }
 
 export function formatPollButtonText(btn: PollButtonDef, count = 0): string {
-  const safeEmoji = String(btn?.emoji || '📊').trim() || '📊';
+  const safeEmoji = String(btn?.emoji || '').trim();
   const safeCount = Math.max(0, Number(count) || 0);
   const safeLabel = String(btn?.label || 'Option').trim() || 'Option';
-  return `${safeEmoji} ${safeCount} ${safeLabel}`;
+  return safeEmoji ? `${safeEmoji} ${safeCount} ${safeLabel}` : `${safeCount} ${safeLabel}`;
 }
 
 export function buildPollInlineKeyboard(
@@ -1818,7 +1806,10 @@ export function buildPollInlineKeyboard(
     if (btnStyle !== 'default') {
       item.style = btnStyle;
     }
-    return [item];
+    if (btn?.icon_custom_emoji_id) {
+      item.icon_custom_emoji_id = String(btn.icon_custom_emoji_id);
+    }
+    return [applyMappedEmojiToButton(item)];
   });
   return { inline_keyboard: rows };
 }
@@ -2092,16 +2083,8 @@ async function openPollEntryMenu(ctx: any, userId: number, forceNew = false) {
     inline_keyboard: attachCancelOnlyRow(
       [
         [
-          applyMappedEmojiToButton({
-            text: toDarkBold('📋 Your Polls'),
-            callback_data: 'poll:list',
-            style: 'primary'
-          }),
-          applyMappedEmojiToButton({
-            text: toDarkBold('➕ Create Poll'),
-            callback_data: 'poll:create',
-            style: 'success'
-          })
+          makeTemplateButton('inl_poll_your_polls', { callback_data: 'poll:list' }),
+          makeTemplateButton('inl_poll_create', { callback_data: 'poll:create' })
         ]
       ],
       'poll:cancel'
@@ -2279,60 +2262,36 @@ async function openPollStyleStep(
   pd = getOrCreatePollDraft(userId);
   const activeStyle = normalizePollTextStyle(pd.text_style);
 
+  const makePollStyleBtn = (tplKey: string, cb: string, isActive: boolean) => {
+    const tpl = getButtonTemplate(tplKey);
+    const combined = getButtonCombinedText(tplKey);
+    return applyMappedEmojiToButton({
+      text: toDarkBold(isActive ? `✅ ${combined}` : combined),
+      callback_data: cb,
+      style: isActive ? 'success' : tpl.style
+    });
+  };
+
   const styleRows: any[] = [
     [
-      applyMappedEmojiToButton({
-        text: toDarkBold(activeStyle === 'bold' ? '✅ Bold' : 'Bold'),
-        callback_data: 'poll:style:bold',
-        style: activeStyle === 'bold' ? 'success' : 'primary'
-      }),
-      applyMappedEmojiToButton({
-        text: toDarkBold(activeStyle === 'italic' ? '✅ Italic' : 'Italic'),
-        callback_data: 'poll:style:italic',
-        style: activeStyle === 'italic' ? 'success' : 'primary'
-      }),
-      applyMappedEmojiToButton({
-        text: toDarkBold(activeStyle === 'mono' ? '✅ Mono' : 'Mono'),
-        callback_data: 'poll:style:mono',
-        style: activeStyle === 'mono' ? 'success' : 'primary'
-      })
+      makePollStyleBtn('inl_poll_style_bold', 'poll:style:bold', activeStyle === 'bold'),
+      makePollStyleBtn('inl_poll_style_italic', 'poll:style:italic', activeStyle === 'italic'),
+      makePollStyleBtn('inl_poll_style_mono', 'poll:style:mono', activeStyle === 'mono')
     ]
   ];
 
   if (activeStyle !== 'none') {
     styleRows.push([
-      applyMappedEmojiToButton({
-        text: toDarkBold('🔄 Normal'),
-        callback_data: 'poll:style:none',
-        style: 'default'
-      }),
-      applyMappedEmojiToButton({
-        text: toDarkBold('➡️ Continue'),
-        callback_data: 'poll:style_done',
-        style: 'success'
-      })
+      makeTemplateButton('inl_poll_style_normal', { callback_data: 'poll:style:none' }),
+      makeTemplateButton('inl_poll_continue', { callback_data: 'poll:style_done' })
     ]);
   } else {
-    styleRows.push([
-      applyMappedEmojiToButton({
-        text: toDarkBold('➡️ Continue'),
-        callback_data: 'poll:style_done',
-        style: 'success'
-      })
-    ]);
+    styleRows.push([makeTemplateButton('inl_poll_continue', { callback_data: 'poll:style_done' })]);
   }
 
   styleRows.push([
-    applyMappedEmojiToButton({
-      text: toDarkBold('✏️ Edit Post'),
-      callback_data: 'poll:edit_post',
-      style: 'default'
-    }),
-    applyMappedEmojiToButton({
-      text: toDarkBold('❌ Cancel'),
-      callback_data: 'poll:cancel',
-      style: 'danger'
-    })
+    makeTemplateButton('inl_poll_edit_post', { callback_data: 'poll:edit_post' }),
+    makeTemplateButton('inl_cancel', { callback_data: 'poll:cancel' })
   ]);
 
   const panelText = [
@@ -2359,7 +2318,7 @@ async function openPollButtonColorStep(ctx: any, userId: number, forceNewPanel =
 
   savePollDraft(userId, { step: 'choose_btn_color' });
   const previewBtnText = formatPollButtonText(
-    { emoji: pending.emoji || '📊', label: pending.label },
+    { emoji: String(pending.emoji || '').trim(), label: pending.label },
     0
   );
 
@@ -2373,28 +2332,12 @@ async function openPollButtonColorStep(ctx: any, userId: number, forceNewPanel =
     inline_keyboard: attachBackCancelRow(
       [
         [
-          applyMappedEmojiToButton({
-            text: toDarkBold('🔵 Primary'),
-            callback_data: 'poll:btn_color:primary',
-            style: 'primary'
-          }),
-          applyMappedEmojiToButton({
-            text: toDarkBold('🔴 Danger'),
-            callback_data: 'poll:btn_color:danger',
-            style: 'danger'
-          })
+          makeTemplateButton('inl_btn_color_primary', { callback_data: 'poll:btn_color:primary' }),
+          makeTemplateButton('inl_btn_color_danger', { callback_data: 'poll:btn_color:danger' })
         ],
         [
-          applyMappedEmojiToButton({
-            text: toDarkBold('🟢 Success'),
-            callback_data: 'poll:btn_color:success',
-            style: 'success'
-          }),
-          applyMappedEmojiToButton({
-            text: toDarkBold('⚪ Default'),
-            callback_data: 'poll:btn_color:default',
-            style: 'default'
-          })
+          makeTemplateButton('inl_btn_color_success', { callback_data: 'poll:btn_color:success' }),
+          makeTemplateButton('inl_btn_color_default', { callback_data: 'poll:btn_color:default' })
         ]
       ],
       'poll:add_btn',
@@ -2452,59 +2395,31 @@ async function openPollBuilderMenu(ctx: any, userId: number, forceNew = false) {
     .join('\n');
 
   const rows: any[] = [
-    [
-      applyMappedEmojiToButton({
-        text: toDarkBold('➕ Create Button'),
-        callback_data: 'poll:add_btn',
-        style: 'primary'
-      })
-    ]
+    [makeTemplateButton('inl_poll_add_btn', { callback_data: 'poll:add_btn' })]
   ];
 
   if (pd.buttons.length > 0) {
     rows.push([
-      applyMappedEmojiToButton({
-        text: toDarkBold('👁️ Preview'),
-        callback_data: 'poll:preview',
-        style: 'primary'
-      }),
-      applyMappedEmojiToButton({
-        text: toDarkBold('🚀 Post Now'),
-        callback_data: 'poll:post_menu',
-        style: 'success'
-      })
+      makeTemplateButton('inl_poll_preview', { callback_data: 'poll:preview' }),
+      makeTemplateButton('inl_poll_post_now', { callback_data: 'poll:post_menu' })
     ]);
     rows.push([
-      applyMappedEmojiToButton({
-        text: toDarkBold(`🎨 Text Style (${formatPollStyleLabel(pd.text_style)})`),
-        callback_data: 'poll:style_menu',
-        style: 'primary'
-      }),
-      applyMappedEmojiToButton({
-        text: toDarkBold('✏️ Edit Post'),
-        callback_data: 'poll:edit_post',
-        style: 'default'
-      })
+      makeTemplateButton(
+        'inl_poll_text_style',
+        { callback_data: 'poll:style_menu' },
+        ` (${formatPollStyleLabel(pd.text_style)})`
+      ),
+      makeTemplateButton('inl_poll_edit_post', { callback_data: 'poll:edit_post' })
     ]);
-    rows.push([
-      applyMappedEmojiToButton({
-        text: toDarkBold('🗑️ Remove Last'),
-        callback_data: 'poll:rm_last_btn',
-        style: 'danger'
-      })
-    ]);
+    rows.push([makeTemplateButton('inl_poll_rm_last', { callback_data: 'poll:rm_last_btn' })]);
   } else {
     rows.push([
-      applyMappedEmojiToButton({
-        text: toDarkBold(`🎨 Text Style (${formatPollStyleLabel(pd.text_style)})`),
-        callback_data: 'poll:style_menu',
-        style: 'primary'
-      }),
-      applyMappedEmojiToButton({
-        text: toDarkBold('✏️ Edit Post'),
-        callback_data: 'poll:edit_post',
-        style: 'default'
-      })
+      makeTemplateButton(
+        'inl_poll_text_style',
+        { callback_data: 'poll:style_menu' },
+        ` (${formatPollStyleLabel(pd.text_style)})`
+      ),
+      makeTemplateButton('inl_poll_edit_post', { callback_data: 'poll:edit_post' })
     ]);
   }
 
@@ -2543,13 +2458,18 @@ async function openPollChannelSelectionStep(ctx: any, userId: number) {
   }
 
   savePollDraft(userId, { step: 'select_channel' });
-  const rows = targets.map((t: any) => [
-    applyMappedEmojiToButton({
-      text: toDarkBold(`${t.chat_type === 'group' ? '👥' : '📢'} ${t.title}`),
-      callback_data: `poll:post_to:${t.id}`,
-      style: 'success'
-    })
-  ]);
+  const channelBtnTpl = getButtonTemplate('inl_poll_channel_btn');
+  const customPrefix = channelBtnTpl.emoji.trim();
+  const rows = targets.map((t: any) => {
+    const prefix = customPrefix || (t.chat_type === 'group' ? '👥' : '📢');
+    return [
+      applyMappedEmojiToButton({
+        text: toDarkBold(`${prefix} ${t.title}`),
+        callback_data: `poll:post_to:${t.id}`,
+        style: channelBtnTpl.style
+      })
+    ];
+  });
 
   return sendPollPanelMessage(
     ctx,
@@ -2677,16 +2597,8 @@ async function publishPollDraftToTarget(ctx: any, userId: number, target: any) {
         inline_keyboard: attachCancelOnlyRow(
           [
             [
-              applyMappedEmojiToButton({
-                text: toDarkBold('📋 Your Polls'),
-                callback_data: 'poll:list',
-                style: 'primary'
-              }),
-              applyMappedEmojiToButton({
-                text: toDarkBold('➕ Create Poll'),
-                callback_data: 'poll:create',
-                style: 'success'
-              })
+              makeTemplateButton('inl_poll_your_polls', { callback_data: 'poll:list' }),
+              makeTemplateButton('inl_poll_create', { callback_data: 'poll:create' })
             ]
           ],
           'poll:cancel'
@@ -2706,15 +2618,7 @@ async function openYourPollsList(ctx: any, userId: number, page = 0) {
       {
         reply_markup: {
           inline_keyboard: attachBackCancelRow(
-            [
-              [
-                applyMappedEmojiToButton({
-                  text: toDarkBold('➕ Create Poll'),
-                  callback_data: 'poll:create',
-                  style: 'success'
-                })
-              ]
-            ],
+            [[makeTemplateButton('inl_poll_create', { callback_data: 'poll:create' })]],
             'poll:entry',
             'poll:cancel'
           )
@@ -2733,15 +2637,18 @@ async function openYourPollsList(ctx: any, userId: number, page = 0) {
     'বিস্তারিত দেখতে ও ডিলিট করতে যেকোনো Poll-এ ক্লিক করুন 👇'
   ];
 
+  const pollItemTpl = getButtonTemplate('inl_poll_item');
+  const pollItemPrefix = pollItemTpl.emoji.trim();
   const rows: any[] = slice.map((p, idx) => {
     const num = safePage * perPage + idx + 1;
     const rawSnippet = String(p.rawText || p.renderedText || '').replace(/\s+/g, ' ').trim();
     const shortTitle = rawSnippet ? (rawSnippet.length > 26 ? `${rawSnippet.slice(0, 23)}...` : rawSnippet) : `${p.mediaType} poll`;
+    const baseText = `${num}. ${shortTitle} • ${p.totalVotes} ভোট`;
     return [
       applyMappedEmojiToButton({
-        text: toDarkBold(`${num}. ${shortTitle} • ${p.totalVotes} ভোট`),
+        text: toDarkBold(pollItemPrefix ? `${pollItemPrefix} ${baseText}` : baseText),
         callback_data: `poll:view:${p.id}`,
-        style: 'primary'
+        style: pollItemTpl.style
       })
     ];
   });
@@ -2749,33 +2656,15 @@ async function openYourPollsList(ctx: any, userId: number, page = 0) {
   if (totalPages > 1) {
     const navRow: any[] = [];
     if (safePage > 0) {
-      navRow.push(
-        applyMappedEmojiToButton({
-          text: toDarkBold('⬅️ Prev'),
-          callback_data: `poll:page:${safePage - 1}`,
-          style: 'default'
-        })
-      );
+      navRow.push(makeTemplateButton('inl_poll_prev', { callback_data: `poll:page:${safePage - 1}` }));
     }
     if (safePage < totalPages - 1) {
-      navRow.push(
-        applyMappedEmojiToButton({
-          text: toDarkBold('Next ➡️'),
-          callback_data: `poll:page:${safePage + 1}`,
-          style: 'default'
-        })
-      );
+      navRow.push(makeTemplateButton('inl_poll_next', { callback_data: `poll:page:${safePage + 1}` }));
     }
     if (navRow.length) rows.push(navRow);
   }
 
-  rows.push([
-    applyMappedEmojiToButton({
-      text: toDarkBold('➕ Create Poll'),
-      callback_data: 'poll:create',
-      style: 'success'
-    })
-  ]);
+  rows.push([makeTemplateButton('inl_poll_create', { callback_data: 'poll:create' })]);
 
   return sendPollPanelMessage(ctx, userId, lines.join('\n'), {
     reply_markup: {
@@ -2796,7 +2685,8 @@ async function openPollDetailView(ctx: any, userId: number, pollId: string) {
   const breakdownLines = poll.buttons.map((b, idx) => {
     const cnt = Number(poll.counts[idx] || 0);
     const pct = poll.totalVotes > 0 ? Math.round((cnt / poll.totalVotes) * 100) : 0;
-    return `${idx + 1}. ${b.emoji} ${b.label}: ${cnt} votes (${pct}%)`;
+    const btnDisplay = b.emoji ? `${b.emoji} ${b.label}` : b.label;
+    return `${idx + 1}. ${btnDisplay}: ${cnt} votes (${pct}%)`;
   });
 
   const detailText = [
@@ -2812,16 +2702,8 @@ async function openPollDetailView(ctx: any, userId: number, pollId: string) {
 
   const rows = [
     [
-      applyMappedEmojiToButton({
-        text: toDarkBold('🔄 Refresh'),
-        callback_data: `poll:view:${poll.id}`,
-        style: 'primary'
-      }),
-      applyMappedEmojiToButton({
-        text: toDarkBold('🗑️ Delete Poll'),
-        callback_data: `poll:del:${poll.id}`,
-        style: 'danger'
-      })
+      makeTemplateButton('inl_poll_refresh', { callback_data: `poll:view:${poll.id}` }),
+      makeTemplateButton('inl_poll_delete', { callback_data: `poll:del:${poll.id}` })
     ]
   ];
 
@@ -2896,7 +2778,7 @@ async function handlePollVoteCallback(ctx: any, data: string) {
 
   const btn = outcome.poll.buttons[buttonIndex];
   const newCount = Number(outcome.counts[buttonIndex] || 0);
-  const label = btn ? `${btn.emoji} ${btn.label}` : 'Option';
+  const label = btn ? (btn.emoji ? `${btn.emoji} ${btn.label}` : btn.label) : 'Option';
   const feedback =
     outcome.action === 'removed'
       ? `↩️ Vote removed (${label})`
@@ -12113,7 +11995,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return sendPollPanelMessage(
           ctx,
           userId,
-          '➕ বাটনের নাম লিখে পাঠান (শুধু বাটনের নাম দিন — উপযুক্ত ইমোজি ও `0` ভোট কাউন্টার অটোমেটিক যুক্ত হবে, এরপর রঙ বাছাই করবেন) 👇',
+          '➕ বাটনের নাম লিখে পাঠান (নিজে কোনো ইমোজি দিতে চাইলে নামের সাথেই দিন — অটো-ইমোজি যুক্ত হবে না, শুধু `0` ভোট কাউন্টার ও রঙ বাছাই পাবেন) 👇',
           {
             reply_markup: {
               inline_keyboard: attachBackCancelRow([], 'poll:menu', 'poll:cancel')
@@ -12132,9 +12014,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
 
         const newButton: PollButtonDef = {
-          emoji: String(pending.emoji || pickFittingPollButtonEmoji(pending.label, pd.buttons)).trim() || '📊',
+          emoji: String(pending.emoji || '').trim(),
           label: String(pending.label).trim().slice(0, 48),
-          style: chosenColor
+          style: chosenColor,
+          ...(pending.icon_custom_emoji_id
+            ? { icon_custom_emoji_id: String(pending.icon_custom_emoji_id).trim() }
+            : {})
         };
         const nextButtons: PollButtonDef[] = [...(pd.buttons || []), newButton];
 
@@ -14046,11 +13931,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       const cleanLabel = rawLabel.slice(0, 48);
-      const fittingEmoji = pickFittingPollButtonEmoji(cleanLabel, activePollDraft.buttons);
+      const entities = msg.entities || [];
+      const customEnt = entities.find((e: any) => e.type === 'custom_emoji' && e.custom_emoji_id);
+      const spans = findOrdinaryEmojiSpans(cleanLabel, entities);
+      let iconId = customEnt ? String(customEnt.custom_emoji_id) : null;
+      if (!iconId && spans.length > 0) {
+        iconId = resolvePremiumEmojiIdForButtonSpan(spans[0].emoji);
+      }
 
       savePollDraft(userId, {
         step: 'choose_btn_color',
-        pending_btn: { emoji: fittingEmoji, label: cleanLabel },
+        pending_btn: {
+          emoji: '',
+          label: cleanLabel,
+          ...(iconId ? { icon_custom_emoji_id: iconId } : {})
+        },
         panel_chat_id: Number(chatId)
       });
 
