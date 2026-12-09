@@ -3190,9 +3190,10 @@ export function createPublishedPoll(input: {
   const cleanButtons = (Array.isArray(input.buttons) ? input.buttons : [])
     .filter((b) => b && String(b.label || '').trim())
     .map((b) => ({
-      emoji: String(b.emoji || '📊').trim() || '📊',
+      emoji: String(b.emoji || '').trim(),
       label: String(b.label || '').trim().slice(0, 64),
-      style: normalizePollButtonStyle(b.style)
+      style: normalizePollButtonStyle(b.style),
+      ...(b.icon_custom_emoji_id ? { icon_custom_emoji_id: String(b.icon_custom_emoji_id).trim() } : {})
     }));
   const cleanStyle = normalizePollTextStyle(input.textStyle);
 
@@ -3293,7 +3294,7 @@ export function deletePollById(pollId: string, requiredCreatorId?: number): Poll
 
 export interface PollVoteOutcome {
   ok: boolean;
-  action: 'added' | 'switched' | 'removed' | 'not_found' | 'invalid_option';
+  action: 'added' | 'already_voted' | 'not_found' | 'invalid_option';
   poll: PollRecord | null;
   counts: number[];
   totalVotes: number;
@@ -3349,26 +3350,22 @@ export function togglePollVote(pollId: string, userId: number, buttonIndex: numb
       .prepare(`SELECT button_index FROM poll_votes WHERE poll_id = ? AND user_id = ?`)
       .get(cleanId, uid) as { button_index: number } | undefined;
 
-    let action: 'added' | 'switched' | 'removed' = 'added';
-    let selectedButtonIndex: number | null = idx;
-
-    if (!existingVote) {
-      db.prepare(
-        `INSERT INTO poll_votes (poll_id, user_id, button_index, voted_at) VALUES (?, ?, ?, datetime('now'))`
-      ).run(cleanId, uid, idx);
-      action = 'added';
-      selectedButtonIndex = idx;
-    } else if (Number(existingVote.button_index) === idx) {
-      db.prepare(`DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?`).run(cleanId, uid);
-      action = 'removed';
-      selectedButtonIndex = null;
-    } else {
-      db.prepare(
-        `UPDATE poll_votes SET button_index = ?, voted_at = datetime('now') WHERE poll_id = ? AND user_id = ?`
-      ).run(idx, cleanId, uid);
-      action = 'switched';
-      selectedButtonIndex = idx;
+    if (existingVote) {
+      db.exec('COMMIT');
+      const currentPoll = mapPollRow(row);
+      return {
+        ok: true,
+        action: 'already_voted',
+        poll: currentPoll,
+        counts: currentPoll.counts,
+        totalVotes: currentPoll.totalVotes,
+        selectedButtonIndex: Number(existingVote.button_index)
+      };
     }
+
+    db.prepare(
+      `INSERT INTO poll_votes (poll_id, user_id, button_index, voted_at) VALUES (?, ?, ?, datetime('now'))`
+    ).run(cleanId, uid, idx);
 
     db.prepare(`UPDATE polls SET updated_at = datetime('now') WHERE id = ?`).run(cleanId);
     db.exec('COMMIT');
@@ -3376,11 +3373,11 @@ export function togglePollVote(pollId: string, userId: number, buttonIndex: numb
     const updatedPoll = getPollById(cleanId)!;
     return {
       ok: true,
-      action,
+      action: 'added',
       poll: updatedPoll,
       counts: updatedPoll.counts,
       totalVotes: updatedPoll.totalVotes,
-      selectedButtonIndex
+      selectedButtonIndex: idx
     };
   } catch (err) {
     try {

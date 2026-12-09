@@ -1788,7 +1788,16 @@ export function formatPollButtonText(btn: PollButtonDef, count = 0): string {
   const safeEmoji = String(btn?.emoji || '').trim();
   const safeCount = Math.max(0, Number(count) || 0);
   const safeLabel = String(btn?.label || 'Option').trim() || 'Option';
-  return safeEmoji ? `${safeEmoji} ${safeCount} ${safeLabel}` : `${safeCount} ${safeLabel}`;
+  if (safeEmoji) {
+    return `${safeEmoji} [${safeCount}] ${safeLabel}`;
+  }
+  const leadingSymbolMatch = safeLabel.match(
+    /^([\p{Extended_Pictographic}\u2600-\u27BF][\uFE0E\uFE0F\u200D\p{Extended_Pictographic}\u{1F3FB}-\u{1F3FF}]*)\s+(.+)$/u
+  );
+  if (leadingSymbolMatch) {
+    return `${leadingSymbolMatch[1]} [${safeCount}] ${leadingSymbolMatch[2].trim()}`;
+  }
+  return `[${safeCount}] ${safeLabel}`;
 }
 
 export function buildPollInlineKeyboard(
@@ -2756,11 +2765,8 @@ async function handleDeletePollAction(ctx: any, userId: number, pollId: string) 
 
 async function handlePollVoteCallback(ctx: any, data: string) {
   const voterId = ctx.from?.id;
-  if (!voterId) {
+  if (!voterId || isUserBanned(voterId)) {
     return ctx.answerCbQuery().catch(() => {});
-  }
-  if (isUserBanned(voterId)) {
-    return ctx.answerCbQuery('🚫 You are banned.', { show_alert: true }).catch(() => {});
   }
 
   const parts = String(data || '').split(':');
@@ -2768,25 +2774,15 @@ async function handlePollVoteCallback(ctx: any, data: string) {
   const buttonIndex = Number(parts[2]);
 
   if (!pollId || !Number.isInteger(buttonIndex) || buttonIndex < 0) {
-    return ctx.answerCbQuery('⚠️ Invalid vote option.').catch(() => {});
+    return ctx.answerCbQuery().catch(() => {});
   }
 
   const outcome = togglePollVote(pollId, voterId, buttonIndex);
-  if (!outcome.ok || !outcome.poll) {
-    return ctx.answerCbQuery('⚠️ This poll is no longer active.').catch(() => {});
+  await ctx.answerCbQuery().catch(() => {});
+
+  if (!outcome.ok || !outcome.poll || outcome.action !== 'added') {
+    return;
   }
-
-  const btn = outcome.poll.buttons[buttonIndex];
-  const newCount = Number(outcome.counts[buttonIndex] || 0);
-  const label = btn ? (btn.emoji ? `${btn.emoji} ${btn.label}` : btn.label) : 'Option';
-  const feedback =
-    outcome.action === 'removed'
-      ? `↩️ Vote removed (${label})`
-      : outcome.action === 'switched'
-        ? `🔄 Vote switched to: ${label} (${newCount})`
-        : `✅ Voted: ${label} (${newCount})`;
-
-  await ctx.answerCbQuery(feedback).catch(() => {});
 
   const nextMarkup = buildPollInlineKeyboard(outcome.poll.id, outcome.poll.buttons, outcome.counts, false);
   const targetChatId = outcome.poll.channelId;
@@ -11995,7 +11991,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return sendPollPanelMessage(
           ctx,
           userId,
-          '➕ বাটনের নাম লিখে পাঠান (নিজে কোনো ইমোজি দিতে চাইলে নামের সাথেই দিন — অটো-ইমোজি যুক্ত হবে না, শুধু `0` ভোট কাউন্টার ও রঙ বাছাই পাবেন) 👇',
+          '➕ বাটনের নাম লিখে পাঠান (নিজে কোনো ইমোজি দিতে চাইলে নামের সাথেই দিন — অটো-ইমোজি যুক্ত হবে না, শুধু `[0]` ভোট কাউন্টার ও রঙ বাছাই পাবেন) 👇',
           {
             reply_markup: {
               inline_keyboard: attachBackCancelRow([], 'poll:menu', 'poll:cancel')
