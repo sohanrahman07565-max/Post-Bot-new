@@ -238,7 +238,7 @@ export default function AuthGate({
         onGateDismissed();
       } else {
         setPhase('login');
-        setTimeout(() => adminInputRef.current?.focus({ preventScroll: true }), 900);
+        setTimeout(() => adminInputRef.current?.focus({ preventScroll: true }), 160);
       }
     };
 
@@ -284,16 +284,17 @@ export default function AuthGate({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [skipLoading]);
 
-  // If auth check finishes after T_SWITCH while loadingCleared was already triggered
+  // Dismiss gate immediately once session authentication is confirmed
   useEffect(() => {
-    if (phase === 'loading' && authChecked && loadingCleared) {
-      if (authenticated) {
-        setPhase('done');
-        onGateDismissed();
-      } else {
-        setPhase('login');
-        setTimeout(() => adminInputRef.current?.focus({ preventScroll: true }), 300);
-      }
+    if (!authChecked) return;
+    if (authenticated) {
+      setLoadingCleared(true);
+      setLoadingFinished(true);
+      setPhase('done');
+      onGateDismissed();
+    } else if (phase === 'loading' && loadingCleared) {
+      setPhase('login');
+      setTimeout(() => adminInputRef.current?.focus({ preventScroll: true }), 160);
     }
   }, [authChecked, authenticated, loadingCleared, phase, onGateDismissed]);
 

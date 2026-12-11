@@ -258,7 +258,20 @@ export const DEFAULT_BUTTON_TEMPLATES: ButtonTemplateDef[] = [
   { key: 'inl_poll_preview', kind: 'inline', group_name: 'Poll Post', label: 'Preview', emoji: '👁️', style: 'primary' },
   { key: 'inl_poll_post_now', kind: 'inline', group_name: 'Poll Post', label: 'Post Now', emoji: '🚀', style: 'success' },
   { key: 'inl_poll_text_style', kind: 'inline', group_name: 'Poll Post', label: 'Text Style', emoji: '🎨', style: 'primary' },
+  { key: 'inl_poll_edit', kind: 'inline', group_name: 'Poll Post', label: 'Edit', emoji: '✏️', style: 'primary' },
   { key: 'inl_poll_edit_post', kind: 'inline', group_name: 'Poll Post', label: 'Edit Post', emoji: '✏️', style: 'default' },
+  { key: 'inl_poll_edit_msg', kind: 'inline', group_name: 'Poll Post', label: 'Edit Message', emoji: '📝', style: 'primary' },
+  { key: 'inl_poll_edit_btns', kind: 'inline', group_name: 'Poll Post', label: 'Edit Buttons', emoji: '🔘', style: 'primary' },
+  { key: 'inl_poll_btn_like', kind: 'inline', group_name: 'Poll Post', label: 'Like Button', emoji: '👍', style: 'success' },
+  { key: 'inl_poll_quick_like', kind: 'inline', group_name: 'Poll Post', label: 'Use "Like"', emoji: '👍', style: 'success' },
+  { key: 'inl_poll_btn_vote', kind: 'inline', group_name: 'Poll Post', label: 'Vote Button', emoji: '🗳️', style: 'primary' },
+  { key: 'inl_poll_btn_edit_text', kind: 'inline', group_name: 'Poll Post', label: 'Edit Text', emoji: '✏️', style: 'primary' },
+  { key: 'inl_poll_btn_edit_color', kind: 'inline', group_name: 'Poll Post', label: 'Edit Color', emoji: '🎨', style: 'primary' },
+  { key: 'inl_poll_btn_toggle_kind', kind: 'inline', group_name: 'Poll Post', label: 'Switch Like/Vote', emoji: '🔄', style: 'default' },
+  { key: 'inl_poll_btn_delete', kind: 'inline', group_name: 'Poll Post', label: 'Delete Button', emoji: '🗑️', style: 'danger' },
+  { key: 'inl_poll_save_changes', kind: 'inline', group_name: 'Poll Post', label: 'Save Changes', emoji: '💾', style: 'success' },
+  { key: 'inl_poll_arrange', kind: 'inline', group_name: 'Poll Post', label: 'Arrange Buttons', emoji: '🎛️', style: 'primary' },
+  { key: 'inl_poll_arrange_done', kind: 'inline', group_name: 'Poll Post', label: 'Done', emoji: '✅', style: 'success' },
   { key: 'inl_poll_rm_last', kind: 'inline', group_name: 'Poll Post', label: 'Remove Last', emoji: '🗑️', style: 'danger' },
   { key: 'inl_poll_channel_btn', kind: 'inline', group_name: 'Poll Post', label: 'Channel Target', emoji: '', style: 'success' },
   { key: 'inl_poll_item', kind: 'inline', group_name: 'Poll Post', label: 'Poll List Item', emoji: '', style: 'primary' },
@@ -269,6 +282,10 @@ export const DEFAULT_BUTTON_TEMPLATES: ButtonTemplateDef[] = [
   { key: 'inl_btn_copy', kind: 'inline', group_name: 'Button Builder', label: 'Copy Button', emoji: '📋', style: 'primary' },
   { key: 'inl_btn_link', kind: 'inline', group_name: 'Button Builder', label: 'Link Button', emoji: '🔗', style: 'success' },
   { key: 'inl_btn_arrange', kind: 'inline', group_name: 'Button Builder', label: 'Arrange Buttons', emoji: '🎛️', style: 'primary' },
+  { key: 'inl_arr_up', kind: 'inline', group_name: 'Button Builder', label: '', emoji: '⬆️', style: 'primary' },
+  { key: 'inl_arr_down', kind: 'inline', group_name: 'Button Builder', label: '', emoji: '⬇️', style: 'primary' },
+  { key: 'inl_arr_left', kind: 'inline', group_name: 'Button Builder', label: '', emoji: '⬅️', style: 'primary' },
+  { key: 'inl_arr_right', kind: 'inline', group_name: 'Button Builder', label: '', emoji: '➡️', style: 'primary' },
   { key: 'inl_btn_color_primary', kind: 'inline', group_name: 'Button Colors', label: 'Primary', emoji: '🔵', style: 'primary' },
   { key: 'inl_btn_color_success', kind: 'inline', group_name: 'Button Colors', label: 'Success', emoji: '🟢', style: 'success' },
   { key: 'inl_btn_color_danger', kind: 'inline', group_name: 'Button Colors', label: 'Danger', emoji: '🔴', style: 'danger' },
@@ -408,7 +425,7 @@ export function getButtonCombinedText(key: string, suffix = ''): string {
   const tpl = getButtonTemplate(key);
   const emoji = tpl.emoji.trim();
   const label = tpl.label.trim();
-  const base = emoji ? (label.startsWith(emoji) ? label : `${emoji} ${label}`) : label;
+  const base = emoji ? (label ? (label.startsWith(emoji) ? label : `${emoji} ${label}`) : emoji) : label;
   return suffix ? `${base}${suffix}` : base;
 }
 

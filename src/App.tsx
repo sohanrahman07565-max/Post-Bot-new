@@ -1,17 +1,39 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import AuthGate, { type AuthAdminInfo } from './components/AuthGate.tsx';
-
-type AdminPermissionKey = 'dashboard' | 'force_sub' | 'users' | 'emoji' | 'templates' | 'admins';
-
-interface AdminAccountItem {
-  adminId: string;
-  name: string;
-  username: string;
-  isSuper: boolean;
-  permissions: Record<AdminPermissionKey, boolean>;
-  createdAt?: string;
-  updatedAt?: string;
-}
+import {
+  AI_PROVIDER_META,
+  AdminAccountRowItem,
+  AiInstructionRowItem,
+  AiProviderRowItem,
+  ButtonTemplateRowItem,
+  CustomEmojiMark,
+  EmojiRowItem,
+  ForceSubRowItem,
+  GRADS,
+  Icon,
+  MappedEmoji,
+  MappedEmojiText,
+  MessageTemplateRowItem,
+  RuntimeClock,
+  TelegramAvatar,
+  UserRowItem,
+  XKIRO_DEFAULT_MODELS,
+  findMappingForEmoji,
+  getInMemorySessionToken,
+  nf,
+  normEmojiKey,
+  setInMemorySessionToken,
+  type AdminAccountItem,
+  type AdminPermissionKey,
+  type AiInstructionItem,
+  type AiProviderKind,
+  type BotEmojiItem,
+  type ButtonTemplateItem,
+  type ForceSubItem,
+  type MessageTemplateItem,
+  type SafeAiProviderItem,
+  type UserItem
+} from './components/AdminListRows.tsx';
 
 const PERMISSION_DEFS: Array<{ key: AdminPermissionKey; label: string }> = [
   { key: 'dashboard', label: 'Dashboard' },
@@ -34,10 +56,6 @@ function buildAllPermsMap(val: boolean): Record<AdminPermissionKey, boolean> {
 }
 
 const TAB_ACTIVE_FLAG = 'panel_tab_active';
-
-// Strictly in-memory fallback token (never stored in localStorage/sessionStorage)
-// so embedded iframes blocking third-party cookies still remain logged in during the session.
-let inMemorySessionToken: string | null = null;
 
 function isSessionStorageAvailable(): boolean {
   try {
@@ -69,24 +87,6 @@ function safeWriteTabMarker(active: boolean) {
   } catch {}
 }
 
-async function fetchAuthorizedImageBlobUrl(url: string): Promise<string | null> {
-  if (!inMemorySessionToken) return null;
-  try {
-    const res = await fetch(url, {
-      credentials: 'same-origin',
-      headers: {
-        'X-Requested-With': 'XMLHttpRequest',
-        Authorization: `Bearer ${inMemorySessionToken}`
-      }
-    });
-    if (!res.ok) return null;
-    const blob = await res.blob();
-    return URL.createObjectURL(blob);
-  } catch {
-    return null;
-  }
-}
-
 interface DashboardStats {
   totalUsers: number;
   onlineUsers: number;
@@ -97,95 +97,10 @@ interface DashboardStats {
   startTime: number;
 }
 
-interface ForceSubItem {
-  chat_id: string;
-  username: string | null;
-  title: string;
-  invite_link: string | null;
-}
-
-interface UserItem {
-  id: number;
-  name: string;
-  username: string;
-  lastSeen: string;
-  banned: boolean;
-  uses: number;
-  channels: number;
-  groups: number;
-  isAdmin: boolean;
-}
-
-interface BotEmojiItem {
-  standard_emoji_key: string;
-  standard_emoji: string;
-  custom_emoji_id: string;
-  fallback_emoji: string;
-}
-
-interface TemplateVariable {
-  token: string;
-  label: string;
-}
-
-interface MessageTemplateItem {
-  key: string;
-  label: string;
-  category: string;
-  text: string;
-  defaultText: string;
-  variables: TemplateVariable[];
-  updatedAt: string;
-}
-
-interface ButtonTemplateItem {
-  key: string;
-  kind: 'inline' | 'keyboard';
-  groupName: string;
-  label: string;
-  emoji: string;
-  style: 'primary' | 'success' | 'danger' | 'default';
-  defaultLabel: string;
-  defaultEmoji: string;
-  defaultStyle: 'primary' | 'success' | 'danger' | 'default';
-  updatedAt: string;
-}
-
 interface PaletteItem {
   n: string;
   def?: number;
   v: string[];
-}
-
-interface AiInstructionItem {
-  id: string;
-  label?: string;
-  text: string;
-  enabled: boolean;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-type AiProviderKind = 'xkiro' | 'gemini' | 'openai' | 'anthropic' | 'groq' | 'xai';
-
-interface SafeAiProviderItem {
-  id: string;
-  provider: AiProviderKind;
-  label: string;
-  model: string;
-  baseUrl?: string;
-  enabled: boolean;
-  priority: number;
-  hasCustomKey: boolean;
-  maskedKey: string;
-  envAvailable: boolean;
-  usesEnvFallback: boolean;
-  inCooldown: boolean;
-  quotaCooldownUntil?: string;
-  lastError?: string;
-  lastErrorAt?: string | null;
-  lastSuccessAt?: string;
-  liveStatus?: 'online' | 'active' | 'error' | 'cooldown' | 'disabled';
 }
 
 interface OwnerPauseStateView {
@@ -253,20 +168,6 @@ type SheetState =
   | { type: 'add-ai-provider' }
   | { type: 'edit-ai-provider'; item: SafeAiProviderItem };
 
-const GRADS = [
-  'var(--b),var(--c)',
-  'var(--a),var(--b)',
-  'var(--d),var(--c)',
-  'var(--c),var(--b)',
-  'var(--a),var(--d)'
-];
-
-const MEDALS = [
-  'linear-gradient(140deg,#ffe08a,#e6a817)',
-  'linear-gradient(140deg,#f1f5ff,#a9b6d4)',
-  'linear-gradient(140deg,#f6c39a,#c27a3e)'
-];
-
 const BUILTIN_PALS: PaletteItem[] = [
   { n: 'Aurora', def: 1, v: ['#4de1d0', '#8a7bff', '#ff7aa8', '#ffb86b'] },
   { n: 'Ocean', v: ['#38bdf8', '#3b82f6', '#22d3ee', '#818cf8'] },
@@ -300,91 +201,7 @@ const AP_COLOR_LABELS: Record<ApButtonStyle, string> = {
   default: 'Neutral'
 };
 
-const XKIRO_DEFAULT_MODELS = [
-  'qwen/qwen3.8-omni-flash:free',
-  'qwen/qwen3.8-max:free',
-  'qwen/qwen3.7-flash:free',
-  'qwen/qwen3.6-plus:free',
-  'qwen/qwen3.5-omni-flash:free'
-];
-
-const AI_PROVIDER_META: Record<
-  AiProviderKind,
-  { name: string; badge: string; defaultModel: string; models: string[]; color: string }
-> = {
-  xkiro: {
-    name: 'xKiro Gateway (xkiro.com)',
-    badge: 'xKiro',
-    defaultModel: 'qwen/qwen3.8-omni-flash:free',
-    models: XKIRO_DEFAULT_MODELS,
-    color: 'linear-gradient(135deg,#00c2ff,#7b61ff)'
-  },
-  gemini: {
-    name: 'Google Gemini',
-    badge: 'Gemini',
-    defaultModel: 'gemini-2.5-flash',
-    models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-4-hydrogen'],
-    color: 'linear-gradient(135deg,#4f7cff,#22d3ee)'
-  },
-  openai: {
-    name: 'OpenAI / ChatGPT',
-    badge: 'OpenAI',
-    defaultModel: 'gpt-4o-mini',
-    models: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini'],
-    color: 'linear-gradient(135deg,#10a37f,#27c27a)'
-  },
-  anthropic: {
-    name: 'Anthropic / Claude',
-    badge: 'Claude',
-    defaultModel: 'claude-3-5-haiku-latest',
-    models: ['claude-3-5-haiku-latest', 'claude-3-7-sonnet-latest', 'claude-sonnet-4-20250514'],
-    color: 'linear-gradient(135deg,#d97757,#ff9f43)'
-  },
-  groq: {
-    name: 'Groq (Fast Inference)',
-    badge: 'Groq',
-    defaultModel: 'openai/gpt-oss-120b',
-    models: [
-      'openai/gpt-oss-120b',
-      'openai/gpt-oss-20b',
-      'llama-3.3-70b-versatile',
-      'llama-3.1-8b-instant'
-    ],
-    color: 'linear-gradient(135deg,#f55036,#ff8f3f)'
-  },
-  xai: {
-    name: 'xAI / Grok',
-    badge: 'Grok',
-    defaultModel: 'grok-3-mini-fast',
-    models: ['grok-3-mini-fast', 'grok-3-latest', 'grok-2-latest'],
-    color: 'linear-gradient(135deg,#6c5cff,#ff5f93)'
-  }
-};
-
 const OWNER_TIMEOUT_OPTIONS = [3, 5, 7, 10, 15, 30];
-
-const EMOJI_SPLIT_RE =
-  /((?:[\u{1F1E6}-\u{1F1FF}]{2}|[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:[\u{1F3FB}-\u{1F3FF}])?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:[\u{1F3FB}-\u{1F3FF}])?)*))/gu;
-
-function normEmojiKey(raw: string): string {
-  return String(raw || '')
-    .trim()
-    .replace(/[\uFE0E\uFE0F\u200D]/g, '');
-}
-
-const nf = (n: number) => Number(n || 0).toLocaleString('en-US');
-
-function formatRuntimeShort(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const days = Math.floor(totalSec / 86400);
-  const hours = Math.floor((totalSec % 86400) / 3600);
-  const mins = Math.floor((totalSec % 3600) / 60);
-  const secs = totalSec % 60;
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  if (mins > 0) return `${mins}m ${secs}s`;
-  return `${secs}s`;
-}
 
 function formatLastSeen(raw: string): string {
   if (!raw) return '—';
@@ -431,206 +248,11 @@ function x2h(x: string): { h: number; s: number; v: number } {
   return { h, s: M ? d / M : 0, v: M };
 }
 
-function Icon({ name, className = 'i' }: { name: string; className?: string }) {
-  return (
-    <svg className={className}>
-      <use href={`#${name}`} />
-    </svg>
-  );
-}
-
-function CustomEmojiMark({
-  customEmojiId,
-  fallbackEmoji
-}: {
-  customEmojiId: string;
-  fallbackEmoji: string;
-}) {
-  const [imgErr, setImgErr] = useState(false);
-  const [blobSrc, setBlobSrc] = useState<string | null>(null);
-  const triedFallbackRef = useRef(false);
-
-  useEffect(() => {
-    setImgErr(false);
-    triedFallbackRef.current = false;
-    setBlobSrc((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
-  }, [customEmojiId]);
-
-  useEffect(() => {
-    return () => {
-      if (blobSrc) URL.revokeObjectURL(blobSrc);
-    };
-  }, [blobSrc]);
-
-  if (!customEmojiId || imgErr) {
-    return (
-      <span className="cem-badge" title={`Custom Emoji ID: ${customEmojiId}`}>
-        <span className="cem-star">✦</span>
-        <span>{fallbackEmoji || '✨'}</span>
-      </span>
-    );
-  }
-
-  const directUrl = `/api/custom-emoji-preview/${encodeURIComponent(customEmojiId)}`;
-
-  return (
-    <img
-      className="cem-img"
-      src={blobSrc || directUrl}
-      alt={fallbackEmoji || customEmojiId}
-      title={`Custom Emoji ID: ${customEmojiId}`}
-      onError={async () => {
-        if (!triedFallbackRef.current && inMemorySessionToken) {
-          triedFallbackRef.current = true;
-          const url = await fetchAuthorizedImageBlobUrl(directUrl);
-          if (url) {
-            setBlobSrc(url);
-            return;
-          }
-        }
-        setImgErr(true);
-      }}
-    />
-  );
-}
-
-function findMappingForEmoji(
-  emoji: string,
-  emojiMap: Map<string, BotEmojiItem>
-): BotEmojiItem | null {
-  const trimmed = String(emoji || '').trim();
-  if (!trimmed) return null;
-  const direct = emojiMap.get(trimmed);
-  if (direct) return direct;
-  const nk = normEmojiKey(trimmed);
-  if (nk && emojiMap.has(nk)) return emojiMap.get(nk) || null;
-  return null;
-}
-
-function MappedEmoji({
-  emoji,
-  emojiMap
-}: {
-  emoji: string;
-  emojiMap: Map<string, BotEmojiItem>;
-}) {
-  const trimmed = String(emoji || '').trim();
-  if (!trimmed) return <span style={{ opacity: 0.4 }}>—</span>;
-  const mapped = findMappingForEmoji(trimmed, emojiMap);
-  if (mapped?.custom_emoji_id) {
-    return (
-      <span className="cem-wrap">
-        <CustomEmojiMark
-          customEmojiId={mapped.custom_emoji_id}
-          fallbackEmoji={mapped.fallback_emoji || trimmed}
-        />
-      </span>
-    );
-  }
-  return <span>{trimmed}</span>;
-}
-
-function MappedEmojiText({
-  text,
-  emojiMap
-}: {
-  text: string;
-  emojiMap: Map<string, BotEmojiItem>;
-}) {
-  const parts = useMemo(() => String(text || '').split(EMOJI_SPLIT_RE), [text]);
-  return (
-    <>
-      {parts.map((part, idx) => {
-        if (!part) return null;
-        if (idx % 2 === 1) {
-          const mapped = findMappingForEmoji(part, emojiMap);
-          if (mapped?.custom_emoji_id) {
-            return (
-              <span key={idx} className="cem-wrap">
-                <CustomEmojiMark
-                  customEmojiId={mapped.custom_emoji_id}
-                  fallbackEmoji={mapped.fallback_emoji || part}
-                />
-              </span>
-            );
-          }
-        }
-        return <React.Fragment key={idx}>{part}</React.Fragment>;
-      })}
-    </>
-  );
-}
-
 interface BotInfo {
   id: number | null;
   name: string;
   username: string;
   connected: boolean;
-}
-
-function TelegramAvatar({
-  target,
-  name,
-  sizeClass = 'av',
-  style,
-  children
-}: {
-  target: 'bot' | number;
-  name: string;
-  sizeClass?: string;
-  style?: React.CSSProperties;
-  children?: React.ReactNode;
-}) {
-  const [failed, setFailed] = useState(false);
-  const [blobSrc, setBlobSrc] = useState<string | null>(null);
-  const triedFallbackRef = useRef(false);
-
-  useEffect(() => {
-    setFailed(false);
-    triedFallbackRef.current = false;
-    setBlobSrc((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
-  }, [target]);
-
-  useEffect(() => {
-    return () => {
-      if (blobSrc) URL.revokeObjectURL(blobSrc);
-    };
-  }, [blobSrc]);
-
-  const initial = (String(name || '').trim()[0] || (target === 'bot' ? 'B' : 'U')).toUpperCase();
-  const directUrl = `/api/telegram-avatar/${encodeURIComponent(String(target))}`;
-
-  return (
-    <div className={sizeClass} style={style}>
-      <span>{initial}</span>
-      {!failed ? (
-        <img
-          className="av-img"
-          src={blobSrc || directUrl}
-          alt={name || 'Avatar'}
-          loading="lazy"
-          onError={async () => {
-            if (!triedFallbackRef.current && inMemorySessionToken) {
-              triedFallbackRef.current = true;
-              const url = await fetchAuthorizedImageBlobUrl(directUrl);
-              if (url) {
-                setBlobSrc(url);
-                return;
-              }
-            }
-            setFailed(true);
-          }}
-        />
-      ) : null}
-      {children}
-    </div>
-  );
 }
 
 function readStoredPalIdx(): number {
@@ -686,7 +308,6 @@ export default function App() {
     botEmojiCount: 0,
     startTime: Date.now()
   });
-  const [nowTick, setNowTick] = useState(() => Date.now());
   const [subs, setSubs] = useState<ForceSubItem[]>([]);
   const [removingChatId, setRemovingChatId] = useState<string | null>(null);
   const [users, setUsers] = useState<UserItem[]>([]);
@@ -886,8 +507,9 @@ export default function App() {
     const reqEpoch = authEpochRef.current;
     const headers = new Headers(options.headers || {});
     headers.set('X-Requested-With', 'XMLHttpRequest');
-    if (inMemorySessionToken && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${inMemorySessionToken}`);
+    const tok = getInMemorySessionToken();
+    if (tok && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${tok}`);
     }
     const res = await fetch(url, {
       ...options,
@@ -896,7 +518,7 @@ export default function App() {
     });
     if (res.status === 401 && reqEpoch === authEpochRef.current && authenticatedRef.current) {
       authEpochRef.current += 1;
-      inMemorySessionToken = null;
+      setInMemorySessionToken(null);
       safeWriteTabMarker(false);
       setAuthenticated(false);
       setAuthAdmin(null);
@@ -910,7 +532,7 @@ export default function App() {
   const handleAuthSuccess = useCallback(
     (admin: AuthAdminInfo, remember: boolean, sessionToken?: string) => {
       authEpochRef.current += 1;
-      inMemorySessionToken = sessionToken || null;
+      setInMemorySessionToken(sessionToken || null);
       safeWriteTabMarker(!remember);
       setMiniAppDenied(null);
       setAuthAdmin(admin);
@@ -1028,7 +650,7 @@ export default function App() {
             return;
           }
 
-          inMemorySessionToken = null;
+          setInMemorySessionToken(null);
           safeWriteTabMarker(false);
           setAuthenticated(false);
           setAuthAdmin(null);
@@ -1047,8 +669,9 @@ export default function App() {
         }
 
         const headers: Record<string, string> = { 'X-Requested-With': 'XMLHttpRequest' };
-        if (inMemorySessionToken) {
-          headers.Authorization = `Bearer ${inMemorySessionToken}`;
+        const sessionToken = getInMemorySessionToken();
+        if (sessionToken) {
+          headers.Authorization = `Bearer ${sessionToken}`;
         }
         const r = await fetch('/api/auth/me', {
           credentials: 'same-origin',
@@ -1069,17 +692,19 @@ export default function App() {
               headers: { 'X-Requested-With': 'XMLHttpRequest' }
             }).catch(() => {});
             if (!active || mountEpoch !== authEpochRef.current) return;
-            inMemorySessionToken = null;
+            setInMemorySessionToken(null);
             setAuthenticated(false);
             setAuthAdmin(null);
             setNeedsBootstrap(false);
           } else {
+            setSkipLoading(true);
             setAuthenticated(true);
             setAuthAdmin(data.admin);
             setNeedsBootstrap(false);
+            setGateOpen(false);
           }
         } else {
-          inMemorySessionToken = null;
+          setInMemorySessionToken(null);
           setAuthenticated(false);
           setAuthAdmin(null);
           setNeedsBootstrap(Boolean(data.needsBootstrap));
@@ -1103,8 +728,8 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     authEpochRef.current += 1;
-    const tokenForLogout = inMemorySessionToken;
-    inMemorySessionToken = null;
+    const tokenForLogout = getInMemorySessionToken();
+    setInMemorySessionToken(null);
     safeWriteTabMarker(false);
     setSheet(null);
     setAuthenticated(false);
@@ -1124,12 +749,27 @@ export default function App() {
     } catch {}
   }, []);
 
+  const usersSigRef = useRef('');
+  const subsSigRef = useRef('');
+  const emsSigRef = useRef('');
+  const adminsSigRef = useRef('');
+
   const fetchDashboard = useCallback(async () => {
     try {
       const r = await apiFetch('/api/dashboard');
       if (!r.ok) return;
       const data = await r.json();
-      setDash(data);
+      setDash((prev) =>
+        prev.totalUsers === data.totalUsers &&
+        prev.onlineUsers === data.onlineUsers &&
+        prev.offlineUsers === data.offlineUsers &&
+        prev.forceSubCount === data.forceSubCount &&
+        prev.postEmojiCount === data.postEmojiCount &&
+        prev.botEmojiCount === data.botEmojiCount &&
+        prev.startTime === data.startTime
+          ? prev
+          : data
+      );
     } catch {}
   }, [apiFetch]);
 
@@ -1138,7 +778,11 @@ export default function App() {
       const r = await apiFetch('/api/force-sub');
       if (!r.ok) return;
       const data = await r.json();
-      setSubs(Array.isArray(data.items) ? data.items : []);
+      const items: ForceSubItem[] = Array.isArray(data.items) ? data.items : [];
+      const sig = items.map((s) => `${s.chat_id}:${s.username || ''}:${s.title || ''}`).join('|');
+      if (sig === subsSigRef.current) return;
+      subsSigRef.current = sig;
+      setSubs(items);
     } catch {}
   }, [apiFetch]);
 
@@ -1147,7 +791,16 @@ export default function App() {
       const r = await apiFetch('/api/users');
       if (!r.ok) return;
       const data = await r.json();
-      setUsers(Array.isArray(data.items) ? data.items : []);
+      const items: UserItem[] = Array.isArray(data.items) ? data.items : [];
+      const sig = items
+        .map(
+          (u) =>
+            `${u.id}:${u.banned ? 1 : 0}:${u.uses}:${u.channels}:${u.groups}:${u.name}:${u.username}:${u.lastSeen}`
+        )
+        .join('|');
+      if (sig === usersSigRef.current) return;
+      usersSigRef.current = sig;
+      setUsers(items);
     } catch {}
   }, [apiFetch]);
 
@@ -1156,7 +809,11 @@ export default function App() {
       const r = await apiFetch('/api/bot-emojis');
       if (!r.ok) return;
       const data = await r.json();
-      setEms(Array.isArray(data.items) ? data.items : []);
+      const items: BotEmojiItem[] = Array.isArray(data.items) ? data.items : [];
+      const sig = items.map((m) => `${m.standard_emoji_key}:${m.custom_emoji_id}`).join('|');
+      if (sig === emsSigRef.current) return;
+      emsSigRef.current = sig;
+      setEms(items);
     } catch {}
   }, [apiFetch]);
 
@@ -1183,7 +840,13 @@ export default function App() {
       const r = await apiFetch('/api/admins');
       if (!r.ok) return;
       const data = await r.json();
-      setAdmins(Array.isArray(data.items) ? data.items : []);
+      const items: AdminAccountItem[] = Array.isArray(data.items) ? data.items : [];
+      const sig = items
+        .map((a) => `${a.adminId}:${a.isSuper ? 1 : 0}:${JSON.stringify(a.permissions || {})}`)
+        .join('|');
+      if (sig === adminsSigRef.current) return;
+      adminsSigRef.current = sig;
+      setAdmins(items);
     } catch {}
   }, [apiFetch]);
 
@@ -1253,7 +916,16 @@ export default function App() {
       if (!r.ok) return;
       const data = await r.json();
       if (data?.liveActivity && typeof data.liveActivity === 'object') {
-        setAiLiveActivity(data.liveActivity as LiveAiActivityView);
+        const next = data.liveActivity as LiveAiActivityView;
+        setAiLiveActivity((prev) =>
+          prev.active === next.active &&
+          prev.phase === next.phase &&
+          prev.label === next.label &&
+          prev.detail === next.detail &&
+          prev.source === next.source
+            ? prev
+            : next
+        );
       }
     } catch {}
   }, [apiFetch]);
@@ -1294,10 +966,22 @@ export default function App() {
       if (!r.ok) return;
       const data = await r.json();
       if (data && typeof data.name === 'string') {
-        setBotInfo(data);
+        setBotInfo((prev) =>
+          prev.id === data.id &&
+          prev.name === data.name &&
+          prev.username === data.username &&
+          prev.connected === data.connected
+            ? prev
+            : data
+        );
       }
     } catch {}
   }, [apiFetch]);
+
+  const curRef = useRef(cur);
+  curRef.current = cur;
+  const sheetTypeRef = useRef<string | null>(null);
+  sheetTypeRef.current = sheet ? sheet.type : null;
 
   useEffect(() => {
     if (!authenticated || !authAdmin) return;
@@ -1309,40 +993,46 @@ export default function App() {
     const canTpl = authAdmin.isSuper || Boolean(authAdmin.permissions?.templates);
     const canAdmins = authAdmin.isSuper || Boolean(authAdmin.permissions?.admins);
 
+    // Fetch header & active landing view immediately without blocking main thread
     fetchBotInfo();
-    if (canDash) fetchDashboard();
-    if (canSub) fetchSubs();
-    if (canUsers) fetchUsers();
-    if (canEmoji) fetchEms();
-    if (canTpl) {
-      fetchMsgTemplates();
-      fetchBtnTemplates();
-    }
-    if (canAdmins) {
-      fetchAdmins();
-      fetchAiManage();
-    }
-    if (canAdmins || canTpl) {
-      fetchApConfig();
-    }
+    if (canDash && curRef.current === 0) fetchDashboard();
+    else if (canSub && curRef.current === 1) fetchSubs();
+    else if (canUsers && curRef.current === 2) fetchUsers();
 
+    // Defer secondary tab prefetches slightly so first paint & tap response are instant
+    const warmTimer = setTimeout(() => {
+      if (canDash && curRef.current !== 0) fetchDashboard();
+      if (canSub && curRef.current !== 1) fetchSubs();
+      if (canUsers && curRef.current !== 2) fetchUsers();
+      if (canEmoji) fetchEms();
+      if (canTpl) {
+        fetchMsgTemplates();
+        fetchBtnTemplates();
+      }
+      if (canAdmins) {
+        fetchAdmins();
+        fetchAiManage();
+      }
+      if (canAdmins || canTpl) {
+        fetchApConfig();
+      }
+    }, 220);
+
+    // Visibility-aware throttled polling for active tab only
     const pollTimer = setInterval(() => {
-      if (canDash) fetchDashboard();
-      if (canUsers) fetchUsers();
-    }, 2500);
+      if (document.hidden) return;
+      if (curRef.current === 0 && canDash) fetchDashboard();
+      if ((curRef.current === 2 || sheetTypeRef.current === 'user') && canUsers) fetchUsers();
+    }, 10000);
 
     const botTimer = setInterval(() => {
-      fetchBotInfo();
-    }, 30000);
-
-    const runtimeTimer = setInterval(() => {
-      setNowTick(Date.now());
-    }, 1000);
+      if (!document.hidden) fetchBotInfo();
+    }, 60000);
 
     return () => {
+      clearTimeout(warmTimer);
       clearInterval(pollTimer);
       clearInterval(botTimer);
-      clearInterval(runtimeTimer);
     };
   }, [
     authenticated,
@@ -1365,112 +1055,41 @@ export default function App() {
     if (!canAdmins) return;
     fetchAiManage();
     const aiPoll = setInterval(() => {
-      fetchAiManage();
-    }, 5000);
+      if (!document.hidden) fetchAiManage();
+    }, 12000);
     const livePoll = setInterval(() => {
-      fetchAiLiveStatus();
-    }, 1000);
+      if (!document.hidden) fetchAiLiveStatus();
+    }, 2500);
     return () => {
       clearInterval(aiPoll);
       clearInterval(livePoll);
     };
   }, [authenticated, authAdmin, cur, fetchAiManage, fetchAiLiveStatus]);
 
-  const view = useCallback((p: number, t: string, n: number) => {
-    setCur(p);
-    setNavIdx(n);
-    setTitle(t);
-    setDragNavHighlight(null);
-    if (pillRef.current) {
-      pillRef.current.style.transition = '';
-      pillRef.current.style.transform = `translateX(${n * 100}%)`;
-    }
-    if (mainRef.current) {
-      mainRef.current.scrollTop = 0;
-    }
-  }, []);
+  const view = useCallback(
+    (p: number, t: string, n: number) => {
+      setCur(p);
+      setNavIdx(n);
+      setTitle(t);
+      setDragNavHighlight(null);
+      if (pillRef.current) {
+        pillRef.current.style.transition = '';
+        pillRef.current.style.transform = `translateX(${n * 100}%)`;
+      }
+      if (mainRef.current) {
+        mainRef.current.scrollTop = 0;
+      }
+      if (p === 0) fetchDashboard();
+      else if (p === 1) fetchSubs();
+      else if (p === 2) fetchUsers();
+      else if (p === 4) fetchEms();
+      else if (p === 7) fetchMsgTemplates();
+      else if (p === 8) fetchBtnTemplates();
+    },
+    [fetchDashboard, fetchSubs, fetchUsers, fetchEms, fetchMsgTemplates, fetchBtnTemplates]
+  );
 
   useEffect(() => {
-    let liftTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastTapAt = 0;
-    let lastTapX = -1;
-    let lastTapY = -1;
-
-    const getClientCoords = (
-      ev: PointerEvent | TouchEvent | MouseEvent
-    ): { clientX: number; clientY: number } | null => {
-      if ('touches' in ev && ev.touches && ev.touches.length > 0) {
-        return { clientX: ev.touches[0].clientX, clientY: ev.touches[0].clientY };
-      }
-      if ('changedTouches' in ev && ev.changedTouches && ev.changedTouches.length > 0) {
-        return { clientX: ev.changedTouches[0].clientX, clientY: ev.changedTouches[0].clientY };
-      }
-      if ('clientX' in ev && typeof ev.clientX === 'number' && typeof ev.clientY === 'number') {
-        return { clientX: ev.clientX, clientY: ev.clientY };
-      }
-      return null;
-    };
-
-    const onPointerDown = (e: PointerEvent) => {
-      if (!e.isPrimary) return;
-      if (e.pointerType === 'mouse' && e.button !== 0) return;
-
-      const coords = getClientCoords(e);
-      if (!coords) return;
-
-      const now = Date.now();
-      if (
-        now - lastTapAt < 60 &&
-        Math.abs(coords.clientX - lastTapX) < 4 &&
-        Math.abs(coords.clientY - lastTapY) < 4
-      ) {
-        return;
-      }
-      lastTapAt = now;
-      lastTapX = coords.clientX;
-      lastTapY = coords.clientY;
-
-      const target = e.target as HTMLElement | null;
-      if (!target) return;
-
-      const btnTarget = target.closest('button,[role=button]') as HTMLElement | null;
-      if (btnTarget && !(btnTarget as HTMLButtonElement).disabled) {
-        const computed = getComputedStyle(btnTarget);
-        if (computed.position === 'static') {
-          btnTarget.style.position = 'relative';
-        }
-        if (computed.overflow !== 'hidden') {
-          btnTarget.style.overflow = 'hidden';
-        }
-
-        const rect = btnTarget.getBoundingClientRect();
-        const baseW = btnTarget.offsetWidth || rect.width;
-        const baseH = btnTarget.offsetHeight || rect.height;
-        const scaleX = baseW > 0 && rect.width > 0 ? rect.width / baseW : 1;
-        const scaleY = baseH > 0 && rect.height > 0 ? rect.height / baseH : 1;
-        const x = (coords.clientX - rect.left) / scaleX - btnTarget.clientLeft;
-        const y = (coords.clientY - rect.top) / scaleY - btnTarget.clientTop;
-        const d = Math.max(baseW, baseH) * 2;
-
-        const s = document.createElement('span');
-        s.className = 'rp';
-        s.style.cssText = `width:${d}px;height:${d}px;left:${x}px;top:${y}px`;
-        btnTarget.appendChild(s);
-
-        const cleanup = () => s.remove();
-        s.addEventListener('animationend', cleanup, { once: true });
-        setTimeout(cleanup, 700);
-      }
-
-      const cardTarget = target.closest('.hero,.tile,.stat') as HTMLElement | null;
-      if (cardTarget) {
-        document.querySelectorAll('.lift').forEach((x) => x !== cardTarget && x.classList.remove('lift'));
-        cardTarget.classList.add('lift');
-        if (liftTimer) clearTimeout(liftTimer);
-        liftTimer = setTimeout(() => cardTarget.classList.remove('lift'), 700);
-      }
-    };
-
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (e.key === 'Enter' && target && target.matches('[role=button]')) {
@@ -1480,13 +1099,9 @@ export default function App() {
         setSheet(null);
       }
     };
-
-    document.addEventListener('pointerdown', onPointerDown, { passive: true });
     document.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
-      if (liftTimer) clearTimeout(liftTimer);
     };
   }, []);
 
@@ -1611,24 +1226,32 @@ export default function App() {
     }
   };
 
-  const handleRemoveSub = (chatId: string) => {
-    setRemovingChatId(chatId);
-    setTimeout(async () => {
-      try {
-        const r = await apiFetch(`/api/force-sub/${encodeURIComponent(chatId)}`, {
-          method: 'DELETE'
-        });
-        if (r.ok) {
-          const data = await r.json();
-          if (Array.isArray(data.items)) setSubs(data.items);
-          else setSubs((prev) => prev.filter((s) => s.chat_id !== chatId));
-          fetchDashboard();
+  const handleRemoveSub = useCallback(
+    (chatId: string) => {
+      setRemovingChatId(chatId);
+      setTimeout(async () => {
+        try {
+          const r = await apiFetch(`/api/force-sub/${encodeURIComponent(chatId)}`, {
+            method: 'DELETE'
+          });
+          if (r.ok) {
+            const data = await r.json();
+            if (Array.isArray(data.items)) {
+              subsSigRef.current = '';
+              setSubs(data.items);
+            } else {
+              subsSigRef.current = '';
+              setSubs((prev) => prev.filter((s) => s.chat_id !== chatId));
+            }
+            fetchDashboard();
+          }
+        } finally {
+          setRemovingChatId(null);
         }
-      } finally {
-        setRemovingChatId(null);
-      }
-    }, 350);
-  };
+      }, 160);
+    },
+    [apiFetch, fetchDashboard]
+  );
 
   const handleAddEmoji = async () => {
     const e = stdEmojiInput.trim();
@@ -1654,6 +1277,7 @@ export default function App() {
         setSheetError(data.error || 'Could not add mapping');
         return;
       }
+      emsSigRef.current = '';
       if (Array.isArray(data.items)) setEms(data.items);
       else await fetchEms();
       await fetchDashboard();
@@ -1685,6 +1309,7 @@ export default function App() {
         setSheetError(data.error || 'Could not save mapping');
         return;
       }
+      emsSigRef.current = '';
       if (Array.isArray(data.items)) setEms(data.items);
       else await fetchEms();
       setSheet(null);
@@ -1695,19 +1320,66 @@ export default function App() {
     }
   };
 
-  const handleDeleteEmoji = async (key: string) => {
-    try {
-      const r = await apiFetch(`/api/bot-emojis/${encodeURIComponent(key)}`, {
-        method: 'DELETE'
-      });
-      const data = await r.json();
-      if (r.ok) {
-        if (Array.isArray(data.items)) setEms(data.items);
-        else setEms((prev) => prev.filter((item) => item.standard_emoji_key !== key));
-        await fetchDashboard();
-      }
-    } catch {}
-  };
+  const handleDeleteEmoji = useCallback(
+    async (key: string) => {
+      try {
+        const r = await apiFetch(`/api/bot-emojis/${encodeURIComponent(key)}`, {
+          method: 'DELETE'
+        });
+        const data = await r.json();
+        if (r.ok) {
+          emsSigRef.current = '';
+          if (Array.isArray(data.items)) setEms(data.items);
+          else setEms((prev) => prev.filter((item) => item.standard_emoji_key !== key));
+          await fetchDashboard();
+        }
+      } catch {}
+    },
+    [apiFetch, fetchDashboard]
+  );
+
+  const handleSelectUser = useCallback((userId: number, gradIdx: number) => {
+    setSheetError('');
+    setSheet({ type: 'user', userId, gradIdx });
+  }, []);
+
+  const handleOpenEditEmoji = useCallback((m: BotEmojiItem) => {
+    setSheetError('');
+    setEditEmojiIdInput(m.custom_emoji_id);
+    setSheet({ type: 'edit-emoji', item: m });
+  }, []);
+
+  const handleOpenEditMsgTemplate = useCallback((m: MessageTemplateItem) => {
+    setSheetError('');
+    setEditMsgText(m.text);
+    setSheet({ type: 'edit-message', item: m });
+  }, []);
+
+  const handleOpenEditBtnTemplate = useCallback((b: ButtonTemplateItem) => {
+    setSheetError('');
+    setEditBtnLabel(b.label);
+    setEditBtnEmoji(b.emoji || '');
+    setEditBtnStyle(b.style || 'primary');
+    setSheet({ type: 'edit-button', item: b });
+  }, []);
+
+  const handleOpenEditAdmin = useCallback((a: AdminAccountItem) => {
+    setSheetError('');
+    setAdminPasswordInput('');
+    setAdminPermsInput(
+      a.isSuper
+        ? buildAllPermsMap(true)
+        : {
+            dashboard: Boolean(a.permissions?.dashboard),
+            force_sub: Boolean(a.permissions?.force_sub),
+            users: Boolean(a.permissions?.users),
+            emoji: Boolean(a.permissions?.emoji),
+            templates: Boolean(a.permissions?.templates),
+            admins: Boolean(a.permissions?.admins)
+          }
+    );
+    setSheet({ type: 'edit-admin', item: a });
+  }, []);
 
   const handleToggleBan = async (user: UserItem) => {
     setSubmitting(true);
@@ -1942,27 +1614,31 @@ export default function App() {
     }
   };
 
-  const handleDeleteAdmin = async (adminId: string) => {
-    setSubmitting(true);
-    setSheetError('');
-    try {
-      const r = await apiFetch(`/api/admins/${encodeURIComponent(adminId)}`, {
-        method: 'DELETE'
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        setSheetError(data.error || 'Could not delete admin');
-        return;
+  const handleDeleteAdmin = useCallback(
+    async (adminId: string) => {
+      setSubmitting(true);
+      setSheetError('');
+      try {
+        const r = await apiFetch(`/api/admins/${encodeURIComponent(adminId)}`, {
+          method: 'DELETE'
+        });
+        const data = await r.json();
+        if (!r.ok) {
+          setSheetError(data.error || 'Could not delete admin');
+          return;
+        }
+        adminsSigRef.current = '';
+        if (Array.isArray(data.items)) setAdmins(data.items);
+        else setAdmins((prev) => prev.filter((a) => a.adminId !== adminId));
+        setSheet((prev) => (prev?.type === 'edit-admin' && prev.item.adminId === adminId ? null : prev));
+      } catch {
+        setSheetError('Network error');
+      } finally {
+        setSubmitting(false);
       }
-      if (Array.isArray(data.items)) setAdmins(data.items);
-      else setAdmins((prev) => prev.filter((a) => a.adminId !== adminId));
-      setSheet((prev) => (prev?.type === 'edit-admin' && prev.item.adminId === adminId ? null : prev));
-    } catch {
-      setSheetError('Network error');
-    } finally {
-      setSubmitting(false);
-    }
-  };
+    },
+    [apiFetch]
+  );
 
   const handleUpdateOwnerPresence = async (next: {
     manualStatus?: 'auto' | 'online' | 'offline';
@@ -2013,7 +1689,10 @@ export default function App() {
     setSheet({ type: 'add-ai-provider' });
   };
 
-  const openEditAiProvider = (item: SafeAiProviderItem, overrideModel?: string) => {
+  const aiProvidersRef = useRef(aiProviders);
+  aiProvidersRef.current = aiProviders;
+
+  const openEditAiProvider = useCallback((item: SafeAiProviderItem, overrideModel?: string) => {
     setProvTypeInput(item.provider);
     setProvLabelInput(item.label);
     setProvModelInput(overrideModel || item.model || AI_PROVIDER_META[item.provider].defaultModel);
@@ -2023,7 +1702,7 @@ export default function App() {
     setSheetError('');
     setAiProvError('');
     setSheet({ type: 'edit-ai-provider', item });
-  };
+  }, []);
 
   const handleSetPrimaryAiProvider = async (id: string) => {
     setAiSaving(true);
@@ -2106,83 +1785,93 @@ export default function App() {
     }
   };
 
-  const handleToggleAiProvider = async (item: SafeAiProviderItem) => {
-    setAiSaving(true);
-    setAiProvError('');
-    setAiProvNotice('');
-    try {
-      const r = await apiFetch(`/api/ai-manage/providers/${encodeURIComponent(item.id)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: !item.enabled })
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        setAiProvError(data.error || 'Could not toggle AI provider');
-        return;
+  const handleToggleAiProvider = useCallback(
+    async (item: SafeAiProviderItem) => {
+      setAiSaving(true);
+      setAiProvError('');
+      setAiProvNotice('');
+      try {
+        const r = await apiFetch(`/api/ai-manage/providers/${encodeURIComponent(item.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: !item.enabled })
+        });
+        const data = await r.json();
+        if (!r.ok) {
+          setAiProvError(data.error || 'Could not toggle AI provider');
+          return;
+        }
+        applyAiPayload(data);
+        setAiProvNotice(`${item.label} ${!item.enabled ? 'enabled' : 'disabled'}`);
+      } catch {
+        setAiProvError('Network error');
+      } finally {
+        setAiSaving(false);
       }
-      applyAiPayload(data);
-      setAiProvNotice(`${item.label} ${!item.enabled ? 'enabled' : 'disabled'}`);
-    } catch {
-      setAiProvError('Network error');
-    } finally {
-      setAiSaving(false);
-    }
-  };
+    },
+    [apiFetch, applyAiPayload]
+  );
 
-  const handleMoveAiProvider = async (id: string, delta: -1 | 1) => {
-    const idx = aiProviders.findIndex((p) => p.id === id);
-    const targetIdx = idx + delta;
-    if (idx < 0 || targetIdx < 0 || targetIdx >= aiProviders.length) return;
-    const nextOrder = aiProviders.map((p) => p.id);
-    const [moved] = nextOrder.splice(idx, 1);
-    nextOrder.splice(targetIdx, 0, moved);
+  const handleMoveAiProvider = useCallback(
+    async (id: string, delta: -1 | 1) => {
+      const list = aiProvidersRef.current;
+      const idx = list.findIndex((p) => p.id === id);
+      const targetIdx = idx + delta;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= list.length) return;
+      const nextOrder = list.map((p) => p.id);
+      const [moved] = nextOrder.splice(idx, 1);
+      nextOrder.splice(targetIdx, 0, moved);
 
-    setAiSaving(true);
-    setAiProvError('');
-    setAiProvNotice('');
-    try {
-      const r = await apiFetch('/api/ai-manage/providers/reorder', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ orderedIds: nextOrder })
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        setAiProvError(data.error || 'Could not reorder providers');
-        return;
+      setAiSaving(true);
+      setAiProvError('');
+      setAiProvNotice('');
+      try {
+        const r = await apiFetch('/api/ai-manage/providers/reorder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderedIds: nextOrder })
+        });
+        const data = await r.json();
+        if (!r.ok) {
+          setAiProvError(data.error || 'Could not reorder providers');
+          return;
+        }
+        applyAiPayload(data);
+        setAiProvNotice('Failover priority updated');
+      } catch {
+        setAiProvError('Network error');
+      } finally {
+        setAiSaving(false);
       }
-      applyAiPayload(data);
-      setAiProvNotice('Failover priority updated');
-    } catch {
-      setAiProvError('Network error');
-    } finally {
-      setAiSaving(false);
-    }
-  };
+    },
+    [apiFetch, applyAiPayload]
+  );
 
-  const handleDeleteAiProvider = async (id: string) => {
-    setAiSaving(true);
-    setAiProvError('');
-    setAiProvNotice('');
-    try {
-      const r = await apiFetch(`/api/ai-manage/providers/${encodeURIComponent(id)}`, {
-        method: 'DELETE'
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        setAiProvError(data.error || 'Could not delete AI provider');
-        return;
+  const handleDeleteAiProvider = useCallback(
+    async (id: string) => {
+      setAiSaving(true);
+      setAiProvError('');
+      setAiProvNotice('');
+      try {
+        const r = await apiFetch(`/api/ai-manage/providers/${encodeURIComponent(id)}`, {
+          method: 'DELETE'
+        });
+        const data = await r.json();
+        if (!r.ok) {
+          setAiProvError(data.error || 'Could not delete AI provider');
+          return;
+        }
+        applyAiPayload(data);
+        setSheet((prev) => (prev?.type === 'edit-ai-provider' && prev.item.id === id ? null : prev));
+        setAiProvNotice('AI provider removed');
+      } catch {
+        setAiProvError('Network error');
+      } finally {
+        setAiSaving(false);
       }
-      applyAiPayload(data);
-      setSheet((prev) => (prev?.type === 'edit-ai-provider' && prev.item.id === id ? null : prev));
-      setAiProvNotice('AI provider removed');
-    } catch {
-      setAiProvError('Network error');
-    } finally {
-      setAiSaving(false);
-    }
-  };
+    },
+    [apiFetch, applyAiPayload]
+  );
 
   const handleClearAiCooldowns = async () => {
     setAiSaving(true);
@@ -2242,7 +1931,7 @@ export default function App() {
     setSheet({ type: 'add-ai-instruction' });
   };
 
-  const openEditAiRule = (item: AiInstructionItem) => {
+  const openEditAiRule = useCallback((item: AiInstructionItem) => {
     setAiRuleLabelInput(item.label || '');
     setAiRuleTextInput(item.text);
     setAiRuleEnabledInput(item.enabled !== false);
@@ -2250,7 +1939,7 @@ export default function App() {
     setAiError('');
     setAiNotice('');
     setSheet({ type: 'edit-ai-instruction', item });
-  };
+  }, []);
 
   const handleSaveAiRule = async () => {
     const isAdd = sheet?.type === 'add-ai-instruction';
@@ -2304,51 +1993,57 @@ export default function App() {
     }
   };
 
-  const handleToggleAiRule = async (item: AiInstructionItem) => {
-    setAiSaving(true);
-    setAiError('');
-    setAiNotice('');
-    try {
-      const r = await apiFetch(`/api/ai-manage/items/${encodeURIComponent(item.id)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: !item.enabled })
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        setAiError(data.error || 'Could not update instruction rule');
-        return;
+  const handleToggleAiRule = useCallback(
+    async (item: AiInstructionItem) => {
+      setAiSaving(true);
+      setAiError('');
+      setAiNotice('');
+      try {
+        const r = await apiFetch(`/api/ai-manage/items/${encodeURIComponent(item.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: !item.enabled })
+        });
+        const data = await r.json();
+        if (!r.ok) {
+          setAiError(data.error || 'Could not update instruction rule');
+          return;
+        }
+        applyAiPayload(data);
+        setAiNotice(!item.enabled ? 'Prompt enabled' : 'Prompt paused');
+      } catch {
+        setAiError('Network error');
+      } finally {
+        setAiSaving(false);
       }
-      applyAiPayload(data);
-      setAiNotice(!item.enabled ? 'Prompt enabled' : 'Prompt paused');
-    } catch {
-      setAiError('Network error');
-    } finally {
-      setAiSaving(false);
-    }
-  };
+    },
+    [apiFetch, applyAiPayload]
+  );
 
-  const handleDeleteAiRule = async (id: string) => {
-    setAiSaving(true);
-    setAiError('');
-    setAiNotice('');
-    try {
-      const r = await apiFetch(`/api/ai-manage/items/${encodeURIComponent(id)}`, {
-        method: 'DELETE'
-      });
-      const data = await r.json();
-      if (!r.ok) {
-        setAiError(data.error || 'Could not delete instruction rule');
-        return;
+  const handleDeleteAiRule = useCallback(
+    async (id: string) => {
+      setAiSaving(true);
+      setAiError('');
+      setAiNotice('');
+      try {
+        const r = await apiFetch(`/api/ai-manage/items/${encodeURIComponent(id)}`, {
+          method: 'DELETE'
+        });
+        const data = await r.json();
+        if (!r.ok) {
+          setAiError(data.error || 'Could not delete instruction rule');
+          return;
+        }
+        applyAiPayload(data);
+        setAiNotice('Instruction removed');
+      } catch {
+        setAiError('Network error');
+      } finally {
+        setAiSaving(false);
       }
-      applyAiPayload(data);
-      setAiNotice('Instruction removed');
-    } catch {
-      setAiError('Network error');
-    } finally {
-      setAiSaving(false);
-    }
-  };
+    },
+    [apiFetch, applyAiPayload]
+  );
 
   const handleClearAiInstructions = async () => {
     setAiSaving(true);
@@ -2537,8 +2232,20 @@ export default function App() {
     applyPalette(nextSel, merged, true);
   };
 
+  const deferredQuery = useDeferredValue(query);
+  const deferredMsgQuery = useDeferredValue(msgQuery);
+  const deferredBtnQuery = useDeferredValue(btnQuery);
+
+  const styleByValue = useMemo(() => {
+    const m = new Map<string, { label: string; color: string }>();
+    for (const opt of STYLE_OPTIONS) {
+      m.set(opt.value, { label: opt.label, color: opt.color });
+    }
+    return m;
+  }, []);
+
   const filteredUsers = useMemo(() => {
-    const k = query.trim().toLowerCase();
+    const k = deferredQuery.trim().toLowerCase();
     return users
       .map((u, i) => ({ u, i }))
       .filter(
@@ -2546,10 +2253,10 @@ export default function App() {
           (mode === 'ban' ? u.banned : !u.banned) &&
           (!k || (u.name + u.username + u.id).toLowerCase().includes(k))
       );
-  }, [users, mode, query]);
+  }, [users, mode, deferredQuery]);
 
   const filteredMessages = useMemo(() => {
-    const k = msgQuery.trim().toLowerCase();
+    const k = deferredMsgQuery.trim().toLowerCase();
     if (!k) return msgTemplates;
     return msgTemplates.filter(
       (m) =>
@@ -2557,10 +2264,10 @@ export default function App() {
         m.category.toLowerCase().includes(k) ||
         m.text.toLowerCase().includes(k)
     );
-  }, [msgTemplates, msgQuery]);
+  }, [msgTemplates, deferredMsgQuery]);
 
   const filteredButtons = useMemo(() => {
-    const k = btnQuery.trim().toLowerCase();
+    const k = deferredBtnQuery.trim().toLowerCase();
     return btnTemplates.filter(
       (b) =>
         b.kind === btnKindTab &&
@@ -2569,12 +2276,11 @@ export default function App() {
           b.groupName.toLowerCase().includes(k) ||
           b.emoji.includes(k))
     );
-  }, [btnTemplates, btnKindTab, btnQuery]);
+  }, [btnTemplates, btnKindTab, deferredBtnQuery]);
 
   const pct = dash.totalUsers > 0 ? dash.onlineUsers / dash.totalUsers : 0;
   const dashOffset = 226.2 * (1 - pct);
   const pctLabel = `${Math.round(pct * 100)}%`;
-  const runtimeLabel = formatRuntimeShort(nowTick - (dash.startTime || nowTick));
 
   const activeSheetUser =
     sheet && sheet.type === 'user' ? users.find((u) => u.id === sheet.userId) || null : null;
@@ -2694,11 +2400,7 @@ export default function App() {
         />
       ) : null}
 
-      <div className="bg">
-        <i />
-        <i />
-        <i />
-      </div>
+      <div className="bg" aria-hidden="true" />
 
       <div className="app">
         <header className="g">
@@ -2736,1437 +2438,1128 @@ export default function App() {
         </button>
 
         <main ref={mainRef}>
-          <section className={`pg${cur === 0 ? ' on' : ''}`} id="p0">
-            {!can('dashboard') ? (
-              <div className="empty">Access restricted for this admin</div>
-            ) : (
-              <>
-                <div className="g hero">
-                  <div className="hero-head">
-                    <div
-                      className="ic"
-                      style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}
-                    >
-                      <Icon name="users" />
-                    </div>
-                    <span className="hl2">Users</span>
-                  </div>
-                  <b id="hu">{nf(dash.totalUsers)}</b>
-                  <div className="ring">
-                    <svg viewBox="0 0 86 86">
-                      <defs>
-                        <linearGradient id="rg" x1="0" y1="0" x2="1" y2="1">
-                          <stop offset="0" stopColor="#3ddc84" />
-                          <stop offset="1" stopColor="#4de1d0" />
-                        </linearGradient>
-                      </defs>
-                      <circle
-                        cx="43"
-                        cy="43"
-                        r="36"
-                        fill="none"
-                        stroke="rgba(128,140,170,.28)"
-                        strokeWidth="8"
-                      />
-                      <circle
-                        id="ron"
-                        cx="43"
-                        cy="43"
-                        r="36"
-                        fill="none"
-                        stroke="url(#rg)"
-                        strokeWidth="8"
-                        strokeLinecap="round"
-                        strokeDasharray="226.2"
-                        strokeDashoffset={dashOffset}
-                      />
-                    </svg>
-                    <em id="rp">{pctLabel}</em>
-                  </div>
-                </div>
-
-                <div className="g stat">
-                  <div className="st">
-                    <i className="lamp on" />
-                    <div>
-                      <b id="on">{nf(dash.onlineUsers)}</b>
-                      <small>Online users</small>
-                    </div>
-                  </div>
-                  <div className="sep" />
-                  <div className="st">
-                    <i className="lamp off" />
-                    <div>
-                      <b id="off">{nf(dash.offlineUsers)}</b>
-                      <small>Offline users</small>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="grid">
-                  <div className="g tile">
-                    <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--c))' }}>
-                      <Icon name="lock" />
-                    </div>
-                    <div>
-                      <b id="hf">{nf(dash.forceSubCount)}</b>
-                      <span>Force Sub</span>
-                    </div>
-                  </div>
-                  <div className="g tile">
-                    <div className="ic" style={{ background: 'linear-gradient(140deg,var(--d),var(--c))' }}>
-                      <Icon name="spark" />
-                    </div>
-                    <div>
-                      <b id="hp">{nf(dash.postEmojiCount)}</b>
-                      <span>Post Emoji</span>
-                    </div>
-                  </div>
-                  <div className="g tile">
-                    <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--b))' }}>
-                      <Icon name="spark" />
-                    </div>
-                    <div>
-                      <b id="hb">{nf(dash.botEmojiCount)}</b>
-                      <span>Bot Emoji</span>
-                    </div>
-                  </div>
-                  <div className="g tile">
-                    <div className="ic" style={{ background: 'linear-gradient(140deg,var(--c),var(--d))' }}>
-                      <Icon name="clock" />
-                    </div>
-                    <div>
-                      <b style={{ fontSize: 24, lineHeight: 1.2 }}>{runtimeLabel}</b>
-                      <span>Runtime</span>
-                    </div>
-                  </div>
-                </div>
-              </>
-            )}
-          </section>
-
-          <section className={`pg${cur === 1 ? ' on' : ''}`} id="p1">
-            {!can('force_sub') ? (
-              <div className="empty">Access restricted for this admin</div>
-            ) : (
-              <div id="fl">
-                {subs.length ? (
-                  subs.map((s, i) => {
-                    const displayTitle = s.title || s.username || s.chat_id;
-                    const displaySub = s.username || s.chat_id;
-                    return (
+          {cur === 0 ? (
+            <section className="pg on" id="p0">
+              {!can('dashboard') ? (
+                <div className="empty">Access restricted for this admin</div>
+              ) : (
+                <>
+                  <div className="g hero">
+                    <div className="hero-head">
                       <div
+                        className="ic"
+                        style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}
+                      >
+                        <Icon name="users" />
+                      </div>
+                      <span className="hl2">Users</span>
+                    </div>
+                    <b id="hu">{nf(dash.totalUsers)}</b>
+                    <div className="ring">
+                      <svg viewBox="0 0 86 86">
+                        <defs>
+                          <linearGradient id="rg" x1="0" y1="0" x2="1" y2="1">
+                            <stop offset="0" stopColor="#3ddc84" />
+                            <stop offset="1" stopColor="#4de1d0" />
+                          </linearGradient>
+                        </defs>
+                        <circle
+                          cx="43"
+                          cy="43"
+                          r="36"
+                          fill="none"
+                          stroke="rgba(128,140,170,.28)"
+                          strokeWidth="8"
+                        />
+                        <circle
+                          id="ron"
+                          cx="43"
+                          cy="43"
+                          r="36"
+                          fill="none"
+                          stroke="url(#rg)"
+                          strokeWidth="8"
+                          strokeLinecap="round"
+                          strokeDasharray="226.2"
+                          strokeDashoffset={dashOffset}
+                        />
+                      </svg>
+                      <em id="rp">{pctLabel}</em>
+                    </div>
+                  </div>
+
+                  <div className="g stat">
+                    <div className="st">
+                      <i className="lamp on" />
+                      <div>
+                        <b id="on">{nf(dash.onlineUsers)}</b>
+                        <small>Online users</small>
+                      </div>
+                    </div>
+                    <div className="sep" />
+                    <div className="st">
+                      <i className="lamp off" />
+                      <div>
+                        <b id="off">{nf(dash.offlineUsers)}</b>
+                        <small>Offline users</small>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid">
+                    <div className="g tile">
+                      <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--c))' }}>
+                        <Icon name="lock" />
+                      </div>
+                      <div>
+                        <b id="hf">{nf(dash.forceSubCount)}</b>
+                        <span>Force Sub</span>
+                      </div>
+                    </div>
+                    <div className="g tile">
+                      <div className="ic" style={{ background: 'linear-gradient(140deg,var(--d),var(--c))' }}>
+                        <Icon name="spark" />
+                      </div>
+                      <div>
+                        <b id="hp">{nf(dash.postEmojiCount)}</b>
+                        <span>Post Emoji</span>
+                      </div>
+                    </div>
+                    <div className="g tile">
+                      <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--b))' }}>
+                        <Icon name="spark" />
+                      </div>
+                      <div>
+                        <b id="hb">{nf(dash.botEmojiCount)}</b>
+                        <span>Bot Emoji</span>
+                      </div>
+                    </div>
+                    <div className="g tile">
+                      <div className="ic" style={{ background: 'linear-gradient(140deg,var(--c),var(--d))' }}>
+                        <Icon name="clock" />
+                      </div>
+                      <div>
+                        <RuntimeClock
+                          startTime={dash.startTime}
+                          active={cur === 0 && can('dashboard') && !gateOpen}
+                        />
+                        <span>Runtime</span>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </section>
+          ) : null}
+
+          {cur === 1 ? (
+            <section className="pg on" id="p1">
+              {!can('force_sub') ? (
+                <div className="empty">Access restricted for this admin</div>
+              ) : (
+                <div id="fl">
+                  {subs.length ? (
+                    subs.map((s, i) => (
+                      <ForceSubRowItem
                         key={s.chat_id}
-                        className={`g row${removingChatId === s.chat_id ? ' out' : ''}`}
-                      >
-                        <div
-                          className="av"
-                          style={{ background: `linear-gradient(140deg,${GRADS[i % 5]})` }}
-                        >
-                          {displayTitle[0]?.toUpperCase() || 'C'}
-                        </div>
-                        <div className="tx">
-                          <b>{displayTitle}</b>
-                          <small>{displaySub}</small>
-                        </div>
-                        <button
-                          className="btn r"
-                          aria-label="Remove"
-                          onClick={() => handleRemoveSub(s.chat_id)}
-                        >
-                          <Icon name="trash" />
-                        </button>
-                      </div>
-                    );
-                  })
-                ) : (
-                  <div className="empty">No channels yet</div>
-                )}
-              </div>
-            )}
-          </section>
-
-          <section className={`pg${cur === 2 ? ' on' : ''}`} id="p2">
-            {!can('users') ? (
-              <div className="empty">Access restricted for this admin</div>
-            ) : (
-              <>
-                <label className="g search">
-                  <Icon name="search" />
-                  <input
-                    id="q"
-                    placeholder="Search"
-                    autoComplete="off"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                  />
-                </label>
-                <div className="g seg" id="seg">
-                  <div
-                    className="pill"
-                    id="sp"
-                    style={{ transform: `translateX(${mode === 'ban' ? 100 : 0}%)` }}
-                  />
-                  <button
-                    data-m="active"
-                    className={mode === 'active' ? 'on' : ''}
-                    onClick={() => setMode('active')}
-                  >
-                    Active user
-                  </button>
-                  <button
-                    data-m="ban"
-                    className={mode === 'ban' ? 'on' : ''}
-                    onClick={() => setMode('ban')}
-                  >
-                    Ban user
-                  </button>
-                </div>
-                <div id="ul">
-                  {filteredUsers.length ? (
-                    filteredUsers.map(({ u, i }, r) => (
-                      <div
-                        key={u.id}
-                        className={`g row${u.banned ? ' ban' : ''}`}
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => {
-                          setSheetError('');
-                          setSheet({ type: 'user', userId: u.id, gradIdx: i });
-                        }}
-                      >
-                        <TelegramAvatar
-                          target={u.id}
-                          name={u.name}
-                          sizeClass="av"
-                          style={{ background: `linear-gradient(140deg,${GRADS[i % 5]})` }}
-                        >
-                          {mode === 'active' && r < 3 ? (
-                            <span className="rk" style={{ background: MEDALS[r] }}>
-                              {r + 1}
-                            </span>
-                          ) : null}
-                        </TelegramAvatar>
-                        <div className="tx">
-                          <b>{u.name}</b>
-                          <small>{u.banned ? 'Banned' : u.username || 'No username'}</small>
-                        </div>
-                        <div className="use">
-                          <b>{nf(u.uses)}</b>
-                          <small>uses</small>
-                        </div>
-                      </div>
+                        item={s}
+                        index={i}
+                        removing={removingChatId === s.chat_id}
+                        onRemove={handleRemoveSub}
+                      />
                     ))
                   ) : (
-                    <div className="empty">
-                      {mode === 'ban' ? 'No banned users' : 'No active users'}
-                    </div>
+                    <div className="empty">No channels yet</div>
                   )}
                 </div>
-              </>
-            )}
-          </section>
+              )}
+            </section>
+          ) : null}
 
-          <section className={`pg${cur === 3 ? ' on' : ''}`} id="p3">
-            {authAdmin ? (
-              <div className="g row more-prof" id="moreProfile">
-                {authenticated && profileNumericId ? (
-                  <TelegramAvatar
-                    target={profileNumericId}
-                    name={profileDisplayName}
-                    sizeClass="av more-prof-av"
-                    style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}
-                  />
-                ) : (
-                  <div
-                    className="av more-prof-av"
-                    style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}
-                  >
-                    {(profileDisplayName[0] || 'A').toUpperCase()}
-                  </div>
-                )}
-                <div className="tx">
-                  <b>{profileDisplayName}</b>
-                </div>
-                <span className="more-prof-role-box">{profileRoleLabel}</span>
-              </div>
-            ) : null}
-            {can('admins') ? (
-              <div
-                className="g row"
-                id="goAd"
-                role="button"
-                tabIndex={0}
-                onClick={() => {
-                  fetchAdmins();
-                  view(9, 'Admin', 3);
-                }}
-              >
-                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--c),var(--b))' }}>
-                  <Icon name="shield" />
-                </div>
-                <div className="tx">
-                  <b>Admin</b>
-                </div>
-                <span className="arr">
-                  <Icon name="chev" />
-                </span>
-              </div>
-            ) : null}
-            {can('admins') ? (
-              <div
-                className="g row"
-                id="goAi"
-                role="button"
-                tabIndex={0}
-                onClick={() => {
-                  setAiNotice('');
-                  setAiError('');
-                  setAiProvNotice('');
-                  setAiProvError('');
-                  setAiSubSection('overview');
-                  fetchAiManage();
-                  view(10, 'AI Management', 3);
-                }}
-              >
-                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
-                  <Icon name="bot" />
-                </div>
-                <div className="tx">
-                  <b>AI Management</b>
-                </div>
-                <span className="arr">
-                  <Icon name="chev" />
-                </span>
-              </div>
-            ) : null}
-            {can('admins') || can('templates') ? (
-              <div
-                className="g row"
-                id="goAp"
-                role="button"
-                tabIndex={0}
-                onClick={() => {
-                  setApNotice('');
-                  setApError('');
-                  fetchApConfig();
-                  view(11, 'Link Setup (/ap)', 3);
-                }}
-              >
-                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--c))' }}>
-                  <Icon name="link" />
-                </div>
-                <div className="tx">
-                  <b>Link Setup (/ap)</b>
-                </div>
-                <span className="arr">
-                  <Icon name="chev" />
-                </span>
-              </div>
-            ) : null}
-            {can('emoji') ? (
-              <div
-                className="g row"
-                id="goEm"
-                role="button"
-                tabIndex={0}
-                onClick={() => view(4, 'Emoji', 3)}
-              >
-                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--b))' }}>
-                  <Icon name="spark" />
-                </div>
-                <div className="tx">
-                  <b>Emoji</b>
-                </div>
-                <span className="arr">
-                  <Icon name="chev" />
-                </span>
-              </div>
-            ) : null}
-            {can('templates') ? (
-              <div
-                className="g row"
-                id="goTpl"
-                role="button"
-                tabIndex={0}
-                onClick={() => view(6, 'Message Template', 3)}
-              >
-                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--c))' }}>
-                  <Icon name="tpl" />
-                </div>
-                <div className="tx">
-                  <b>Message Template</b>
-                </div>
-                <span className="arr">
-                  <Icon name="chev" />
-                </span>
-              </div>
-            ) : null}
-            <div
-              className="g row"
-              id="goDe"
-              role="button"
-              tabIndex={0}
-              onClick={() => view(5, 'Design', 3)}
-            >
-              <div className="ic" style={{ background: 'linear-gradient(140deg,var(--c),var(--d))' }}>
-                <Icon name="pal" />
-              </div>
-              <div className="tx">
-                <b>Design</b>
-              </div>
-              <span className="arr">
-                <Icon name="chev" />
-              </span>
-            </div>
-            <div
-              className="g row"
-              id="goLogout"
-              role="button"
-              tabIndex={0}
-              onClick={handleLogout}
-            >
-              <div className="ic" style={{ background: 'linear-gradient(140deg,var(--d),var(--c))' }}>
-                <Icon name="logout" />
-              </div>
-              <div className="tx">
-                <b>Logout</b>
-              </div>
-              <span className="arr">
-                <Icon name="chev" />
-              </span>
-            </div>
-          </section>
-
-          <section className={`pg${cur === 4 ? ' on' : ''}`} id="p4">
-            <div id="el">
-              {ems.length ? (
-                ems.map((m) => (
-                  <div key={m.standard_emoji_key} className="g row">
-                    <div className="em">{m.standard_emoji}</div>
-                    <span className="arr">
-                      <Icon name="chev" />
-                    </span>
-                    <div className="em" style={{ width: 'auto' }}>
-                      <CustomEmojiMark
-                        customEmojiId={m.custom_emoji_id}
-                        fallbackEmoji={m.fallback_emoji || m.standard_emoji}
-                      />
-                    </div>
-                    <div className="tx">
-                      <small
-                        style={{
-                          direction: 'ltr',
-                          display: 'block',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis'
-                        }}
-                      >
-                        {m.custom_emoji_id}
-                      </small>
-                    </div>
+          {cur === 2 ? (
+            <section className="pg on" id="p2">
+              {!can('users') ? (
+                <div className="empty">Access restricted for this admin</div>
+              ) : (
+                <>
+                  <label className="g search">
+                    <Icon name="search" />
+                    <input
+                      id="q"
+                      placeholder="Search"
+                      autoComplete="off"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                    />
+                  </label>
+                  <div className="g seg" id="seg">
+                    <div
+                      className="pill"
+                      id="sp"
+                      style={{ transform: `translateX(${mode === 'ban' ? 100 : 0}%)` }}
+                    />
                     <button
-                      className="btn"
-                      aria-label="Edit"
-                      onClick={() => {
-                        setSheetError('');
-                        setEditEmojiIdInput(m.custom_emoji_id);
-                        setSheet({ type: 'edit-emoji', item: m });
-                      }}
+                      data-m="active"
+                      className={mode === 'active' ? 'on' : ''}
+                      onClick={() => setMode('active')}
                     >
-                      <Icon name="edit" />
+                      Active user
                     </button>
                     <button
-                      className="btn r"
-                      aria-label="Delete"
-                      onClick={() => handleDeleteEmoji(m.standard_emoji_key)}
+                      data-m="ban"
+                      className={mode === 'ban' ? 'on' : ''}
+                      onClick={() => setMode('ban')}
                     >
-                      <Icon name="trash" />
+                      Ban user
                     </button>
                   </div>
-                ))
-              ) : (
-                <div className="empty">No mappings yet</div>
-              )}
-            </div>
-          </section>
-
-          <section className={`pg${cur === 5 ? ' on' : ''}`} id="p5">
-            <div id="pl">
-              <button
-                className="g sw add"
-                aria-label="New design"
-                onClick={openCreatePalette}
-              >
-                <Icon name="plus" />
-              </button>
-              {allPals.map((p, i) => (
-                <button
-                  key={`${p.n}-${i}`}
-                  className={`g sw${i === selPal ? ' on' : ''}`}
-                  aria-label={p.n}
-                  style={{ background: `linear-gradient(135deg,${p.v.join(',')})` }}
-                  onClick={() => applyPalette(i, allPals, true)}
-                >
-                  {i === selPal ? <Icon name="check" /> : null}
-                  {i >= BUILTIN_PALS.length ? (
-                    <span
-                      className="x"
-                      role="button"
-                      aria-label="Delete"
-                      onClick={(e) => handleDeleteCustomPalette(i, e)}
-                    >
-                      <Icon name="trash" />
-                    </span>
-                  ) : null}
-                </button>
-              ))}
-            </div>
-          </section>
-
-          {/* Page 6: Message Template Menu */}
-          <section className={`pg${cur === 6 ? ' on' : ''}`} id="p6">
-            <div
-              className="g row"
-              id="goEditMsg"
-              role="button"
-              tabIndex={0}
-              onClick={() => {
-                setMsgQuery('');
-                view(7, 'Edit Message', 3);
-              }}
-            >
-              <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
-                <Icon name="msg" />
-              </div>
-              <div className="tx">
-                <b>Edit Message</b>
-              </div>
-              <span className="arr">
-                <Icon name="chev" />
-              </span>
-            </div>
-            <div
-              className="g row"
-              id="goEditBtn"
-              role="button"
-              tabIndex={0}
-              onClick={() => {
-                setBtnQuery('');
-                view(8, 'Edit Button', 3);
-              }}
-            >
-              <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--d))' }}>
-                <Icon name="btnic" />
-              </div>
-              <div className="tx">
-                <b>Edit Button</b>
-              </div>
-              <span className="arr">
-                <Icon name="chev" />
-              </span>
-            </div>
-          </section>
-
-          {/* Page 7: Edit Message List */}
-          <section className={`pg${cur === 7 ? ' on' : ''}`} id="p7">
-            <label className="g search">
-              <Icon name="search" />
-              <input
-                placeholder="Search messages"
-                autoComplete="off"
-                value={msgQuery}
-                onChange={(e) => setMsgQuery(e.target.value)}
-              />
-            </label>
-            <div id="ml">
-              {filteredMessages.length ? (
-                filteredMessages.map((m, idx) => (
-                  <div
-                    key={m.key}
-                    className="g row"
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => {
-                      setSheetError('');
-                      setEditMsgText(m.text);
-                      setSheet({ type: 'edit-message', item: m });
-                    }}
-                  >
-                    <div
-                      className="ic"
-                      style={{
-                        flex: 'none',
-                        background: `linear-gradient(140deg,${GRADS[idx % 5]})`
-                      }}
-                    >
-                      <Icon name="msg" />
-                    </div>
-                    <div className="tx">
-                      <b>{m.label}</b>
-                      <small style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        <MappedEmojiText text={m.text.replace(/\n+/g, ' • ')} emojiMap={emojiMap} />
-                      </small>
-                    </div>
-                    <span className="arr">
-                      <Icon name="edit" />
-                    </span>
+                  <div id="ul">
+                    {filteredUsers.length ? (
+                      filteredUsers.map(({ u, i }, r) => (
+                        <UserRowItem
+                          key={u.id}
+                          user={u}
+                          origIdx={i}
+                          rankIdx={r}
+                          showMedal={mode === 'active'}
+                          onSelect={handleSelectUser}
+                        />
+                      ))
+                    ) : (
+                      <div className="empty">
+                        {mode === 'ban' ? 'No banned users' : 'No active users'}
+                      </div>
+                    )}
                   </div>
-                ))
-              ) : (
-                <div className="empty">No matching messages</div>
+                </>
               )}
-            </div>
-          </section>
+            </section>
+          ) : null}
 
-          {/* Page 8: Edit Button List */}
-          <section className={`pg${cur === 8 ? ' on' : ''}`} id="p8">
-            <div className="g seg" id="btnSeg">
-              <div
-                className="pill"
-                style={{ transform: `translateX(${btnKindTab === 'keyboard' ? 100 : 0}%)` }}
-              />
-              <button
-                className={btnKindTab === 'inline' ? 'on' : ''}
-                onClick={() => setBtnKindTab('inline')}
-              >
-                Inline Buttons
-              </button>
-              <button
-                className={btnKindTab === 'keyboard' ? 'on' : ''}
-                onClick={() => setBtnKindTab('keyboard')}
-              >
-                Keyboard Buttons
-              </button>
-            </div>
-            <label className="g search">
-              <Icon name="search" />
-              <input
-                placeholder="Search buttons"
-                autoComplete="off"
-                value={btnQuery}
-                onChange={(e) => setBtnQuery(e.target.value)}
-              />
-            </label>
-            <div id="bl">
-              {filteredButtons.length ? (
-                filteredButtons.map((b) => {
-                  const stOpt =
-                    STYLE_OPTIONS.find((opt) => opt.value === b.style) || STYLE_OPTIONS[0];
-                  return (
+          {cur === 3 ? (
+            <section className="pg on" id="p3">
+              {authAdmin ? (
+                <div className="g row more-prof" id="moreProfile">
+                  {authenticated && profileNumericId ? (
+                    <TelegramAvatar
+                      target={profileNumericId}
+                      name={profileDisplayName}
+                      sizeClass="av more-prof-av"
+                      style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}
+                    />
+                  ) : (
                     <div
-                      key={b.key}
-                      className="g row"
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => {
-                        setSheetError('');
-                        setEditBtnLabel(b.label);
-                        setEditBtnEmoji(b.emoji || '');
-                        setEditBtnStyle(b.style || 'primary');
-                        setSheet({ type: 'edit-button', item: b });
-                      }}
+                      className="av more-prof-av"
+                      style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}
                     >
-                      <div className="em">
-                        <MappedEmoji emoji={b.emoji} emojiMap={emojiMap} />
-                      </div>
-                      <div className="tx">
-                        <b>
-                          <MappedEmojiText text={b.label} emojiMap={emojiMap} />
-                        </b>
-                        <small style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <span>{b.groupName}</span>
-                          <span>•</span>
-                          <span
-                            className="st-dot"
-                            style={{ background: stOpt.color, display: 'inline-block' }}
-                          />
-                          <span>{stOpt.label}</span>
-                        </small>
-                      </div>
-                      <span className="arr">
-                        <Icon name="edit" />
-                      </span>
+                      {(profileDisplayName[0] || 'A').toUpperCase()}
                     </div>
-                  );
-                })
-              ) : (
-                <div className="empty">No matching buttons</div>
-              )}
-            </div>
-          </section>
-          {/* Page 9: Admin Management */}
-          <section className={`pg${cur === 9 ? ' on' : ''}`} id="p9">
-            {!can('admins') ? (
-              <div className="empty">Access restricted for this admin</div>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="g row add-admin-top"
-                  id="addAdminTop"
-                  onClick={openAddAdminSheet}
+                  )}
+                  <div className="tx">
+                    <b>{profileDisplayName}</b>
+                  </div>
+                  <span className="more-prof-role-box">{profileRoleLabel}</span>
+                </div>
+              ) : null}
+              {can('admins') ? (
+                <div
+                  className="g row"
+                  id="goAd"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    fetchAdmins();
+                    view(9, 'Admin', 3);
+                  }}
                 >
-                  <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
-                    <Icon name="plus" />
+                  <div className="ic" style={{ background: 'linear-gradient(140deg,var(--c),var(--b))' }}>
+                    <Icon name="shield" />
                   </div>
                   <div className="tx">
-                    <b>Add Admin</b>
+                    <b>Admin</b>
                   </div>
                   <span className="arr">
                     <Icon name="chev" />
                   </span>
+                </div>
+              ) : null}
+              {can('admins') ? (
+                <div
+                  className="g row"
+                  id="goAi"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setAiNotice('');
+                    setAiError('');
+                    setAiProvNotice('');
+                    setAiProvError('');
+                    setAiSubSection('overview');
+                    fetchAiManage();
+                    view(10, 'AI Management', 3);
+                  }}
+                >
+                  <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
+                    <Icon name="bot" />
+                  </div>
+                  <div className="tx">
+                    <b>AI Management</b>
+                  </div>
+                  <span className="arr">
+                    <Icon name="chev" />
+                  </span>
+                </div>
+              ) : null}
+              {can('admins') || can('templates') ? (
+                <div
+                  className="g row"
+                  id="goAp"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    setApNotice('');
+                    setApError('');
+                    fetchApConfig();
+                    view(11, 'Link Setup (/ap)', 3);
+                  }}
+                >
+                  <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--c))' }}>
+                    <Icon name="link" />
+                  </div>
+                  <div className="tx">
+                    <b>Link Setup (/ap)</b>
+                  </div>
+                  <span className="arr">
+                    <Icon name="chev" />
+                  </span>
+                </div>
+              ) : null}
+              {can('emoji') ? (
+                <div
+                  className="g row"
+                  id="goEm"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => view(4, 'Emoji', 3)}
+                >
+                  <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--b))' }}>
+                    <Icon name="spark" />
+                  </div>
+                  <div className="tx">
+                    <b>Emoji</b>
+                  </div>
+                  <span className="arr">
+                    <Icon name="chev" />
+                  </span>
+                </div>
+              ) : null}
+              {can('templates') ? (
+                <div
+                  className="g row"
+                  id="goTpl"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => view(6, 'Message Template', 3)}
+                >
+                  <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--c))' }}>
+                    <Icon name="tpl" />
+                  </div>
+                  <div className="tx">
+                    <b>Message Template</b>
+                  </div>
+                  <span className="arr">
+                    <Icon name="chev" />
+                  </span>
+                </div>
+              ) : null}
+              <div
+                className="g row"
+                id="goDe"
+                role="button"
+                tabIndex={0}
+                onClick={() => view(5, 'Design', 3)}
+              >
+                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--c),var(--d))' }}>
+                  <Icon name="pal" />
+                </div>
+                <div className="tx">
+                  <b>Design</b>
+                </div>
+                <span className="arr">
+                  <Icon name="chev" />
+                </span>
+              </div>
+              <div
+                className="g row"
+                id="goLogout"
+                role="button"
+                tabIndex={0}
+                onClick={handleLogout}
+              >
+                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--d),var(--c))' }}>
+                  <Icon name="logout" />
+                </div>
+                <div className="tx">
+                  <b>Logout</b>
+                </div>
+                <span className="arr">
+                  <Icon name="chev" />
+                </span>
+              </div>
+            </section>
+          ) : null}
+
+          {cur === 4 ? (
+            <section className="pg on" id="p4">
+              <div id="el">
+                {ems.length ? (
+                  ems.map((m) => (
+                    <EmojiRowItem
+                      key={m.standard_emoji_key}
+                      item={m}
+                      onEdit={handleOpenEditEmoji}
+                      onDelete={handleDeleteEmoji}
+                    />
+                  ))
+                ) : (
+                  <div className="empty">No mappings yet</div>
+                )}
+              </div>
+            </section>
+          ) : null}
+
+          {cur === 5 ? (
+            <section className="pg on" id="p5">
+              <div id="pl">
+                <button
+                  className="g sw add"
+                  aria-label="New design"
+                  onClick={openCreatePalette}
+                >
+                  <Icon name="plus" />
                 </button>
-                <div id="al">
-                {admins.length ? (
-                  admins.map((a, idx) => {
-                    const numericTarget = /^\d{4,20}$/.test(a.adminId) ? Number(a.adminId) : 'bot';
-                    const enabledCount = PERMISSION_DEFS.filter(
-                      (p) => a.isSuper || a.permissions?.[p.key]
-                    ).length;
-                    const openEditAdmin = () => {
-                      setSheetError('');
-                      setAdminPasswordInput('');
-                      setAdminPermsInput(
-                        a.isSuper
-                          ? buildAllPermsMap(true)
-                          : {
-                              dashboard: Boolean(a.permissions?.dashboard),
-                              force_sub: Boolean(a.permissions?.force_sub),
-                              users: Boolean(a.permissions?.users),
-                              emoji: Boolean(a.permissions?.emoji),
-                              templates: Boolean(a.permissions?.templates),
-                              admins: Boolean(a.permissions?.admins)
-                            }
-                      );
-                      setSheet({ type: 'edit-admin', item: a });
-                    };
+                {allPals.map((p, i) => (
+                  <button
+                    key={`${p.n}-${i}`}
+                    className={`g sw${i === selPal ? ' on' : ''}`}
+                    aria-label={p.n}
+                    style={{ background: `linear-gradient(135deg,${p.v.join(',')})` }}
+                    onClick={() => applyPalette(i, allPals, true)}
+                  >
+                    {i === selPal ? <Icon name="check" /> : null}
+                    {i >= BUILTIN_PALS.length ? (
+                      <span
+                        className="x"
+                        role="button"
+                        aria-label="Delete"
+                        onClick={(e) => handleDeleteCustomPalette(i, e)}
+                      >
+                        <Icon name="trash" />
+                      </span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          {/* Page 6: Message Template Menu */}
+          {cur === 6 ? (
+            <section className="pg on" id="p6">
+              <div
+                className="g row"
+                id="goEditMsg"
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  setMsgQuery('');
+                  view(7, 'Edit Message', 3);
+                }}
+              >
+                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
+                  <Icon name="msg" />
+                </div>
+                <div className="tx">
+                  <b>Edit Message</b>
+                </div>
+                <span className="arr">
+                  <Icon name="chev" />
+                </span>
+              </div>
+              <div
+                className="g row"
+                id="goEditBtn"
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  setBtnQuery('');
+                  view(8, 'Edit Button', 3);
+                }}
+              >
+                <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--d))' }}>
+                  <Icon name="btnic" />
+                </div>
+                <div className="tx">
+                  <b>Edit Button</b>
+                </div>
+                <span className="arr">
+                  <Icon name="chev" />
+                </span>
+              </div>
+            </section>
+          ) : null}
+
+          {/* Page 7: Edit Message List */}
+          {cur === 7 ? (
+            <section className="pg on" id="p7">
+              <label className="g search">
+                <Icon name="search" />
+                <input
+                  placeholder="Search messages"
+                  autoComplete="off"
+                  value={msgQuery}
+                  onChange={(e) => setMsgQuery(e.target.value)}
+                />
+              </label>
+              <div id="ml">
+                {filteredMessages.length ? (
+                  filteredMessages.map((m, idx) => (
+                    <MessageTemplateRowItem
+                      key={m.key}
+                      item={m}
+                      index={idx}
+                      emojiMap={emojiMap}
+                      onSelect={handleOpenEditMsgTemplate}
+                    />
+                  ))
+                ) : (
+                  <div className="empty">No matching messages</div>
+                )}
+              </div>
+            </section>
+          ) : null}
+
+          {/* Page 8: Edit Button List */}
+          {cur === 8 ? (
+            <section className="pg on" id="p8">
+              <div className="g seg" id="btnSeg">
+                <div
+                  className="pill"
+                  style={{ transform: `translateX(${btnKindTab === 'keyboard' ? 100 : 0}%)` }}
+                />
+                <button
+                  className={btnKindTab === 'inline' ? 'on' : ''}
+                  onClick={() => setBtnKindTab('inline')}
+                >
+                  Inline Buttons
+                </button>
+                <button
+                  className={btnKindTab === 'keyboard' ? 'on' : ''}
+                  onClick={() => setBtnKindTab('keyboard')}
+                >
+                  Keyboard Buttons
+                </button>
+              </div>
+              <label className="g search">
+                <Icon name="search" />
+                <input
+                  placeholder="Search buttons"
+                  autoComplete="off"
+                  value={btnQuery}
+                  onChange={(e) => setBtnQuery(e.target.value)}
+                />
+              </label>
+              <div id="bl">
+                {filteredButtons.length ? (
+                  filteredButtons.map((b) => {
+                    const stOpt = styleByValue.get(b.style) || STYLE_OPTIONS[0];
                     return (
-                      <div key={a.adminId} className="g row">
-                        {authenticated && numericTarget !== 'bot' ? (
-                          <TelegramAvatar
-                            target={numericTarget}
-                            name={a.name}
-                            sizeClass="av"
-                            style={{ background: `linear-gradient(140deg,${GRADS[idx % 5]})` }}
-                          />
-                        ) : (
-                          <div
-                            className="av"
-                            style={{ background: `linear-gradient(140deg,${GRADS[idx % 5]})` }}
-                          >
-                            {(a.name[0] || 'A').toUpperCase()}
-                          </div>
-                        )}
-                        <div className="tx">
-                          <b>{a.name}</b>
-                          <small>
-                            {a.username ? `${a.username} • ` : ''}ID: {a.adminId} •{' '}
-                            {a.isSuper
-                              ? 'All permissions'
-                              : `${enabledCount}/${PERMISSION_DEFS.length} permissions`}
-                          </small>
-                        </div>
-                        <button className="btn" aria-label="Edit" onClick={openEditAdmin}>
-                          <Icon name="edit" />
-                        </button>
-                        {!a.isSuper && a.adminId !== authAdmin?.adminId ? (
-                          <button
-                            className="btn r"
-                            aria-label="Delete"
-                            onClick={() => handleDeleteAdmin(a.adminId)}
-                          >
-                            <Icon name="trash" />
-                          </button>
-                        ) : null}
-                      </div>
+                      <ButtonTemplateRowItem
+                        key={b.key}
+                        item={b}
+                        emojiMap={emojiMap}
+                        styleColor={stOpt.color}
+                        styleLabel={stOpt.label}
+                        onSelect={handleOpenEditBtnTemplate}
+                      />
                     );
                   })
                 ) : (
-                  <div className="empty">No admins yet</div>
+                  <div className="empty">No matching buttons</div>
                 )}
-                </div>
-              </>
-            )}
-          </section>
+              </div>
+            </section>
+          ) : null}
+
+          {/* Page 9: Admin Management */}
+          {cur === 9 ? (
+            <section className="pg on" id="p9">
+              {!can('admins') ? (
+                <div className="empty">Access restricted for this admin</div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="g row add-admin-top"
+                    id="addAdminTop"
+                    onClick={openAddAdminSheet}
+                  >
+                    <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
+                      <Icon name="plus" />
+                    </div>
+                    <div className="tx">
+                      <b>Add Admin</b>
+                    </div>
+                    <span className="arr">
+                      <Icon name="chev" />
+                    </span>
+                  </button>
+                  <div id="al">
+                    {admins.length ? (
+                      admins.map((a, idx) => {
+                        const enabledCount = PERMISSION_DEFS.filter(
+                          (p) => a.isSuper || a.permissions?.[p.key]
+                        ).length;
+                        return (
+                          <AdminAccountRowItem
+                            key={a.adminId}
+                            item={a}
+                            index={idx}
+                            authenticated={authenticated}
+                            selfAdminId={authAdmin?.adminId}
+                            enabledCount={enabledCount}
+                            totalPermCount={PERMISSION_DEFS.length}
+                            onEdit={handleOpenEditAdmin}
+                            onDelete={handleDeleteAdmin}
+                          />
+                        );
+                      })
+                    ) : (
+                      <div className="empty">No admins yet</div>
+                    )}
+                  </div>
+                </>
+              )}
+            </section>
+          ) : null}
 
           {/* Page 10: AI Management */}
-          <section className={`pg${cur === 10 ? ' on' : ''}`} id="p10">
-            {!can('admins') ? (
-              <div className="empty">Access restricted for this admin</div>
-            ) : (
-              <>
-                {aiLiveActivity.active ? (
-                  <div className="g ai-live-banner" role="status" aria-live="polite">
-                    <div className="ai-live-top">
-                      <span className="ai-live-label">{aiLiveActivity.label || '🧠 Thinking...'}</span>
-                      <span className="ai-live-meta">
-                        {aiLiveActivity.source === 'business_inbox'
-                          ? 'Business Inbox'
-                          : '/ai Agent'}
-                      </span>
-                    </div>
-                    {aiLiveActivity.detail ? (
-                      <div className="ai-live-detail">{aiLiveActivity.detail}</div>
-                    ) : null}
-                    <div className="ai-live-steps">
-                      <div
-                        className={`ai-live-step${aiLiveActivity.phase === 'thinking' ? ' on' : ''}`}
-                      >
-                        🧠 Thinking
-                      </div>
-                      <div
-                        className={`ai-live-step${aiLiveActivity.phase === 'working' ? ' on' : ''}`}
-                      >
-                        ⚙️ Working
-                      </div>
-                      <div
-                        className={`ai-live-step${aiLiveActivity.phase === 'writing' ? ' on' : ''}`}
-                      >
-                        ✍️ Writing
-                      </div>
-                    </div>
-                  </div>
-                ) : null}
-
-                {aiSubSection === 'overview' ? (
-                  <>
-                    <button
-                      type="button"
-                      className="g row ai-toggle-row"
-                      id="aiAutoToggle"
-                      disabled={aiSaving}
-                      onClick={handleToggleAiEnabled}
-                    >
-                      <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
-                        <Icon name="bot" />
-                      </div>
-                      <div className="tx">
-                        <b>AI Auto-Reply</b>
-                        <small>
-                          {aiLiveActivity.active
-                            ? aiLiveActivity.label
-                            : !aiEnabled
-                              ? 'Disabled'
-                              : aiOwnerPresence?.paused
-                                ? 'Paused · Owner online'
-                                : aiQuotaPause?.paused
-                                  ? 'Paused · Quota limit'
-                                  : aiHasAnyKey
-                                    ? `${aiEngineConfirmedOnline ? 'Online' : 'Active'} · ${aiEnginePrimaryLabel || 'Ready'}`
-                                    : 'No API key'}
-                        </small>
-                      </div>
-                      <span className={`sw-pill${aiEnabled ? ' on' : ''}`} />
-                    </button>
-
-                    <div
-                      className="g row"
-                      id="goAiAllApi"
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => {
-                        setAiSubSection('all_api');
-                        setTitle('All AI API');
-                      }}
-                    >
-                      <div className="ic" style={{ background: 'linear-gradient(140deg,#00c2ff,#7b61ff)' }}>
-                        <Icon name="spark" />
-                      </div>
-                      <div className="tx">
-                        <b>All AI API</b>
-                        <small>
-                          {aiHasAnyKey
-                            ? `${aiEngineConfirmedOnline ? 'Online · ' : ''}${aiEnginePrimaryLabel || 'Ready'} · ${aiProviders.length} keys`
-                            : `${aiProviderCatalog.length} providers`}
-                        </small>
-                      </div>
-                      <span className="arr">
-                        <Icon name="chev" />
-                      </span>
-                    </div>
-
-                    <div
-                      className="g row"
-                      id="goAiInstructions"
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => {
-                        setAiSubSection('instructions');
-                        setTitle('Instructions / AI Prompt');
-                      }}
-                    >
-                      <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--b))' }}>
-                        <Icon name="tpl" />
-                      </div>
-                      <div className="tx">
-                        <b>Instructions / AI Prompt</b>
-                        <small>
-                          {aiInstructionItems.filter((it) => it.enabled !== false).length} active ·{' '}
-                          {aiInstructionItems.length} rules
-                        </small>
-                      </div>
-                      <span className="arr">
-                        <Icon name="chev" />
-                      </span>
-                    </div>
-
-                    <div className="g ai-card">
-                      <div className="ai-card-head">
-                        <b>Owner Online Auto-Pause</b>
-                        <span
-                          className={`ai-status-text ${
-                            aiOwnerPresence?.paused ? 'warn' : 'ok'
-                          }`}
-                        >
-                          {aiOwnerPresence?.paused
-                            ? aiOwnerPresence.reason === 'manual_online'
-                              ? 'Paused'
-                              : `Paused · ${Math.max(1, Math.ceil((aiOwnerPresence.remainingSeconds || 0) / 60))}m`
-                            : aiOwnerPresence?.manualStatus === 'offline'
-                              ? 'Forced Active'
-                              : 'Auto Ready'}
+          {cur === 10 ? (
+            <section className="pg on" id="p10">
+              {!can('admins') ? (
+                <div className="empty">Access restricted for this admin</div>
+              ) : (
+                <>
+                  {aiLiveActivity.active ? (
+                    <div className="g ai-live-banner" role="status" aria-live="polite">
+                      <div className="ai-live-top">
+                        <span className="ai-live-label">{aiLiveActivity.label || '🧠 Thinking...'}</span>
+                        <span className="ai-live-meta">
+                          {aiLiveActivity.source === 'business_inbox'
+                            ? 'Business Inbox'
+                            : '/ai Agent'}
                         </span>
                       </div>
-                      <div className="ai-seg3">
-                        {(
-                          [
-                            { id: 'auto', label: 'Auto' },
-                            { id: 'online', label: 'Online' },
-                            { id: 'offline', label: 'Offline' }
-                          ] as const
-                        ).map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            disabled={aiSaving}
-                            className={`ai-seg3-btn${
-                              (aiOwnerPresence?.manualStatus || 'auto') === opt.id ? ' on' : ''
-                            }`}
-                            onClick={() => handleUpdateOwnerPresence({ manualStatus: opt.id })}
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
+                      {aiLiveActivity.detail ? (
+                        <div className="ai-live-detail">{aiLiveActivity.detail}</div>
+                      ) : null}
+                      <div className="ai-live-steps">
+                        <div
+                          className={`ai-live-step${aiLiveActivity.phase === 'thinking' ? ' on' : ''}`}
+                        >
+                          🧠 Thinking
+                        </div>
+                        <div
+                          className={`ai-live-step${aiLiveActivity.phase === 'working' ? ' on' : ''}`}
+                        >
+                          ⚙️ Working
+                        </div>
+                        <div
+                          className={`ai-live-step${aiLiveActivity.phase === 'writing' ? ' on' : ''}`}
+                        >
+                          ✍️ Writing
+                        </div>
                       </div>
-                      <div className="ai-timeout-row">
-                        <small style={{ fontSize: 12, color: 'var(--t2)', fontWeight: 600 }}>
-                          Timeout
-                        </small>
-                        <div className="ai-timeout-chips">
-                          {OWNER_TIMEOUT_OPTIONS.map((mins) => (
+                    </div>
+                  ) : null}
+
+                  {aiSubSection === 'overview' ? (
+                    <>
+                      <button
+                        type="button"
+                        className="g row ai-toggle-row"
+                        id="aiAutoToggle"
+                        disabled={aiSaving}
+                        onClick={handleToggleAiEnabled}
+                      >
+                        <div className="ic" style={{ background: 'linear-gradient(140deg,var(--b),var(--a))' }}>
+                          <Icon name="bot" />
+                        </div>
+                        <div className="tx">
+                          <b>AI Auto-Reply</b>
+                          <small>
+                            {aiLiveActivity.active
+                              ? aiLiveActivity.label
+                              : !aiEnabled
+                                ? 'Disabled'
+                                : aiOwnerPresence?.paused
+                                  ? 'Paused · Owner online'
+                                  : aiQuotaPause?.paused
+                                    ? 'Paused · Quota limit'
+                                    : aiHasAnyKey
+                                      ? `${aiEngineConfirmedOnline ? 'Online' : 'Active'} · ${aiEnginePrimaryLabel || 'Ready'}`
+                                      : 'No API key'}
+                          </small>
+                        </div>
+                        <span className={`sw-pill${aiEnabled ? ' on' : ''}`} />
+                      </button>
+
+                      <div
+                        className="g row"
+                        id="goAiAllApi"
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => {
+                          setAiSubSection('all_api');
+                          setTitle('All AI API');
+                        }}
+                      >
+                        <div className="ic" style={{ background: 'linear-gradient(140deg,#00c2ff,#7b61ff)' }}>
+                          <Icon name="spark" />
+                        </div>
+                        <div className="tx">
+                          <b>All AI API</b>
+                          <small>
+                            {aiHasAnyKey
+                              ? `${aiEngineConfirmedOnline ? 'Online · ' : ''}${aiEnginePrimaryLabel || 'Ready'} · ${aiProviders.length} keys`
+                              : `${aiProviderCatalog.length} providers`}
+                          </small>
+                        </div>
+                        <span className="arr">
+                          <Icon name="chev" />
+                        </span>
+                      </div>
+
+                      <div
+                        className="g row"
+                        id="goAiInstructions"
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => {
+                          setAiSubSection('instructions');
+                          setTitle('Instructions / AI Prompt');
+                        }}
+                      >
+                        <div className="ic" style={{ background: 'linear-gradient(140deg,var(--a),var(--b))' }}>
+                          <Icon name="tpl" />
+                        </div>
+                        <div className="tx">
+                          <b>Instructions / AI Prompt</b>
+                          <small>
+                            {aiInstructionItems.filter((it) => it.enabled !== false).length} active ·{' '}
+                            {aiInstructionItems.length} rules
+                          </small>
+                        </div>
+                        <span className="arr">
+                          <Icon name="chev" />
+                        </span>
+                      </div>
+
+                      <div className="g ai-card">
+                        <div className="ai-card-head">
+                          <b>Owner Online Auto-Pause</b>
+                          <span
+                            className={`ai-status-text ${
+                              aiOwnerPresence?.paused ? 'warn' : 'ok'
+                            }`}
+                          >
+                            {aiOwnerPresence?.paused
+                              ? aiOwnerPresence.reason === 'manual_online'
+                                ? 'Paused'
+                                : `Paused · ${Math.max(1, Math.ceil((aiOwnerPresence.remainingSeconds || 0) / 60))}m`
+                              : aiOwnerPresence?.manualStatus === 'offline'
+                                ? 'Forced Active'
+                                : 'Auto Ready'}
+                          </span>
+                        </div>
+                        <div className="ai-seg3">
+                          {(
+                            [
+                              { id: 'auto', label: 'Auto' },
+                              { id: 'online', label: 'Online' },
+                              { id: 'offline', label: 'Offline' }
+                            ] as const
+                          ).map((opt) => (
                             <button
-                              key={mins}
+                              key={opt.id}
                               type="button"
                               disabled={aiSaving}
-                              className={`ai-tchip${
-                                (aiOwnerPresence?.pauseTimeoutMinutes ?? 7) === mins ? ' on' : ''
+                              className={`ai-seg3-btn${
+                                (aiOwnerPresence?.manualStatus || 'auto') === opt.id ? ' on' : ''
                               }`}
-                              onClick={() =>
-                                handleUpdateOwnerPresence({ pauseTimeoutMinutes: mins })
-                              }
+                              onClick={() => handleUpdateOwnerPresence({ manualStatus: opt.id })}
                             >
-                              {mins}m
+                              {opt.label}
                             </button>
                           ))}
                         </div>
-                      </div>
-                    </div>
-                  </>
-                ) : null}
-
-                {aiSubSection === 'all_api' ? (
-                  <>
-                    <div className="g ai-card ai-subhead-card">
-                      <div className="ai-card-head" style={{ marginBottom: 0 }}>
-                        <div className="ai-subhead-left">
-                          <button
-                            type="button"
-                            className="ai-sub-back"
-                            onClick={() => {
-                              setAiSubSection('overview');
-                              setTitle('AI Management');
-                            }}
-                          >
-                            ← Back
-                          </button>
-                          <div className="ai-subhead-meta">
-                            <b>All AI API</b>
-                            <small>
-                              {aiProviders.filter((p) => p.enabled).length} enabled
-                              <span aria-hidden="true"> · </span>
-                              {aiProviders.length} added
-                            </small>
+                        <div className="ai-timeout-row">
+                          <small style={{ fontSize: 12, color: 'var(--t2)', fontWeight: 600 }}>
+                            Timeout
+                          </small>
+                          <div className="ai-timeout-chips">
+                            {OWNER_TIMEOUT_OPTIONS.map((mins) => (
+                              <button
+                                key={mins}
+                                type="button"
+                                disabled={aiSaving}
+                                className={`ai-tchip${
+                                  (aiOwnerPresence?.pauseTimeoutMinutes ?? 7) === mins ? ' on' : ''
+                                }`}
+                                onClick={() =>
+                                  handleUpdateOwnerPresence({ pauseTimeoutMinutes: mins })
+                                }
+                              >
+                                {mins}m
+                              </button>
+                            ))}
                           </div>
                         </div>
-                        {aiQuotaPause?.paused ||
-                        aiProviders.some((p) => p.inCooldown || Boolean(p.lastError)) ? (
-                          <button
-                            type="button"
-                            className="ai-mini-btn"
-                            disabled={aiSaving}
-                            onClick={handleClearAiCooldowns}
-                          >
-                            Reset
-                          </button>
+                      </div>
+                    </>
+                  ) : null}
+
+                  {aiSubSection === 'all_api' ? (
+                    <>
+                      <div className="g ai-card ai-subhead-card">
+                        <div className="ai-card-head" style={{ marginBottom: 0 }}>
+                          <div className="ai-subhead-left">
+                            <button
+                              type="button"
+                              className="ai-sub-back"
+                              onClick={() => {
+                                setAiSubSection('overview');
+                                setTitle('AI Management');
+                              }}
+                            >
+                              ← Back
+                            </button>
+                            <div className="ai-subhead-meta">
+                              <b>All AI API</b>
+                              <small>
+                                {aiProviders.filter((p) => p.enabled).length} enabled
+                                <span aria-hidden="true"> · </span>
+                                {aiProviders.length} added
+                              </small>
+                            </div>
+                          </div>
+                          {aiQuotaPause?.paused ||
+                          aiProviders.some((p) => p.inCooldown || Boolean(p.lastError)) ? (
+                            <button
+                              type="button"
+                              className="ai-mini-btn"
+                              disabled={aiSaving}
+                              onClick={handleClearAiCooldowns}
+                            >
+                              Reset
+                            </button>
+                          ) : null}
+                        </div>
+
+                        {aiQuotaPause?.paused ? (
+                          <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
+                            Quota paused ({Math.max(1, Math.ceil((aiQuotaPause.remainingSeconds || 0) / 60))}m left)
+                          </span>
+                        ) : null}
+                        {aiProvError ? (
+                          <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
+                            {aiProvError}
+                          </span>
+                        ) : null}
+                        {!aiProvError && aiProvNotice ? (
+                          <span className="ai-msg ok" style={{ marginTop: 10, marginBottom: 0 }}>
+                            {aiProvNotice}
+                          </span>
                         ) : null}
                       </div>
 
-                      {aiQuotaPause?.paused ? (
-                        <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
-                          Quota paused ({Math.max(1, Math.ceil((aiQuotaPause.remainingSeconds || 0) / 60))}m left)
-                        </span>
-                      ) : null}
-                      {aiProvError ? (
-                        <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
-                          {aiProvError}
-                        </span>
-                      ) : null}
-                      {!aiProvError && aiProvNotice ? (
-                        <span className="ai-msg ok" style={{ marginTop: 10, marginBottom: 0 }}>
-                          {aiProvNotice}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    {aiProviders.length > 0 ? (
-                      <div className="g ai-card ai-prov-card">
-                        <div className="ai-prov-list">
-                          {aiProviders.map((prov, idx) => {
-                            const meta = AI_PROVIDER_META[prov.provider] || AI_PROVIDER_META.xkiro;
-                            const hasKey = prov.hasCustomKey || prov.usesEnvFallback;
-                            const liveState =
-                              prov.liveStatus ||
-                              (!prov.enabled
-                                ? 'disabled'
-                                : prov.inCooldown
-                                  ? 'cooldown'
-                                  : prov.lastError || !hasKey
-                                    ? 'error'
-                                    : idx === 0 && prov.lastSuccessAt
-                                      ? 'online'
-                                      : 'active');
-                            const isOnline = liveState === 'online';
-                            const statusText =
-                              liveState === 'disabled'
-                                ? 'Disabled'
-                                : liveState === 'cooldown'
-                                  ? 'Cooldown'
-                                  : liveState === 'error'
-                                    ? hasKey
-                                      ? 'Error'
-                                      : 'No Key'
-                                    : liveState === 'online'
-                                      ? 'Online'
-                                      : 'Active';
-                            const statusCls =
-                              liveState === 'online'
-                                ? 'online'
-                                : liveState === 'active'
-                                  ? 'active'
-                                  : liveState === 'cooldown'
-                                    ? 'warn'
-                                    : liveState === 'error'
-                                      ? 'err'
-                                      : 'disabled';
-                            const baseHost = prov.baseUrl
-                              ? prov.baseUrl.replace(/^https?:\/\//i, '').split('/')[0]
-                              : '';
-                            return (
-                              <div
+                      {aiProviders.length > 0 ? (
+                        <div className="g ai-card ai-prov-card">
+                          <div className="ai-prov-list">
+                            {aiProviders.map((prov, idx) => (
+                              <AiProviderRowItem
                                 key={prov.id}
-                                className={`ai-prov-item${!prov.enabled ? ' off' : ''}${isOnline ? ' primary' : ''}${liveState === 'error' ? ' err' : ''}`}
-                              >
-                                {aiProviders.length > 1 ? (
-                                  <div className="ai-prov-mv">
-                                    <button
-                                      type="button"
-                                      className="ai-mv-btn"
-                                      disabled={aiSaving || idx === 0}
-                                      aria-label="Move provider up"
-                                      onClick={() => handleMoveAiProvider(prov.id, -1)}
-                                    >
-                                      ▲
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="ai-mv-btn"
-                                      disabled={aiSaving || idx === aiProviders.length - 1}
-                                      aria-label="Move provider down"
-                                      onClick={() => handleMoveAiProvider(prov.id, 1)}
-                                    >
-                                      ▼
-                                    </button>
-                                  </div>
-                                ) : null}
-                                <div className="ai-prov-main">
-                                  <div className="ai-prov-top">
-                                    <span className="ai-prov-rank">#{idx + 1}</span>
-                                    <span
-                                      className="ai-prov-kind"
-                                      style={{ background: meta.color }}
-                                    >
-                                      {meta.badge}
-                                    </span>
-                                    <span className="ai-prov-name">{prov.label}</span>
-                                    <span className={`ai-status-badge ${statusCls}`}>
-                                      {isOnline ? <i className="ai-online-dot" aria-hidden="true" /> : null}
-                                      {statusText}
-                                    </span>
-                                  </div>
-                                  <div className="ai-prov-sub">
-                                    <span>
-                                      {prov.model || meta.defaultModel}
-                                      {prov.provider === 'xkiro'
-                                        ? ` +${Math.max(0, aiXkiroModels.length - 1)} fallback`
-                                        : ''}
-                                    </span>
-                                    <span aria-hidden="true">·</span>
-                                    <span>
-                                      {prov.hasCustomKey
-                                        ? prov.maskedKey || 'Saved Key'
-                                        : prov.usesEnvFallback
-                                          ? '.env key'
-                                          : 'No key'}
-                                    </span>
-                                    {baseHost ? (
-                                      <>
-                                        <span aria-hidden="true">·</span>
-                                        <span>{baseHost}</span>
-                                      </>
-                                    ) : null}
-                                  </div>
-                                  {prov.lastError ? (
-                                    <div className="ai-prov-err">{prov.lastError}</div>
-                                  ) : null}
-                                </div>
-                                <div className="ai-prov-ctrls">
-                                  <button
-                                    type="button"
-                                    className="ai-rule-sw"
-                                    disabled={aiSaving}
-                                    aria-label={prov.enabled ? 'Disable provider' : 'Enable provider'}
-                                    onClick={() => handleToggleAiProvider(prov)}
-                                  >
-                                    <span className={`sw-pill${prov.enabled ? ' on' : ''}`} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn"
-                                    disabled={aiSaving}
-                                    aria-label="Edit provider"
-                                    onClick={() => openEditAiProvider(prov)}
-                                  >
-                                    <Icon name="edit" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn r"
-                                    disabled={aiSaving}
-                                    aria-label="Delete provider"
-                                    onClick={() => handleDeleteAiProvider(prov.id)}
-                                  >
-                                    <Icon name="trash" />
-                                  </button>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="g ai-card ai-empty-card">
-                        <div className="ai-empty-note">
-                          <b style={{ display: 'block', color: 'var(--t)', marginBottom: 4 }}>
-                            No custom AI API added
-                          </b>
-                          <span>
-                            Tap + below to add xKiro, Groq, Gemini, OpenAI, Claude, or Grok.
-                            {Object.values(aiEnvFallbacks).some(Boolean)
-                              ? ' Built-in .env fallback key is ready.'
-                              : ''}
-                          </span>
-                        </div>
-                      </div>
-                    )}
-                  </>
-                ) : null}
-
-                {aiSubSection === 'instructions' ? (
-                  <>
-                    <div className="g ai-card ai-subhead-card">
-                      <div className="ai-card-head" style={{ marginBottom: 0 }}>
-                        <div className="ai-subhead-left">
-                          <button
-                            type="button"
-                            className="ai-sub-back"
-                            onClick={() => {
-                              setAiSubSection('overview');
-                              setTitle('AI Management');
-                            }}
-                          >
-                            ← Back
-                          </button>
-                          <div className="ai-subhead-meta">
-                            <b>Instructions / AI Prompt</b>
-                            <small>
-                              {aiInstructionItems.filter((it) => it.enabled !== false).length} active
-                              <span aria-hidden="true"> · </span>
-                              {aiInstructionItems.length} saved
-                            </small>
+                                prov={prov}
+                                index={idx}
+                                totalCount={aiProviders.length}
+                                xkiroModelCount={aiXkiroModels.length}
+                                aiSaving={aiSaving}
+                                onMove={handleMoveAiProvider}
+                                onToggle={handleToggleAiProvider}
+                                onEdit={openEditAiProvider}
+                                onDelete={handleDeleteAiProvider}
+                              />
+                            ))}
                           </div>
                         </div>
-                        <div className="ai-list-act">
-                          <button
-                            type="button"
-                            className="ai-mini-btn danger"
-                            id="aiClearBtn"
-                            disabled={aiSaving || aiInstructionItems.length === 0}
-                            onClick={handleClearAiInstructions}
-                          >
-                            Clear
-                          </button>
-                          <button
-                            type="button"
-                            className="ai-mini-btn"
-                            id="aiResetBtn"
-                            disabled={aiSaving}
-                            onClick={handleResetAiInstructions}
-                          >
-                            Reset
-                          </button>
+                      ) : (
+                        <div className="g ai-card ai-empty-card">
+                          <div className="ai-empty-note">
+                            <b style={{ display: 'block', color: 'var(--t)', marginBottom: 4 }}>
+                              No custom AI API added
+                            </b>
+                            <span>
+                              Tap + below to add xKiro, Groq, Gemini, OpenAI, Claude, or Grok.
+                              {Object.values(aiEnvFallbacks).some(Boolean)
+                                ? ' Built-in .env fallback key is ready.'
+                                : ''}
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                      {aiError ? (
-                        <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
-                          {aiError}
-                        </span>
-                      ) : null}
-                      {!aiError && aiNotice ? (
-                        <span className="ai-msg ok" style={{ marginTop: 10, marginBottom: 0 }}>
-                          {aiNotice}
-                        </span>
-                      ) : null}
-                    </div>
+                      )}
+                    </>
+                  ) : null}
 
-                    {aiLoading && aiInstructionItems.length === 0 ? (
-                      <div className="g ai-card ai-empty-card">
-                        <div className="ai-empty-note">Loading AI prompts...</div>
-                      </div>
-                    ) : aiInstructionItems.length > 0 ? (
-                      <div className="g ai-card ai-prov-card">
-                        <div className="ai-rules">
-                          {aiInstructionItems.map((rule, idx) => (
-                            <div
-                              key={rule.id}
-                              className={`ai-rule${rule.enabled === false ? ' off' : ''}`}
+                  {aiSubSection === 'instructions' ? (
+                    <>
+                      <div className="g ai-card ai-subhead-card">
+                        <div className="ai-card-head" style={{ marginBottom: 0 }}>
+                          <div className="ai-subhead-left">
+                            <button
+                              type="button"
+                              className="ai-sub-back"
+                              onClick={() => {
+                                setAiSubSection('overview');
+                                setTitle('AI Management');
+                              }}
                             >
-                              <div className="ai-rule-main">
-                                <div className="ai-rule-meta">
-                                  <span>#{String(idx + 1).padStart(2, '0')}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="ai-rule-state">
-                                    {rule.enabled === false ? 'Paused' : 'Active'}
-                                  </span>
-                                </div>
-                                {rule.label ? (
-                                  <b className="ai-rule-title">{rule.label}</b>
-                                ) : null}
-                                <div className="ai-rule-text">{rule.text}</div>
-                              </div>
-                              <div className="ai-rule-ctrls">
-                                <button
-                                  type="button"
-                                  className="ai-rule-sw"
-                                  disabled={aiSaving}
-                                  aria-label={rule.enabled === false ? 'Enable prompt' : 'Pause prompt'}
-                                  onClick={() => handleToggleAiRule(rule)}
-                                >
-                                  <span className={`sw-pill${rule.enabled !== false ? ' on' : ''}`} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  disabled={aiSaving}
-                                  aria-label="Edit prompt"
-                                  onClick={() => openEditAiRule(rule)}
-                                >
-                                  <Icon name="edit" />
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn r"
-                                  disabled={aiSaving}
-                                  aria-label="Delete prompt"
-                                  onClick={() => handleDeleteAiRule(rule.id)}
-                                >
-                                  <Icon name="trash" />
-                                </button>
-                              </div>
+                              ← Back
+                            </button>
+                            <div className="ai-subhead-meta">
+                              <b>Instructions / AI Prompt</b>
+                              <small>
+                                {aiInstructionItems.filter((it) => it.enabled !== false).length} active
+                                <span aria-hidden="true"> · </span>
+                                {aiInstructionItems.length} saved
+                              </small>
                             </div>
-                          ))}
+                          </div>
+                          <div className="ai-list-act">
+                            <button
+                              type="button"
+                              className="ai-mini-btn danger"
+                              id="aiClearBtn"
+                              disabled={aiSaving || aiInstructionItems.length === 0}
+                              onClick={handleClearAiInstructions}
+                            >
+                              Clear
+                            </button>
+                            <button
+                              type="button"
+                              className="ai-mini-btn"
+                              id="aiResetBtn"
+                              disabled={aiSaving}
+                              onClick={handleResetAiInstructions}
+                            >
+                              Reset
+                            </button>
+                          </div>
                         </div>
+                        {aiError ? (
+                          <span className="ai-msg err" style={{ marginTop: 10, marginBottom: 0 }}>
+                            {aiError}
+                          </span>
+                        ) : null}
+                        {!aiError && aiNotice ? (
+                          <span className="ai-msg ok" style={{ marginTop: 10, marginBottom: 0 }}>
+                            {aiNotice}
+                          </span>
+                        ) : null}
                       </div>
-                    ) : (
-                      <div className="g ai-card ai-empty-card">
-                        <div className="ai-empty-note">
-                          <b style={{ display: 'block', color: 'var(--t)', marginBottom: 4 }}>
-                            No AI prompts saved
-                          </b>
-                          Tap + below to add your first AI prompt or instruction rule.
+
+                      {aiLoading && aiInstructionItems.length === 0 ? (
+                        <div className="g ai-card ai-empty-card">
+                          <div className="ai-empty-note">Loading AI prompts...</div>
                         </div>
-                      </div>
-                    )}
-                  </>
-                ) : null}
-              </>
-            )}
-          </section>
+                      ) : aiInstructionItems.length > 0 ? (
+                        <div className="g ai-card ai-prov-card">
+                          <div className="ai-rules">
+                            {aiInstructionItems.map((rule, idx) => (
+                              <AiInstructionRowItem
+                                key={rule.id}
+                                rule={rule}
+                                index={idx}
+                                aiSaving={aiSaving}
+                                onToggle={handleToggleAiRule}
+                                onEdit={openEditAiRule}
+                                onDelete={handleDeleteAiRule}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="g ai-card ai-empty-card">
+                          <div className="ai-empty-note">
+                            <b style={{ display: 'block', color: 'var(--t)', marginBottom: 4 }}>
+                              No AI prompts saved
+                            </b>
+                            Tap + below to add your first AI prompt or instruction rule.
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  ) : null}
+                </>
+              )}
+            </section>
+          ) : null}
 
           {/* Page 11: Link Setup (/ap) */}
-          <section className={`pg${cur === 11 ? ' on' : ''}`} id="p11">
-            {!can('admins') && !can('templates') ? (
-              <div className="empty">Access restricted for this admin</div>
-            ) : (
-              <>
-                <div className="g ai-card">
-                  <div className="ai-card-head">
-                    <b>/ap Message &amp; Link</b>
-                    <small>{apLoading ? 'Loading...' : apConfigured ? 'Active' : 'Not set'}</small>
+          {cur === 11 ? (
+            <section className="pg on" id="p11">
+              {!can('admins') && !can('templates') ? (
+                <div className="empty">Access restricted for this admin</div>
+              ) : (
+                <>
+                  <div className="g ai-card">
+                    <div className="ai-card-head">
+                      <b>/ap Message &amp; Link</b>
+                      <small>{apLoading ? 'Loading...' : apConfigured ? 'Active' : 'Not set'}</small>
+                    </div>
+                    <span className="var-label">Message Text</span>
+                    <textarea
+                      className="msg-ta"
+                      id="apMessageInput"
+                      maxLength={4000}
+                      value={apMessage}
+                      onChange={(e) => {
+                        setApMessage(e.target.value);
+                        if (apError) setApError('');
+                        if (apNotice) setApNotice('');
+                      }}
+                      placeholder="Message shown when /ap is sent..."
+                    />
+                    <span className="var-label">Link URL</span>
+                    <input
+                      className="fld"
+                      id="apUrlInput"
+                      style={{ direction: 'ltr' }}
+                      autoComplete="off"
+                      value={apUrl}
+                      onChange={(e) => {
+                        setApUrl(e.target.value);
+                        if (apError) setApError('');
+                        if (apNotice) setApNotice('');
+                      }}
+                      placeholder="https://example.com"
+                    />
+                    <span className="var-label">Button Label</span>
+                    <input
+                      className="fld"
+                      id="apBtnLabelInput"
+                      maxLength={80}
+                      style={{ marginBottom: 0 }}
+                      autoComplete="off"
+                      value={apButtonText}
+                      onChange={(e) => {
+                        setApButtonText(e.target.value);
+                        if (apError) setApError('');
+                        if (apNotice) setApNotice('');
+                      }}
+                      placeholder="e.g. Open Link"
+                    />
                   </div>
-                  <span className="var-label">Message Text</span>
-                  <textarea
-                    className="msg-ta"
-                    id="apMessageInput"
-                    maxLength={4000}
-                    value={apMessage}
-                    onChange={(e) => {
-                      setApMessage(e.target.value);
-                      if (apError) setApError('');
-                      if (apNotice) setApNotice('');
-                    }}
-                    placeholder="Message shown when /ap is sent..."
-                  />
-                  <span className="var-label">Link URL</span>
-                  <input
-                    className="fld"
-                    id="apUrlInput"
-                    style={{ direction: 'ltr' }}
-                    autoComplete="off"
-                    value={apUrl}
-                    onChange={(e) => {
-                      setApUrl(e.target.value);
-                      if (apError) setApError('');
-                      if (apNotice) setApNotice('');
-                    }}
-                    placeholder="https://example.com"
-                  />
-                  <span className="var-label">Button Label</span>
-                  <input
-                    className="fld"
-                    id="apBtnLabelInput"
-                    maxLength={80}
-                    style={{ marginBottom: 0 }}
-                    autoComplete="off"
-                    value={apButtonText}
-                    onChange={(e) => {
-                      setApButtonText(e.target.value);
-                      if (apError) setApError('');
-                      if (apNotice) setApNotice('');
-                    }}
-                    placeholder="e.g. Open Link"
-                  />
-                </div>
 
-                <div className="g ai-card">
-                  <span className="var-label">Button Color</span>
-                  <div className="st-chips">
-                    {STYLE_OPTIONS.map((opt) => (
+                  <div className="g ai-card">
+                    <span className="var-label">Button Color</span>
+                    <div className="st-chips">
+                      {STYLE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          className={`st-chip${apButtonStyle === opt.value ? ' on' : ''}`}
+                          onClick={() => {
+                            setApButtonStyle(opt.value);
+                            if (apError) setApError('');
+                            if (apNotice) setApNotice('');
+                          }}
+                        >
+                          <i className="st-dot" style={{ background: opt.color }} />
+                          <span>{AP_COLOR_LABELS[opt.value]}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    <span className="var-label">Open Mode</span>
+                    <div className="g seg" style={{ marginBottom: 12 }}>
+                      <div
+                        className="pill"
+                        style={{ transform: `translateX(${apOpenMode === 'mini_app' ? 100 : 0}%)` }}
+                      />
                       <button
-                        key={opt.value}
                         type="button"
-                        className={`st-chip${apButtonStyle === opt.value ? ' on' : ''}`}
+                        className={apOpenMode === 'browser' ? 'on' : ''}
                         onClick={() => {
-                          setApButtonStyle(opt.value);
+                          setApOpenMode('browser');
                           if (apError) setApError('');
                           if (apNotice) setApNotice('');
                         }}
                       >
-                        <i className="st-dot" style={{ background: opt.color }} />
-                        <span>{AP_COLOR_LABELS[opt.value]}</span>
+                        Web Browser
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        className={apOpenMode === 'mini_app' ? 'on' : ''}
+                        onClick={() => {
+                          setApOpenMode('mini_app');
+                          if (apError) setApError('');
+                          if (apNotice) setApNotice('');
+                        }}
+                      >
+                        Mini App
+                      </button>
+                    </div>
+
+                    {apOpenMode === 'mini_app' && apUrl.trim() && !/^https:\/\//i.test(apUrl.trim()) ? (
+                      <span className="ai-msg err">
+                        Telegram Mini App requires an https:// URL
+                      </span>
+                    ) : (
+                      <span className="ai-hint">
+                        {apOpenMode === 'mini_app'
+                          ? 'Opens inside Telegram as a Mini App (web_app).'
+                          : 'Opens externally in the user’s Web Browser.'}
+                      </span>
+                    )}
+
+                    {apError ? <span className="ai-msg err">{apError}</span> : null}
+                    {!apError && apNotice ? <span className="ai-msg ok">{apNotice}</span> : null}
+
+                    <div className="tpl-act">
+                      <button
+                        type="button"
+                        className="go sec"
+                        id="apClearBtn"
+                        disabled={apSaving || !apConfigured}
+                        onClick={handleClearApConfig}
+                      >
+                        Clear
+                      </button>
+                      <button
+                        type="button"
+                        className="go"
+                        id="apSaveBtn"
+                        disabled={apSaving}
+                        onClick={handleSaveApConfig}
+                      >
+                        {apSaving ? 'Saving...' : 'Save'}
+                      </button>
+                    </div>
                   </div>
-
-                  <span className="var-label">Open Mode</span>
-                  <div className="g seg" style={{ marginBottom: 12 }}>
-                    <div
-                      className="pill"
-                      style={{ transform: `translateX(${apOpenMode === 'mini_app' ? 100 : 0}%)` }}
-                    />
-                    <button
-                      type="button"
-                      className={apOpenMode === 'browser' ? 'on' : ''}
-                      onClick={() => {
-                        setApOpenMode('browser');
-                        if (apError) setApError('');
-                        if (apNotice) setApNotice('');
-                      }}
-                    >
-                      Web Browser
-                    </button>
-                    <button
-                      type="button"
-                      className={apOpenMode === 'mini_app' ? 'on' : ''}
-                      onClick={() => {
-                        setApOpenMode('mini_app');
-                        if (apError) setApError('');
-                        if (apNotice) setApNotice('');
-                      }}
-                    >
-                      Mini App
-                    </button>
-                  </div>
-
-                  {apOpenMode === 'mini_app' && apUrl.trim() && !/^https:\/\//i.test(apUrl.trim()) ? (
-                    <span className="ai-msg err">
-                      Telegram Mini App requires an https:// URL
-                    </span>
-                  ) : (
-                    <span className="ai-hint">
-                      {apOpenMode === 'mini_app'
-                        ? 'Opens inside Telegram as a Mini App (web_app).'
-                        : 'Opens externally in the user’s Web Browser.'}
-                    </span>
-                  )}
-
-                  {apError ? <span className="ai-msg err">{apError}</span> : null}
-                  {!apError && apNotice ? <span className="ai-msg ok">{apNotice}</span> : null}
-
-                  <div className="tpl-act">
-                    <button
-                      type="button"
-                      className="go sec"
-                      id="apClearBtn"
-                      disabled={apSaving || !apConfigured}
-                      onClick={handleClearApConfig}
-                    >
-                      Clear
-                    </button>
-                    <button
-                      type="button"
-                      className="go"
-                      id="apSaveBtn"
-                      disabled={apSaving}
-                      onClick={handleSaveApConfig}
-                    >
-                      {apSaving ? 'Saving...' : 'Save'}
-                    </button>
-                  </div>
-                </div>
-              </>
-            )}
-          </section>
+                </>
+              )}
+            </section>
+          ) : null}
         </main>
 
         <button

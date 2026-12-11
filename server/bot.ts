@@ -76,6 +76,8 @@ import {
   savePollDraft,
   resetPollDraft,
   createPublishedPoll,
+  updatePublishedPoll,
+  updatePollChannelMessageId,
   getPollById,
   listPollsByCreator,
   listAllPolls,
@@ -83,6 +85,7 @@ import {
   togglePollVote,
   normalizePollTextStyle,
   normalizePollButtonStyle,
+  normalizePollButtonKind,
   type AdminPermissionKey,
   type ApButtonStyle,
   type ApOpenMode,
@@ -90,6 +93,7 @@ import {
   type AiProviderKind,
   type EmojiCandidate,
   type PollButtonDef,
+  type PollButtonKind,
   type PollRecord,
   type PollTextStyle,
   type PollButtonStyle
@@ -645,56 +649,291 @@ function applyMappedEmojiToButton(btnObj: any): any {
   return updated;
 }
 
+const MAX_INLINE_BUTTONS_PER_ROW = 8;
+
+export type ButtonArrangeDirection = 'up' | 'down' | 'left' | 'right';
+
+export function buildButtonRowsFromLayout<T extends { row?: number | null; per_row?: number | null }>(
+  items: T[] = [],
+  options: { fallbackPerRow?: number | null; maxPerRow?: number } = {}
+): Array<Array<{ item: T; flatIndex: number }>> {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return [];
+
+  const maxPerRow = Math.max(1, Math.min(8, Number(options.maxPerRow) || MAX_INLINE_BUTTONS_PER_ROW));
+  const hasExplicitRows = list.some(
+    (b) => b && b.row != null && Number.isInteger(Number(b.row)) && Number(b.row) >= 0
+  );
+
+  if (hasExplicitRows) {
+    let maxRowFound = -1;
+    for (const b of list) {
+      if (b && b.row != null && Number.isInteger(Number(b.row)) && Number(b.row) >= 0) {
+        if (Number(b.row) > maxRowFound) maxRowFound = Number(b.row);
+      }
+    }
+    let nextUnassignedRow = maxRowFound + 1;
+    const buckets = new Map<number, Array<{ item: T; flatIndex: number }>>();
+
+    list.forEach((item, flatIndex) => {
+      if (!item) return;
+      const rowKey =
+        item.row != null && Number.isInteger(Number(item.row)) && Number(item.row) >= 0
+          ? Number(item.row)
+          : nextUnassignedRow++;
+      const bucket = buckets.get(rowKey);
+      if (bucket) {
+        bucket.push({ item, flatIndex });
+      } else {
+        buckets.set(rowKey, [{ item, flatIndex }]);
+      }
+    });
+
+    const sortedRowKeys = Array.from(buckets.keys()).sort((a, b) => a - b);
+    const outRows: Array<Array<{ item: T; flatIndex: number }>> = [];
+    for (const rKey of sortedRowKeys) {
+      const bucket = buckets.get(rKey) || [];
+      for (let i = 0; i < bucket.length; i += maxPerRow) {
+        outRows.push(bucket.slice(i, i + maxPerRow));
+      }
+    }
+    return outRows;
+  }
+
+  const outRows: Array<Array<{ item: T; flatIndex: number }>> = [];
+  let lastPerRow = 1;
+  list.forEach((item, flatIndex) => {
+    if (!item) return;
+    const perRow = options.fallbackPerRow
+      ? sanitizePerRow(options.fallbackPerRow)
+      : item.per_row
+        ? sanitizePerRow(item.per_row)
+        : 1;
+    const cappedPerRow = Math.min(maxPerRow, perRow);
+    if (cappedPerRow === 1 || outRows.length === 0) {
+      outRows.push([{ item, flatIndex }]);
+      lastPerRow = cappedPerRow;
+      return;
+    }
+    const lastRow = outRows[outRows.length - 1];
+    if (lastPerRow === cappedPerRow && lastRow.length < cappedPerRow) {
+      lastRow.push({ item, flatIndex });
+    } else {
+      outRows.push([{ item, flatIndex }]);
+      lastPerRow = cappedPerRow;
+    }
+  });
+  return outRows;
+}
+
+export function normalizeButtonRowLayout<T extends { row?: number | null; per_row?: number | null }>(
+  items: T[] = [],
+  options: { fallbackPerRow?: number | null; forceAssign?: boolean } = {}
+): T[] {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return [];
+  const hasExplicitRows = list.some(
+    (b) => b && b.row != null && Number.isInteger(Number(b.row)) && Number(b.row) >= 0
+  );
+  if (!hasExplicitRows && !options.forceAssign) {
+    return list.map((b) => ({ ...b }));
+  }
+  const rows = buildButtonRowsFromLayout(list, { fallbackPerRow: options.fallbackPerRow });
+  const normalized: T[] = [];
+  rows.forEach((row, rIdx) => {
+    row.forEach(({ item }) => {
+      normalized.push({ ...item, row: rIdx });
+    });
+  });
+  return normalized;
+}
+
+export function getNextAppendRowIndex<T extends { row?: number | null }>(items: T[] = []): number | undefined {
+  const list = Array.isArray(items) ? items : [];
+  let maxRow = -1;
+  for (const b of list) {
+    if (b && b.row != null && Number.isInteger(Number(b.row)) && Number(b.row) >= 0) {
+      if (Number(b.row) > maxRow) maxRow = Number(b.row);
+    }
+  }
+  return maxRow >= 0 ? maxRow + 1 : undefined;
+}
+
+export function moveButtonInLayout<T extends { row?: number | null; per_row?: number | null }>(
+  items: T[],
+  selectedFlatIdx: number,
+  direction: ButtonArrangeDirection,
+  options: { fallbackPerRow?: number | null; maxPerRow?: number } = {}
+): { items: T[]; nextSelectedIndex: number; moved: boolean } {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length < 2) {
+    return { items: list, nextSelectedIndex: 0, moved: false };
+  }
+  const safeSel =
+    Number.isInteger(selectedFlatIdx) && selectedFlatIdx >= 0 && selectedFlatIdx < list.length
+      ? selectedFlatIdx
+      : 0;
+  const maxPerRow = Math.max(1, Math.min(8, Number(options.maxPerRow) || MAX_INLINE_BUTTONS_PER_ROW));
+  const layoutRows = buildButtonRowsFromLayout(list, {
+    fallbackPerRow: options.fallbackPerRow,
+    maxPerRow
+  });
+
+  type WrappedRef = { item: T; marker: number };
+  const grid: WrappedRef[][] = layoutRows.map((row) =>
+    row.map((entry) => ({ item: { ...entry.item }, marker: entry.flatIndex }))
+  );
+
+  let foundR = -1;
+  let foundC = -1;
+  for (let r = 0; r < grid.length; r++) {
+    for (let c = 0; c < grid[r].length; c++) {
+      if (grid[r][c].marker === safeSel) {
+        foundR = r;
+        foundC = c;
+        break;
+      }
+    }
+    if (foundR >= 0) break;
+  }
+
+  if (foundR < 0 || foundC < 0) {
+    return { items: list, nextSelectedIndex: safeSel, moved: false };
+  }
+
+  const picked = grid[foundR][foundC];
+  let moved = false;
+
+  if (direction === 'left') {
+    if (foundC > 0) {
+      const tmp = grid[foundR][foundC - 1];
+      grid[foundR][foundC - 1] = picked;
+      grid[foundR][foundC] = tmp;
+      moved = true;
+    } else if (foundR > 0 && grid[foundR - 1].length < maxPerRow) {
+      grid[foundR].splice(foundC, 1);
+      if (grid[foundR].length === 0) grid.splice(foundR, 1);
+      grid[foundR - 1].push(picked);
+      moved = true;
+    }
+  } else if (direction === 'right') {
+    if (foundC < grid[foundR].length - 1) {
+      const tmp = grid[foundR][foundC + 1];
+      grid[foundR][foundC + 1] = picked;
+      grid[foundR][foundC] = tmp;
+      moved = true;
+    } else if (foundR < grid.length - 1 && grid[foundR + 1].length < maxPerRow) {
+      grid[foundR].splice(foundC, 1);
+      if (grid[foundR].length === 0) {
+        grid.splice(foundR, 1);
+        grid[foundR].unshift(picked);
+      } else {
+        grid[foundR + 1].unshift(picked);
+      }
+      moved = true;
+    } else if (grid[foundR].length > 1) {
+      grid[foundR].splice(foundC, 1);
+      grid.splice(foundR + 1, 0, [picked]);
+      moved = true;
+    }
+  } else if (direction === 'up') {
+    if (grid[foundR].length > 1) {
+      grid[foundR].splice(foundC, 1);
+      grid.splice(foundR, 0, [picked]);
+      moved = true;
+    } else if (foundR > 0) {
+      if (grid[foundR - 1].length < maxPerRow) {
+        grid.splice(foundR, 1);
+        grid[foundR - 1].push(picked);
+        moved = true;
+      } else {
+        const tmpRow = grid[foundR - 1];
+        grid[foundR - 1] = grid[foundR];
+        grid[foundR] = tmpRow;
+        moved = true;
+      }
+    }
+  } else if (direction === 'down') {
+    if (grid[foundR].length > 1) {
+      grid[foundR].splice(foundC, 1);
+      grid.splice(foundR + 1, 0, [picked]);
+      moved = true;
+    } else if (foundR < grid.length - 1) {
+      if (grid[foundR + 1].length < maxPerRow) {
+        grid.splice(foundR, 1);
+        grid[foundR].unshift(picked);
+        moved = true;
+      } else {
+        const tmpRow = grid[foundR + 1];
+        grid[foundR + 1] = grid[foundR];
+        grid[foundR] = tmpRow;
+        moved = true;
+      }
+    }
+  }
+
+  if (!moved) {
+    return { items: list, nextSelectedIndex: safeSel, moved: false };
+  }
+
+  const nextItems: T[] = [];
+  let nextSelectedIndex = safeSel;
+  let rIdx = 0;
+  for (const row of grid) {
+    if (!row.length) continue;
+    for (const entry of row) {
+      if (entry.marker === safeSel) {
+        nextSelectedIndex = nextItems.length;
+      }
+      nextItems.push({ ...entry.item, row: rIdx });
+    }
+    rIdx++;
+  }
+
+  return { items: nextItems, nextSelectedIndex, moved: true };
+}
+
 function buildCustomButtonsInlineRows(customButtons: any[] = [], layoutPerRow: number | null = null) {
   if (!Array.isArray(customButtons) || !customButtons.length) return [];
 
-  const formattedList: Array<{ btn: any; perRow: 1 | 2 | 3 }> = [];
+  const validItems: any[] = [];
   for (const b of customButtons) {
     if (!b || typeof b !== 'object') continue;
-    const rawStyle = sanitizeButtonStyle(b.style || 'primary');
-    const baseBtn: any = {
-      text: toDarkBold(String(b.text || 'Button'))
-    };
-    if (rawStyle !== 'default') {
-      baseBtn.style = rawStyle;
-    }
-    if (b.icon_custom_emoji_id) {
-      baseBtn.icon_custom_emoji_id = String(b.icon_custom_emoji_id);
-    }
     if (b.type === 'copy' && b.copy_text) {
-      baseBtn.copy_text = { text: String(b.copy_text) };
+      validItems.push(b);
     } else if (b.url) {
-      baseBtn.url = String(b.url);
-    } else {
-      continue;
-    }
-    formattedList.push({
-      btn: applyMappedEmojiToButton(baseBtn),
-      perRow: sanitizePerRow(layoutPerRow || b.per_row || 1)
-    });
-  }
-
-  const rows: any[] = [];
-  for (const item of formattedList) {
-    const perRow = item.perRow;
-    if (perRow === 1 || rows.length === 0) {
-      const r: any = [item.btn];
-      r._perRow = perRow;
-      rows.push(r);
-      continue;
-    }
-    const lastRow = rows[rows.length - 1];
-    const lastPerRow = lastRow._perRow || 1;
-    if (lastPerRow === perRow && lastRow.length < perRow) {
-      lastRow.push(item.btn);
-    } else {
-      const r: any = [item.btn];
-      r._perRow = perRow;
-      rows.push(r);
+      validItems.push(b);
     }
   }
+  if (!validItems.length) return [];
 
-  return rows.map((r) => r.filter((item: any) => typeof item === 'object' && item.text));
+  const layoutRows = buildButtonRowsFromLayout(validItems, { fallbackPerRow: layoutPerRow });
+  return layoutRows
+    .map((row) =>
+      row
+        .map(({ item: b }) => {
+          const rawStyle = sanitizeButtonStyle(b.style || 'primary');
+          const baseBtn: any = {
+            text: toDarkBold(String(b.text || 'Button'))
+          };
+          if (rawStyle !== 'default') {
+            baseBtn.style = rawStyle;
+          }
+          if (b.icon_custom_emoji_id) {
+            baseBtn.icon_custom_emoji_id = String(b.icon_custom_emoji_id);
+          }
+          if (b.type === 'copy' && b.copy_text) {
+            baseBtn.copy_text = { text: String(b.copy_text) };
+          } else if (b.url) {
+            baseBtn.url = String(b.url);
+          } else {
+            return null;
+          }
+          return applyMappedEmojiToButton(baseBtn);
+        })
+        .filter((item) => item && typeof item === 'object' && item.text)
+    )
+    .filter((row) => row.length > 0);
 }
 
 function transformPostEmojis(
@@ -1785,9 +2024,21 @@ export function pickFittingPollButtonEmoji(_label: string, _existingButtons: Pol
   return '';
 }
 
+function stripLeadingThumbsUp(label: string): string {
+  return String(label || '')
+    .replace(/^👍[\uFE0E\uFE0F\u{1F3FB}-\u{1F3FF}]*\s*/u, '')
+    .trim();
+}
+
 export function formatPollButtonText(btn: PollButtonDef, count = 0): string {
-  const safeEmoji = String(btn?.emoji || '').trim();
   const safeCount = Math.max(0, Number(count) || 0);
+  const kind = normalizePollButtonKind(btn?.kind);
+  if (kind === 'like') {
+    const cleaned = stripLeadingThumbsUp(String(btn?.label || '')) || 'Like';
+    return `👍 [${safeCount}] ${cleaned}`;
+  }
+
+  const safeEmoji = String(btn?.emoji || '').trim();
   const safeLabel = String(btn?.label || 'Option').trim() || 'Option';
   if (safeEmoji) {
     return `${safeEmoji} [${safeCount}] ${safeLabel}`;
@@ -1807,20 +2058,24 @@ export function buildPollInlineKeyboard(
   counts: number[] = [],
   isPreview = false
 ) {
-  const rows = (Array.isArray(buttons) ? buttons : []).map((btn, idx) => {
-    const btnStyle = normalizePollButtonStyle(btn?.style);
-    const item: any = {
-      text: formatPollButtonText(btn, Number(counts[idx] || 0)),
-      callback_data: isPreview ? `poll:preview_btn:${idx}` : `pollvote:${pollId}:${idx}`
-    };
-    if (btnStyle !== 'default') {
-      item.style = btnStyle;
-    }
-    if (btn?.icon_custom_emoji_id) {
-      item.icon_custom_emoji_id = String(btn.icon_custom_emoji_id);
-    }
-    return [applyMappedEmojiToButton(item)];
-  });
+  const layoutRows = buildButtonRowsFromLayout(Array.isArray(buttons) ? buttons : []);
+  const rows = layoutRows
+    .map((row) =>
+      row
+        .map(({ item: btn, flatIndex: idx }) => {
+          const btnStyle = normalizePollButtonStyle(btn?.style);
+          const item: any = {
+            text: formatPollButtonText(btn, Number(counts[idx] || 0)),
+            callback_data: isPreview ? `poll:preview_btn:${idx}` : `pollvote:${pollId}:${idx}`
+          };
+          if (btnStyle !== 'default') {
+            item.style = btnStyle;
+          }
+          return item;
+        })
+        .filter(Boolean)
+    )
+    .filter((row) => row.length > 0);
   return { inline_keyboard: rows };
 }
 
@@ -2134,6 +2389,7 @@ async function startCreatePollFlow(ctx: any, userId: number) {
     rendered_entities: [],
     text_style: 'none',
     pending_btn: null,
+    editing_poll_id: null,
     buttons: [],
     panel_chat_id: Number(chatId),
     preview_message_id: null
@@ -2149,6 +2405,16 @@ async function startCreatePollFlow(ctx: any, userId: number) {
       }
     }
   );
+}
+
+function getPollDraftPreviewCounts(pd: { editing_poll_id?: string | null; buttons: PollButtonDef[] }): number[] {
+  const existingPoll = pd.editing_poll_id ? getPollById(pd.editing_poll_id) : null;
+  return (pd.buttons || []).map((b) => {
+    if (existingPoll && b.origIndex != null && Number.isInteger(Number(b.origIndex))) {
+      return Number(existingPoll.counts[Number(b.origIndex)] || 0);
+    }
+    return 0;
+  });
 }
 
 async function upsertPollPreviewMessage(
@@ -2170,8 +2436,8 @@ async function upsertPollPreviewMessage(
     return { chatId, previewMessageId: null, recreated: false };
   }
 
-  const zeroCounts = (pd.buttons || []).map(() => 0);
-  const payload = buildPollPostContentPayload(pd, 'preview', zeroCounts, true);
+  const previewCounts = getPollDraftPreviewCounts(pd);
+  const payload = buildPollPostContentPayload(pd, pd.editing_poll_id || 'preview', previewCounts, true);
   const oldPreviewId = pd.preview_message_id ? Number(pd.preview_message_id) : null;
 
   if (!options.recreatePreview && oldPreviewId) {
@@ -2253,7 +2519,7 @@ async function upsertPollPreviewMessage(
 async function openPollStyleStep(
   ctx: any,
   userId: number,
-  options: { forceNewPanel?: boolean; ensurePreview?: boolean; mediaChanged?: boolean } = {}
+  options: { forceNewPanel?: boolean; ensurePreview?: boolean; mediaChanged?: boolean; backTarget?: string } = {}
 ) {
   let pd = getOrCreatePollDraft(userId);
   const hasPost =
@@ -2264,7 +2530,11 @@ async function openPollStyleStep(
     return startCreatePollFlow(ctx, userId);
   }
 
-  savePollDraft(userId, { step: 'choose_style' });
+  const returnTo = options.backTarget || pd.pending_btn?.returnTo || (pd.buttons.length > 0 || pd.editing_poll_id ? 'poll:edit' : 'poll:menu');
+  savePollDraft(userId, {
+    step: 'choose_style',
+    pending_btn: returnTo ? { ...(pd.pending_btn || {}), returnTo } : null
+  });
   const previewResult = await upsertPollPreviewMessage(ctx, userId, {
     ensurePreview: options.ensurePreview !== false,
     mediaChanged: Boolean(options.mediaChanged)
@@ -2300,8 +2570,8 @@ async function openPollStyleStep(
   }
 
   styleRows.push([
-    makeTemplateButton('inl_poll_edit_post', { callback_data: 'poll:edit_post' }),
-    makeTemplateButton('inl_cancel', { callback_data: 'poll:cancel' })
+    makeTemplateButton('inl_poll_edit_msg', { callback_data: 'poll:edit_msg' }),
+    makeTemplateButton('inl_poll_edit', { callback_data: 'poll:edit' })
   ]);
 
   const panelText = [
@@ -2314,28 +2584,152 @@ async function openPollStyleStep(
     ctx,
     userId,
     panelText,
-    { reply_markup: { inline_keyboard: styleRows } },
+    { reply_markup: { inline_keyboard: attachBackCancelRow(styleRows, returnTo, 'poll:cancel') } },
     { forceNew: Boolean(options.forceNewPanel || previewResult.recreated) }
+  );
+}
+
+async function openPollButtonTypeStep(
+  ctx: any,
+  userId: number,
+  options: { forceNewPanel?: boolean; returnTo?: string; originReturnTo?: string } = {}
+) {
+  const pd = getOrCreatePollDraft(userId);
+  const backCb =
+    options.returnTo ||
+    pd.pending_btn?.originReturnTo ||
+    (pd.step === 'edit_menu' || pd.step === 'edit_btns' || pd.step === 'edit_btn'
+      ? pd.step === 'edit_btns'
+        ? 'poll:edit_btns'
+        : 'poll:edit'
+      : 'poll:menu');
+  const originReturnTo = options.originReturnTo || backCb;
+  savePollDraft(userId, {
+    step: 'choose_btn_type',
+    pending_btn: { returnTo: backCb, originReturnTo }
+  });
+
+  const panelText = [
+    '➕ Poll বাটনের ধরন নির্বাচন করুন',
+    '• 👍 Like Button: অটোমেটিক “👍 [0] Like” (বা আপনার দেওয়া নামসহ 👍 [0] <Name>) হবে।',
+    '• 🗳️ Vote Button: নিজের পছন্দমতো ইমোজি ও নাম দিয়ে “[0] <Button Name>” তৈরি হবে।'
+  ].join('\n');
+
+  const keyboard = {
+    inline_keyboard: attachBackCancelRow(
+      [
+        [
+          makeTemplateButton('inl_poll_btn_like', { callback_data: 'poll:btn_kind:like' }),
+          makeTemplateButton('inl_poll_btn_vote', { callback_data: 'poll:btn_kind:vote' })
+        ]
+      ],
+      backCb,
+      'poll:cancel'
+    )
+  };
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    panelText,
+    { reply_markup: keyboard },
+    { forceNew: Boolean(options.forceNewPanel) }
+  );
+}
+
+async function openPollButtonPromptStep(
+  ctx: any,
+  userId: number,
+  kind: PollButtonKind,
+  options: {
+    editIndex?: number | null;
+    returnTo?: string | null;
+    originReturnTo?: string | null;
+    forceNewPanel?: boolean;
+  } = {}
+) {
+  const pd = getOrCreatePollDraft(userId);
+  const safeKind = normalizePollButtonKind(kind);
+  const editIndex =
+    options.editIndex != null && Number.isInteger(Number(options.editIndex)) && Number(options.editIndex) >= 0
+      ? Number(options.editIndex)
+      : null;
+  const existingBtn = editIndex != null ? pd.buttons[editIndex] : null;
+  const backCb =
+    options.returnTo ||
+    (editIndex != null ? `poll:btn_edit:${editIndex}` : 'poll:add_btn');
+  const originReturnTo =
+    options.originReturnTo ??
+    pd.pending_btn?.originReturnTo ??
+    (editIndex != null ? `poll:btn_edit:${editIndex}` : null);
+
+  savePollDraft(userId, {
+    step: 'await_btn_name',
+    pending_btn: {
+      kind: safeKind,
+      emoji: safeKind === 'like' ? '👍' : '',
+      label: existingBtn?.label,
+      style: existingBtn?.style,
+      editIndex,
+      returnTo: backCb,
+      ...(originReturnTo ? { originReturnTo } : {})
+    }
+  });
+
+  const currentLine = existingBtn
+    ? `\n• বর্তমান বাটন: ${formatPollButtonText(existingBtn, 0)}`
+    : '';
+  const promptText =
+    safeKind === 'like'
+      ? `👍 Like বাটনের নাম লিখে পাঠান (যেমন “Like” বা “পছন্দ” — অটোমেটিক 👍 [0] যুক্ত হবে)${currentLine} 👇`
+      : `🗳️ Vote বাটনের নাম লিখে পাঠান (যেকোনো ইমোজি/টেক্সট দিতে পারেন — [0] <Button Name> ফরম্যাটে যুক্ত হবে)${currentLine} 👇`;
+
+  const actionRows: any[] = [];
+  if (safeKind === 'like' && editIndex == null) {
+    actionRows.push([makeTemplateButton('inl_poll_quick_like', { callback_data: 'poll:btn_quick_like' })]);
+  }
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    promptText,
+    {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow(actionRows, backCb, 'poll:cancel')
+      }
+    },
+    { forceNew: Boolean(options.forceNewPanel) }
   );
 }
 
 async function openPollButtonColorStep(ctx: any, userId: number, forceNewPanel = false) {
   const pd = getOrCreatePollDraft(userId);
   const pending = pd.pending_btn;
-  if (!pending || !pending.label) {
+  if (!pending || (!pending.label && pending.editIndex == null)) {
     return openPollBuilderMenu(ctx, userId, forceNewPanel);
   }
 
+  const editIndex = pending.editIndex != null ? Number(pending.editIndex) : null;
+  const existingBtn = editIndex != null ? pd.buttons[editIndex] : null;
+  const effectiveKind = normalizePollButtonKind(pending.kind || existingBtn?.kind);
+  const effectiveLabel = String(pending.label || existingBtn?.label || 'Like').trim();
+  const effectiveEmoji = effectiveKind === 'like' ? '👍' : String(pending.emoji ?? existingBtn?.emoji ?? '').trim();
+
   savePollDraft(userId, { step: 'choose_btn_color' });
   const previewBtnText = formatPollButtonText(
-    { emoji: String(pending.emoji || '').trim(), label: pending.label },
+    { kind: effectiveKind, emoji: effectiveEmoji, label: effectiveLabel },
     0
   );
+
+  const backCb =
+    editIndex != null
+      ? `poll:btn_edit:${editIndex}`
+      : `poll:btn_kind:${effectiveKind}`;
 
   const panelText = [
     '🎨 বাটনের রঙ নির্বাচন করুন',
     `• বাটন: ${previewBtnText}`,
-    '• নিচের ৪টি রঙের যেকোনো একটি বাছাই করুন — সাথে সাথেই উপরের Live Preview-তে যুক্ত হবে 👇'
+    '• নিচের ৪টি রঙের যেকোনো একটি বাছাই করুন — সাথে সাথেই উপরের Live Preview আপডেট হবে 👇'
   ].join('\n');
 
   const keyboard = {
@@ -2350,7 +2744,7 @@ async function openPollButtonColorStep(ctx: any, userId: number, forceNewPanel =
           makeTemplateButton('inl_btn_color_default', { callback_data: 'poll:btn_color:default' })
         ]
       ],
-      'poll:add_btn',
+      backCb,
       'poll:cancel'
     )
   };
@@ -2361,6 +2755,325 @@ async function openPollButtonColorStep(ctx: any, userId: number, forceNewPanel =
     panelText,
     { reply_markup: keyboard },
     { forceNew: forceNewPanel }
+  );
+}
+
+async function openPollEditMenu(ctx: any, userId: number, forceNew = false) {
+  let pd = getOrCreatePollDraft(userId);
+  const hasPost =
+    Boolean((pd.rendered_text || pd.raw_text || '').trim()) ||
+    (pd.media_type !== 'none' && Boolean(pd.media_file_id));
+
+  if (!hasPost) {
+    return startCreatePollFlow(ctx, userId);
+  }
+
+  savePollDraft(userId, { step: 'edit_menu', pending_btn: null });
+  const previewResult = await upsertPollPreviewMessage(ctx, userId, { ensurePreview: true }).catch(() => ({
+    recreated: false
+  }));
+  pd = getOrCreatePollDraft(userId);
+  const previewCounts = getPollDraftPreviewCounts(pd);
+
+  const textSnippetRaw = String(pd.raw_text || pd.rendered_text || '').trim();
+  const textSnippet = textSnippetRaw.length > 120 ? `${textSnippetRaw.slice(0, 117)}...` : textSnippetRaw;
+  const mediaLabel = pd.media_type && pd.media_type !== 'none' ? `📎 Media: ${pd.media_type}` : '📝 Text Post';
+  const styleLabel = `🎨 Text Style: ${formatPollStyleLabel(pd.text_style)}`;
+
+  const buttonLines =
+    pd.buttons.length > 0
+      ? pd.buttons.map(
+          (b, idx) =>
+            `${idx + 1}. ${formatPollButtonText(b, previewCounts[idx] || 0)} (${normalizePollButtonKind(b.kind) === 'like' ? 'Like' : 'Vote'} • ${formatPollButtonColorLabel(b.style)})`
+        )
+      : ['• এখনো কোনো বাটন নেই। “➕ Create Button” থেকে যোগ করুন।'];
+
+  const header = pd.editing_poll_id ? `✏️ Edit Poll (${pd.editing_poll_id})` : '✏️ Edit Poll Draft';
+  const panelText = [
+    header,
+    `${mediaLabel} | ${styleLabel}`,
+    textSnippet ? `💬 ${textSnippet}` : '',
+    '',
+    `🔘 বাটনসমূহ (${pd.buttons.length}):`,
+    ...buttonLines,
+    '',
+    'কোনো কিছু না মুছে এখান থেকে মেসেজ, স্টাইল ও বাটন এডিট বা ডিলিট করুন — উপরের Live Preview সাথে সাথেই আপডেট থাকবে।'
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+
+  const rows: any[] = [
+    [
+      makeTemplateButton('inl_poll_edit_msg', { callback_data: 'poll:edit_msg' }),
+      makeTemplateButton('inl_poll_text_style', { callback_data: 'poll:style_menu' }, ` (${formatPollStyleLabel(pd.text_style)})`)
+    ],
+    [
+      makeTemplateButton('inl_poll_edit_btns', { callback_data: 'poll:edit_btns' }, ` (${pd.buttons.length})`),
+      makeTemplateButton('inl_poll_add_btn', { callback_data: 'poll:add_btn' })
+    ]
+  ];
+
+  if (pd.buttons.length > 1) {
+    if (pd.editing_poll_id) {
+      rows.push([
+        makeTemplateButton('inl_poll_arrange', { callback_data: 'poll:arrange' }),
+        makeTemplateButton('inl_poll_save_changes', { callback_data: 'poll:save_published' })
+      ]);
+    } else {
+      rows.push([makeTemplateButton('inl_poll_arrange', { callback_data: 'poll:arrange' })]);
+    }
+  } else if (pd.editing_poll_id && pd.buttons.length > 0) {
+    rows.push([makeTemplateButton('inl_poll_save_changes', { callback_data: 'poll:save_published' })]);
+  }
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    panelText,
+    {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow(rows, 'poll:menu', 'poll:cancel')
+      }
+    },
+    { forceNew: Boolean(forceNew || previewResult.recreated) }
+  );
+}
+
+async function openPollArrangeButtonsMenu(
+  ctx: any,
+  userId: number,
+  options: { returnTo?: string; forceNew?: boolean } = {}
+) {
+  let pd = getOrCreatePollDraft(userId);
+  const hasPost =
+    Boolean((pd.rendered_text || pd.raw_text || '').trim()) ||
+    (pd.media_type !== 'none' && Boolean(pd.media_file_id));
+
+  if (!hasPost) {
+    return startCreatePollFlow(ctx, userId);
+  }
+  if (!pd.buttons || pd.buttons.length < 2) {
+    return openPollBuilderMenu(ctx, userId, false);
+  }
+
+  const normalizedButtons = normalizeButtonRowLayout(pd.buttons, { forceAssign: true });
+  const returnTo =
+    options.returnTo ||
+    pd.pending_btn?.returnTo ||
+    (pd.editing_poll_id ? 'poll:edit' : 'poll:menu');
+
+  let selectedIdx =
+    pd.pending_btn?.arrangeSelectedIndex != null &&
+    Number.isInteger(Number(pd.pending_btn.arrangeSelectedIndex))
+      ? Number(pd.pending_btn.arrangeSelectedIndex)
+      : 0;
+  if (selectedIdx < 0 || selectedIdx >= normalizedButtons.length) {
+    selectedIdx = 0;
+  }
+
+  savePollDraft(userId, {
+    step: 'arrange_buttons',
+    buttons: normalizedButtons,
+    pending_btn: {
+      returnTo,
+      arrangeSelectedIndex: selectedIdx
+    }
+  });
+
+  const previewResult = await upsertPollPreviewMessage(ctx, userId, { ensurePreview: true }).catch(() => ({
+    recreated: false
+  }));
+  pd = getOrCreatePollDraft(userId);
+  const previewCounts = getPollDraftPreviewCounts(pd);
+  const layoutRows = buildButtonRowsFromLayout(pd.buttons);
+
+  const selectedBtn = pd.buttons[selectedIdx] || pd.buttons[0];
+  const selectedDisplay = selectedBtn
+    ? formatPollButtonText(selectedBtn, previewCounts[selectedIdx] || 0)
+    : '';
+
+  const rowSummaryLines = layoutRows.map((row, rIdx) => {
+    const itemsText = row
+      .map(({ item: b, flatIndex }) => {
+        const txt = formatPollButtonText(b, previewCounts[flatIndex] || 0);
+        return flatIndex === selectedIdx ? `[✅ ${txt}]` : `[${txt}]`;
+      })
+      .join(' ');
+    return `Row ${rIdx + 1}: ${itemsText}`;
+  });
+
+  const panelText = [
+    '🎛️ Arrange Poll Buttons',
+    `• সিলেক্টেড বাটন: ✅ #${selectedIdx + 1} ${selectedDisplay}`,
+    '',
+    ...rowSummaryLines,
+    '',
+    'যেকোনো বাটনে ট্যাপ করে সিলেক্ট করুন, এরপর ⬆️ ⬇️ ⬅️ ➡️ দিয়ে সারি ও কলাম অনুযায়ী সাজান — উপরের Live Preview সাথে সাথেই আপডেট হবে 👇'
+  ].join('\n');
+
+  const selectorRows = layoutRows.map((row) =>
+    row.map(({ item: b, flatIndex }) => {
+      const isSelected = flatIndex === selectedIdx;
+      const baseText = formatPollButtonText(b, previewCounts[flatIndex] || 0);
+      const btnStyle = isSelected ? 'success' : normalizePollButtonStyle(b.style);
+      const btnObj: any = {
+        text: isSelected ? `✅ ${baseText}` : baseText,
+        callback_data: `poll:arr_sel:${flatIndex}`
+      };
+      if (btnStyle !== 'default') {
+        btnObj.style = btnStyle;
+      }
+      return btnObj;
+    })
+  );
+
+  const controlRows: any[] = [
+    ...selectorRows,
+    [makeTemplateButton('inl_arr_up', { callback_data: 'poll:arr_mv:up' })],
+    [
+      makeTemplateButton('inl_arr_left', { callback_data: 'poll:arr_mv:left' }),
+      makeTemplateButton('inl_arr_down', { callback_data: 'poll:arr_mv:down' }),
+      makeTemplateButton('inl_arr_right', { callback_data: 'poll:arr_mv:right' })
+    ],
+    [makeTemplateButton('inl_poll_arrange_done', { callback_data: 'poll:arrange_done' })]
+  ];
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    panelText,
+    {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow(controlRows, 'poll:arrange_done', 'poll:cancel')
+      }
+    },
+    { forceNew: Boolean(options.forceNew || previewResult.recreated) }
+  );
+}
+
+async function openPollEditButtonsList(ctx: any, userId: number, forceNew = false) {
+  let pd = getOrCreatePollDraft(userId);
+  const hasPost =
+    Boolean((pd.rendered_text || pd.raw_text || '').trim()) ||
+    (pd.media_type !== 'none' && Boolean(pd.media_file_id));
+
+  if (!hasPost) {
+    return startCreatePollFlow(ctx, userId);
+  }
+
+  savePollDraft(userId, { step: 'edit_btns', pending_btn: null });
+  const previewResult = await upsertPollPreviewMessage(ctx, userId, { ensurePreview: true }).catch(() => ({
+    recreated: false
+  }));
+  pd = getOrCreatePollDraft(userId);
+  const previewCounts = getPollDraftPreviewCounts(pd);
+
+  if (pd.buttons.length === 0) {
+    return sendPollPanelMessage(
+      ctx,
+      userId,
+      '🔘 এখনো কোনো বাটন যোগ করা হয়নি।\n\nনতুন বাটন যোগ করতে “➕ Create Button” চাপুন 👇',
+      {
+        reply_markup: {
+          inline_keyboard: attachBackCancelRow(
+            [[makeTemplateButton('inl_poll_add_btn', { callback_data: 'poll:add_btn' })]],
+            'poll:edit',
+            'poll:cancel'
+          )
+        }
+      },
+      { forceNew: Boolean(forceNew || previewResult.recreated) }
+    );
+  }
+
+  const rows: any[] = pd.buttons.map((b, idx) => {
+    const display = formatPollButtonText(b, previewCounts[idx] || 0);
+    const btnStyle = normalizePollButtonStyle(b.style);
+    const btnObj: any = {
+      text: `#${idx + 1} ${display} • ${formatPollButtonColorLabel(b.style)}`,
+      callback_data: `poll:btn_edit:${idx}`
+    };
+    if (btnStyle !== 'default') {
+      btnObj.style = btnStyle;
+    }
+    return [btnObj];
+  });
+
+  if (pd.buttons.length > 1) {
+    rows.push([
+      makeTemplateButton('inl_poll_add_btn', { callback_data: 'poll:add_btn' }),
+      makeTemplateButton('inl_poll_arrange', { callback_data: 'poll:arrange' })
+    ]);
+  } else {
+    rows.push([makeTemplateButton('inl_poll_add_btn', { callback_data: 'poll:add_btn' })]);
+  }
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    `🔘 Edit Buttons (${pd.buttons.length}টি)\n\nযেকোনো বাটনের নাম/ইমোজি, রঙ, ধরন পরিবর্তন বা ডিলিট করতে সেই বাটনে ট্যাপ করুন 👇`,
+    {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow(rows, 'poll:edit', 'poll:cancel')
+      }
+    },
+    { forceNew: Boolean(forceNew || previewResult.recreated) }
+  );
+}
+
+async function openPollSingleButtonEditMenu(
+  ctx: any,
+  userId: number,
+  btnIndex: number,
+  forceNew = false
+) {
+  let pd = getOrCreatePollDraft(userId);
+  if (!pd.buttons[btnIndex]) {
+    return openPollEditButtonsList(ctx, userId, forceNew);
+  }
+
+  savePollDraft(userId, { step: 'edit_btn', pending_btn: { editIndex: btnIndex } });
+  const previewResult = await upsertPollPreviewMessage(ctx, userId, { ensurePreview: true }).catch(() => ({
+    recreated: false
+  }));
+  pd = getOrCreatePollDraft(userId);
+  const btn = pd.buttons[btnIndex];
+  if (!btn) {
+    return openPollEditButtonsList(ctx, userId, forceNew);
+  }
+
+  const previewCounts = getPollDraftPreviewCounts(pd);
+  const kind = normalizePollButtonKind(btn.kind);
+  const panelText = [
+    `🔘 Edit Button #${btnIndex + 1}`,
+    `• প্রিভিউ: ${formatPollButtonText(btn, previewCounts[btnIndex] || 0)}`,
+    `• ধরন: ${kind === 'like' ? '👍 Like Button' : '🗳️ Vote Button'}`,
+    `• রঙ: ${formatPollButtonColorLabel(btn.style)}`,
+    '',
+    'নিচের অপশন থেকে বাটনটি আপডেট বা ডিলিট করুন 👇'
+  ].join('\n');
+
+  const rows: any[] = [
+    [
+      makeTemplateButton('inl_poll_btn_edit_text', { callback_data: `poll:btn_edit_text:${btnIndex}` }),
+      makeTemplateButton('inl_poll_btn_edit_color', { callback_data: `poll:btn_edit_color:${btnIndex}` })
+    ],
+    [
+      makeTemplateButton('inl_poll_btn_toggle_kind', { callback_data: `poll:btn_toggle_kind:${btnIndex}` }),
+      makeTemplateButton('inl_poll_btn_delete', { callback_data: `poll:btn_del:${btnIndex}` })
+    ]
+  ];
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    panelText,
+    {
+      reply_markup: {
+        inline_keyboard: attachBackCancelRow(rows, 'poll:edit_btns', 'poll:cancel')
+      }
+    },
+    { forceNew: Boolean(forceNew || previewResult.recreated) }
   );
 }
 
@@ -2380,6 +3093,7 @@ async function openPollBuilderMenu(ctx: any, userId: number, forceNew = false) {
     recreated: false
   }));
   pd = getOrCreatePollDraft(userId);
+  const previewCounts = getPollDraftPreviewCounts(pd);
 
   const textSnippetRaw = String(pd.raw_text || pd.rendered_text || '').trim();
   const textSnippet = textSnippetRaw.length > 120 ? `${textSnippetRaw.slice(0, 117)}...` : textSnippetRaw;
@@ -2388,50 +3102,55 @@ async function openPollBuilderMenu(ctx: any, userId: number, forceNew = false) {
 
   const buttonLines =
     pd.buttons.length > 0
-      ? pd.buttons.map((b, idx) => `${idx + 1}. ${formatPollButtonText(b, 0)} (${formatPollButtonColorLabel(b.style)})`)
+      ? pd.buttons.map(
+          (b, idx) =>
+            `${idx + 1}. ${formatPollButtonText(b, previewCounts[idx] || 0)} (${normalizePollButtonKind(b.kind) === 'like' ? 'Like' : 'Vote'} • ${formatPollButtonColorLabel(b.style)})`
+        )
       : ['• এখনো কোনো বাটন যোগ করা হয়নি। নিচের “➕ Create Button” চাপুন।'];
 
   const panelText = [
-    '📊 Poll Post Builder',
+    pd.editing_poll_id ? `📊 Editing Poll (${pd.editing_poll_id})` : '📊 Poll Post Builder',
     `${mediaLabel} | ${styleLabel}`,
     textSnippet ? `💬 ${textSnippet}` : '',
     '',
     `🔘 বাটনসমূহ (${pd.buttons.length}):`,
     ...buttonLines,
     '',
-    'আরও বাটন যোগ করতে “➕ Create Button” চাপুন — উপরের Live Preview স্বয়ংক্রিয়ভাবে আপডেট থাকবে।'
+    'আরও বাটন যোগ করতে “➕ Create Button” অথবা কোনো কিছু পরিবর্তন করতে “✏️ Edit” চাপুন — উপরের Live Preview স্বয়ংক্রিয়ভাবে আপডেট থাকবে।'
   ]
     .filter((line) => line !== undefined)
     .join('\n');
 
   const rows: any[] = [
-    [makeTemplateButton('inl_poll_add_btn', { callback_data: 'poll:add_btn' })]
+    pd.buttons.length > 1
+      ? [
+          makeTemplateButton('inl_poll_add_btn', { callback_data: 'poll:add_btn' }),
+          makeTemplateButton('inl_poll_arrange', { callback_data: 'poll:arrange' })
+        ]
+      : [makeTemplateButton('inl_poll_add_btn', { callback_data: 'poll:add_btn' })]
   ];
 
   if (pd.buttons.length > 0) {
     rows.push([
       makeTemplateButton('inl_poll_preview', { callback_data: 'poll:preview' }),
-      makeTemplateButton('inl_poll_post_now', { callback_data: 'poll:post_menu' })
-    ]);
-    rows.push([
-      makeTemplateButton(
-        'inl_poll_text_style',
-        { callback_data: 'poll:style_menu' },
-        ` (${formatPollStyleLabel(pd.text_style)})`
-      ),
-      makeTemplateButton('inl_poll_edit_post', { callback_data: 'poll:edit_post' })
-    ]);
-    rows.push([makeTemplateButton('inl_poll_rm_last', { callback_data: 'poll:rm_last_btn' })]);
-  } else {
-    rows.push([
-      makeTemplateButton(
-        'inl_poll_text_style',
-        { callback_data: 'poll:style_menu' },
-        ` (${formatPollStyleLabel(pd.text_style)})`
-      ),
-      makeTemplateButton('inl_poll_edit_post', { callback_data: 'poll:edit_post' })
+      pd.editing_poll_id
+        ? makeTemplateButton('inl_poll_save_changes', { callback_data: 'poll:save_published' })
+        : makeTemplateButton('inl_poll_post_now', { callback_data: 'poll:post_menu' })
     ]);
   }
+
+  rows.push([
+    makeTemplateButton('inl_poll_edit', { callback_data: 'poll:edit' }),
+    makeTemplateButton(
+      'inl_poll_text_style',
+      { callback_data: 'poll:style_menu' },
+      ` (${formatPollStyleLabel(pd.text_style)})`
+    )
+  ]);
+
+  const replyKeyboard = pd.editing_poll_id
+    ? attachBackCancelRow(rows, `poll:view:${pd.editing_poll_id}`, 'poll:cancel')
+    : attachCancelOnlyRow(rows, 'poll:cancel');
 
   return sendPollPanelMessage(
     ctx,
@@ -2439,7 +3158,7 @@ async function openPollBuilderMenu(ctx: any, userId: number, forceNew = false) {
     panelText,
     {
       reply_markup: {
-        inline_keyboard: attachCancelOnlyRow(rows, 'poll:cancel')
+        inline_keyboard: replyKeyboard
       }
     },
     { forceNew: Boolean(forceNew || previewResult.recreated) }
@@ -2684,6 +3403,20 @@ async function openYourPollsList(ctx: any, userId: number, page = 0) {
 }
 
 async function openPollDetailView(ctx: any, userId: number, pollId: string) {
+  const pd = getOrCreatePollDraft(userId);
+  if (pd.editing_poll_id) {
+    const chatId = pd.panel_chat_id || ctx?.callbackQuery?.message?.chat?.id || ctx?.chat?.id || userId;
+    const oldPreviewId = pd.preview_message_id;
+    resetPollDraft(userId);
+    savePollDraft(userId, {
+      panel_chat_id: Number(chatId),
+      panel_message_id: pd.panel_message_id
+    });
+    if (oldPreviewId) {
+      deleteMsgBackground(ctx, chatId, oldPreviewId);
+    }
+  }
+
   const poll = getPollById(pollId);
   if (!poll || (Number(poll.creatorId) !== Number(userId) && !isAuthorizedAdmin(userId))) {
     return openYourPollsList(ctx, userId, 0);
@@ -2713,8 +3446,9 @@ async function openPollDetailView(ctx: any, userId: number, pollId: string) {
   const rows = [
     [
       makeTemplateButton('inl_poll_refresh', { callback_data: `poll:view:${poll.id}` }),
-      makeTemplateButton('inl_poll_delete', { callback_data: `poll:del:${poll.id}` })
-    ]
+      makeTemplateButton('inl_poll_edit', { callback_data: `poll:edit_saved:${poll.id}` })
+    ],
+    [makeTemplateButton('inl_poll_delete', { callback_data: `poll:del:${poll.id}` })]
   ];
 
   return sendPollPanelMessage(ctx, userId, detailText, {
@@ -2722,6 +3456,222 @@ async function openPollDetailView(ctx: any, userId: number, pollId: string) {
       inline_keyboard: attachBackCancelRow(rows, 'poll:list', 'poll:cancel')
     }
   });
+}
+
+async function startEditSavedPollFlow(ctx: any, userId: number, pollId: string) {
+  const poll = getPollById(pollId);
+  if (!poll || (Number(poll.creatorId) !== Number(userId) && !isAuthorizedAdmin(userId))) {
+    return openYourPollsList(ctx, userId, 0);
+  }
+
+  const pd = getOrCreatePollDraft(userId);
+  const chatId = ctx?.callbackQuery?.message?.chat?.id || ctx?.chat?.id || pd.panel_chat_id || userId;
+  if (pd.preview_message_id) {
+    deleteMsgBackground(ctx, chatId, pd.preview_message_id);
+  }
+
+  const taggedButtons: PollButtonDef[] = (poll.buttons || []).map((b, idx) => ({
+    ...b,
+    kind: normalizePollButtonKind(b.kind),
+    origIndex: idx
+  }));
+
+  savePollDraft(userId, {
+    step: 'edit_menu',
+    editing_poll_id: poll.id,
+    media_type: poll.mediaType || 'none',
+    media_file_id: poll.mediaFileId || null,
+    raw_text: poll.rawText || poll.renderedText || '',
+    raw_entities: poll.rawEntities || [],
+    rendered_text: poll.renderedText || poll.rawText || '',
+    rendered_entities: poll.renderedEntities || poll.rawEntities || [],
+    text_style: normalizePollTextStyle(poll.textStyle),
+    buttons: taggedButtons,
+    pending_btn: null,
+    panel_chat_id: Number(chatId),
+    preview_message_id: null
+  });
+
+  return openPollEditMenu(ctx, userId, true);
+}
+
+async function saveEditedPublishedPoll(ctx: any, userId: number) {
+  const pd = getOrCreatePollDraft(userId);
+  if (!pd.editing_poll_id) {
+    return openPollChannelSelectionStep(ctx, userId);
+  }
+
+  const existing = getPollById(pd.editing_poll_id);
+  if (!existing || (Number(existing.creatorId) !== Number(userId) && !isAuthorizedAdmin(userId))) {
+    await ctx.answerCbQuery('⚠️ Poll পাওয়া যায়নি।').catch(() => {});
+    return openYourPollsList(ctx, userId, 0);
+  }
+
+  if (!pd.buttons.length) {
+    await ctx.answerCbQuery('⚠️ আগে অন্তত ১টি বাটন রাখুন।', { show_alert: true }).catch(() => {});
+    return;
+  }
+
+  const updatedPoll = updatePublishedPoll(existing.id, {
+    mediaType: pd.media_type,
+    mediaFileId: pd.media_file_id,
+    rawText: pd.raw_text,
+    rawEntities: pd.raw_entities,
+    renderedText: pd.rendered_text,
+    renderedEntities: pd.rendered_entities,
+    textStyle: pd.text_style,
+    buttons: pd.buttons
+  });
+
+  if (!updatedPoll) {
+    return openYourPollsList(ctx, userId, 0);
+  }
+
+  const payload = buildPollPostContentPayload(
+    {
+      media_type: updatedPoll.mediaType,
+      media_file_id: updatedPoll.mediaFileId,
+      raw_text: updatedPoll.rawText,
+      raw_entities: updatedPoll.rawEntities,
+      rendered_text: updatedPoll.renderedText,
+      rendered_entities: updatedPoll.renderedEntities,
+      text_style: updatedPoll.textStyle,
+      buttons: updatedPoll.buttons
+    },
+    updatedPoll.id,
+    updatedPoll.counts,
+    false
+  );
+
+  let nextChannelMsgId = updatedPoll.channelMessageId;
+  const targetChatId = updatedPoll.channelId;
+  const targetMsgId = Number(updatedPoll.channelMessageId);
+  const oldHasMedia = existing.mediaType !== 'none' && Boolean(existing.mediaFileId);
+  const newHasMedia = payload.mediaType !== 'none' && Boolean(payload.mediaFileId);
+
+  try {
+    if (oldHasMedia && newHasMedia && payload.mediaFileId) {
+      const captionText =
+        payload.text.length > 1024 ? `${payload.text.slice(0, 1020)}...` : payload.text;
+      const mediaChanged =
+        existing.mediaType !== payload.mediaType || existing.mediaFileId !== payload.mediaFileId;
+      if (mediaChanged) {
+        await sendWithStyleFallback(
+          (o) =>
+            ctx.telegram.editMessageMedia(
+              targetChatId,
+              targetMsgId,
+              undefined,
+              {
+                type: payload.mediaType,
+                media: payload.mediaFileId,
+                caption: captionText,
+                caption_entities: payload.entities.length && payload.text.length <= 1024 ? payload.entities : []
+              },
+              o
+            ),
+          { reply_markup: payload.replyMarkup || { inline_keyboard: [] } }
+        );
+      } else {
+        await sendWithStyleFallback(
+          (o) =>
+            ctx.telegram.editMessageCaption(targetChatId, targetMsgId, undefined, captionText, o),
+          {
+            caption_entities: payload.entities.length && payload.text.length <= 1024 ? payload.entities : [],
+            reply_markup: payload.replyMarkup || { inline_keyboard: [] }
+          }
+        );
+      }
+    } else if (!oldHasMedia && !newHasMedia) {
+      await sendWithStyleFallback(
+        (o) =>
+          ctx.telegram.editMessageText(
+            targetChatId,
+            targetMsgId,
+            undefined,
+            payload.text || '(Empty Poll)',
+            o
+          ),
+        {
+          entities: payload.entities.length ? payload.entities : [],
+          reply_markup: payload.replyMarkup || { inline_keyboard: [] }
+        }
+      );
+    } else {
+      const resent: any = await sendPollPostMessagePayload(ctx, targetChatId, payload);
+      if (resent?.message_id) {
+        nextChannelMsgId = Number(resent.message_id);
+        updatePollChannelMessageId(updatedPoll.id, nextChannelMsgId);
+        if (targetMsgId) {
+          deleteMsgBackground(ctx, targetChatId, targetMsgId);
+        }
+      }
+    }
+  } catch (err: any) {
+    if (!isMessageNotModifiedError(err)) {
+      return sendPollPanelMessage(
+        ctx,
+        userId,
+        `⚠️ ডাটাবেসে সেভ হয়েছে, কিন্তু চ্যানেলের পোস্ট আপডেট করা যায়নি: ${String(err?.message || 'Error')}`,
+        {
+          reply_markup: {
+            inline_keyboard: attachBackCancelRow([], `poll:view:${updatedPoll.id}`, 'poll:cancel')
+          }
+        }
+      );
+    }
+  }
+
+  logActivityEvent({
+    actorRole: isAuthorizedAdmin(userId) ? 'admin' : 'user',
+    actorId: String(userId),
+    actorName: getUserDisplayName(ctx?.from),
+    actionType: 'poll_updated',
+    targetType: 'poll',
+    targetId: updatedPoll.id,
+    targetName: updatedPoll.channelTitle || updatedPoll.channelId,
+    details: `Updated poll ${updatedPoll.id} (${updatedPoll.buttons.length} buttons, style: ${updatedPoll.textStyle}) in ${updatedPoll.channelTitle || updatedPoll.channelId}`,
+    metadata: {
+      pollId: updatedPoll.id,
+      messageId: nextChannelMsgId,
+      buttonsCount: updatedPoll.buttons.length,
+      textStyle: updatedPoll.textStyle
+    }
+  });
+
+  const chatId = pd.panel_chat_id || ctx?.callbackQuery?.message?.chat?.id || ctx?.chat?.id || userId;
+  const oldPreviewId = pd.preview_message_id;
+  resetPollDraft(userId);
+  savePollDraft(userId, {
+    panel_chat_id: Number(chatId),
+    panel_message_id: pd.panel_message_id
+  });
+  if (oldPreviewId) {
+    deleteMsgBackground(ctx, chatId, oldPreviewId);
+  }
+
+  const buttonSummary = updatedPoll.buttons
+    .map((b, idx) => `• ${formatPollButtonText(b, Number(updatedPoll.counts[idx] || 0))}`)
+    .join('\n');
+
+  return sendPollPanelMessage(
+    ctx,
+    userId,
+    `✅ Poll সফলভাবে আপডেট করা হয়েছে!\n\n📢 চ্যানেল: ${updatedPoll.channelTitle}\n🎨 স্টাইল: ${formatPollStyleLabel(updatedPoll.textStyle)}\n🆔 Poll ID: ${updatedPoll.id}\n🔘 বাটন (${updatedPoll.buttons.length}):\n${buttonSummary}`,
+    {
+      reply_markup: {
+        inline_keyboard: attachCancelOnlyRow(
+          [
+            [
+              makeTemplateButton('inl_poll_refresh', { callback_data: `poll:view:${updatedPoll.id}` }),
+              makeTemplateButton('inl_poll_your_polls', { callback_data: 'poll:list' })
+            ]
+          ],
+          'poll:cancel'
+        )
+      }
+    }
+  );
 }
 
 async function handleDeletePollAction(ctx: any, userId: number, pollId: string) {
@@ -2880,58 +3830,60 @@ function buildArrangeButtonsKeyboard(draft: any) {
       (buttons[0] && buttons[0].per_row) ||
       1
   );
+  const rawSel = draft.btn_draft && draft.btn_draft.arrange_selected_index;
+  const selectedIdx =
+    rawSel != null && Number.isInteger(Number(rawSel)) && Number(rawSel) >= 0 && Number(rawSel) < buttons.length
+      ? Number(rawSel)
+      : 0;
+  const hasExplicitRows = buttons.some(
+    (b: any) => b && b.row != null && Number.isInteger(Number(b.row)) && Number(b.row) >= 0
+  );
+  const layoutRows = buildButtonRowsFromLayout<any>(buttons, { fallbackPerRow: activePerRow });
 
   const rows: any[] = [
     [
       applyMappedEmojiToButton({
-        text: toDarkBold(`${activePerRow === 1 ? '✅ ' : ''}1/Line`),
+        text: toDarkBold(`${!hasExplicitRows && activePerRow === 1 ? '✅ ' : ''}1/Line`),
         callback_data: 'btn:layout_row:1',
-        style: activePerRow === 1 ? 'success' : 'primary'
+        style: !hasExplicitRows && activePerRow === 1 ? 'success' : 'primary'
       }),
       applyMappedEmojiToButton({
-        text: toDarkBold(`${activePerRow === 2 ? '✅ ' : ''}2/Line`),
+        text: toDarkBold(`${!hasExplicitRows && activePerRow === 2 ? '✅ ' : ''}2/Line`),
         callback_data: 'btn:layout_row:2',
-        style: activePerRow === 2 ? 'success' : 'primary'
+        style: !hasExplicitRows && activePerRow === 2 ? 'success' : 'primary'
       }),
       applyMappedEmojiToButton({
-        text: toDarkBold(`${activePerRow === 3 ? '✅ ' : ''}3/Line`),
+        text: toDarkBold(`${!hasExplicitRows && activePerRow === 3 ? '✅ ' : ''}3/Line`),
         callback_data: 'btn:layout_row:3',
-        style: activePerRow === 3 ? 'success' : 'primary'
+        style: !hasExplicitRows && activePerRow === 3 ? 'success' : 'primary'
       })
     ]
   ];
 
-  buttons.forEach((b: any, idx: number) => {
-    const label = `#${idx + 1} ${String(b.text || 'Button')}`;
-    const moveRow: any[] = [];
-    moveRow.push(
-      applyMappedEmojiToButton({
-        text: toDarkBold(label),
-        callback_data: `btn:noop:${idx}`,
-        style: 'default'
+  for (const row of layoutRows) {
+    rows.push(
+      row.map(({ item: b, flatIndex }) => {
+        const isSelected = flatIndex === selectedIdx;
+        const baseText = String(b.text || 'Button');
+        const btnObj: any = {
+          text: toDarkBold(isSelected ? `✅ ${baseText}` : baseText),
+          callback_data: `btn:arr_sel:${flatIndex}`,
+          style: isSelected ? 'success' : sanitizeButtonStyle(b.style || 'primary')
+        };
+        if (!isSelected && b.icon_custom_emoji_id) {
+          btnObj.icon_custom_emoji_id = String(b.icon_custom_emoji_id);
+        }
+        return isSelected ? btnObj : applyMappedEmojiToButton(btnObj);
       })
     );
-    if (idx > 0) {
-      moveRow.push(
-        applyMappedEmojiToButton({
-          text: toDarkBold('⬆️'),
-          callback_data: `btn:move_up:${idx}`,
-          style: 'primary'
-        })
-      );
-    }
-    if (idx < buttons.length - 1) {
-      moveRow.push(
-        applyMappedEmojiToButton({
-          text: toDarkBold('⬇️'),
-          callback_data: `btn:move_down:${idx}`,
-          style: 'primary'
-        })
-      );
-    }
-    rows.push(moveRow);
-  });
+  }
 
+  rows.push([makeTemplateButton('inl_arr_up', { callback_data: 'btn:arr_mv:up' })]);
+  rows.push([
+    makeTemplateButton('inl_arr_left', { callback_data: 'btn:arr_mv:left' }),
+    makeTemplateButton('inl_arr_down', { callback_data: 'btn:arr_mv:down' }),
+    makeTemplateButton('inl_arr_right', { callback_data: 'btn:arr_mv:right' })
+  ]);
   rows.push([makeTemplateButton('inl_btn_apply_done', { callback_data: 'btn:done' })]);
 
   return {
@@ -2939,18 +3891,18 @@ function buildArrangeButtonsKeyboard(draft: any) {
   };
 }
 
-function buildAddMoreOrDoneKeyboard() {
+function buildAddMoreOrDoneKeyboard(canArrange = false) {
+  const rows: any[] = [
+    [
+      makeTemplateButton('inl_btn_add_more', { callback_data: 'btn:add_more' }),
+      makeTemplateButton('inl_btn_done', { callback_data: 'btn:done' })
+    ]
+  ];
+  if (canArrange) {
+    rows.push([makeTemplateButton('inl_btn_arrange', { callback_data: 'btn:arrange_menu' })]);
+  }
   return {
-    inline_keyboard: attachBackCancelRow(
-      [
-        [
-          makeTemplateButton('inl_btn_add_more', { callback_data: 'btn:add_more' }),
-          makeTemplateButton('inl_btn_done', { callback_data: 'btn:done' })
-        ]
-      ],
-      'post:back_manager',
-      'post:cancel'
-    )
+    inline_keyboard: attachBackCancelRow(rows, 'post:back_manager', 'post:cancel')
   };
 }
 
@@ -3577,25 +4529,55 @@ async function openArrangeButtonsMenu(ctx: any, userId: number) {
       (buttons[0] && buttons[0].per_row) ||
       1
   );
+  const normalizedButtons = normalizeButtonRowLayout<any>(buttons, {
+    fallbackPerRow: activePerRow,
+    forceAssign: true
+  });
+  const rawSel = draft.btn_draft && draft.btn_draft.arrange_selected_index;
+  const selectedIdx =
+    rawSel != null &&
+    Number.isInteger(Number(rawSel)) &&
+    Number(rawSel) >= 0 &&
+    Number(rawSel) < normalizedButtons.length
+      ? Number(rawSel)
+      : 0;
+  const nextBtnDraft = {
+    ...(draft.btn_draft || {}),
+    layout_per_row: activePerRow,
+    arrange_selected_index: selectedIdx
+  };
+
   saveDraft(userId, {
     step: 'arrange_buttons',
-    btn_draft: { ...(draft.btn_draft || {}), layout_per_row: activePerRow }
+    custom_buttons: normalizedButtons,
+    btn_draft: nextBtnDraft
   });
 
-  const orderLines = buttons.map(
-    (b: any, idx: number) => `${idx + 1}. ${String(b.text || 'Button')} (${sanitizeButtonStyle(b.style || 'primary')})`
-  );
+  const layoutRows = buildButtonRowsFromLayout<any>(normalizedButtons, { fallbackPerRow: activePerRow });
+  const rowLines = layoutRows.map((row, rIdx) => {
+    const itemsText = row
+      .map(({ item: b, flatIndex }) => {
+        const txt = String(b.text || 'Button');
+        return flatIndex === selectedIdx ? `[✅ ${txt}]` : `[${txt}]`;
+      })
+      .join(' ');
+    return `Row ${rIdx + 1}: ${itemsText}`;
+  });
+  const selectedBtn = normalizedButtons[selectedIdx] || normalizedButtons[0];
   const text = [
     '🎛️ বাটন সাজান',
-    `• প্রতি লাইনে বাটন: ${activePerRow}`,
-    ...orderLines,
-    '⬆️ / ⬇️ দিয়ে ক্রম ও লাইন ঠিক করুন 👇'
+    `• সিলেক্টেড বাটন: ✅ #${selectedIdx + 1} ${String(selectedBtn?.text || 'Button')}`,
+    '',
+    ...rowLines,
+    '',
+    'যেকোনো বাটনে ট্যাপ করে সিলেক্ট করুন, এরপর ⬆️ ⬇️ ⬅️ ➡️ দিয়ে সারি ও কলাম অনুযায়ী সাজান — উপরের Live Preview সাথে সাথেই আপডেট হবে 👇'
   ].join('\n');
 
   return sendPanelMessage(ctx, userId, text, {
     reply_markup: buildArrangeButtonsKeyboard({
       ...draft,
-      btn_draft: { ...(draft.btn_draft || {}), layout_per_row: activePerRow }
+      custom_buttons: normalizedButtons,
+      btn_draft: nextBtnDraft
     })
   });
 }
@@ -11941,25 +12923,227 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return startCreatePollFlow(ctx, userId);
       }
 
-      if (data === 'poll:edit_post') {
+      if (data.startsWith('poll:edit_saved:')) {
+        await ctx.answerCbQuery().catch(() => {});
+        const pollId = data.replace('poll:edit_saved:', '').trim();
+        return startEditSavedPollFlow(ctx, userId, pollId);
+      }
+
+      if (data === 'poll:save_published') {
+        await ctx.answerCbQuery().catch(() => {});
+        return saveEditedPublishedPoll(ctx, userId);
+      }
+
+      if (data === 'poll:edit' || data === 'poll:edit_post') {
+        await ctx.answerCbQuery().catch(() => {});
+        return openPollEditMenu(ctx, userId, false);
+      }
+
+      if (data === 'poll:edit_msg') {
         await ctx.answerCbQuery().catch(() => {});
         const pd = getOrCreatePollDraft(userId);
-        savePollDraft(userId, { step: 'await_post', panel_chat_id: Number(cbChatId) });
+        const returnTo =
+          pd.step === 'choose_style'
+            ? pd.pending_btn?.returnTo || 'poll:style_menu'
+            : pd.buttons.length > 0 || pd.editing_poll_id || pd.step === 'edit_menu'
+              ? 'poll:edit'
+              : 'poll:menu';
+        savePollDraft(userId, {
+          step: 'await_post',
+          pending_btn: { returnTo },
+          panel_chat_id: Number(cbChatId)
+        });
         return sendPollPanelMessage(
           ctx,
           userId,
-          '✏️ নতুন Poll পোস্টের মেসেজ বা মিডিয়া+ক্যাপশন পাঠান (আগের বাটনগুলো সংরক্ষিত থাকবে) 👇',
+          '📝 Poll-এর নতুন মেসেজ বা মিডিয়া+ক্যাপশন পাঠান (আগের সব বাটন ও স্টাইল অক্ষত থাকবে — অথবা ফিরে যেতে Back চাপুন) 👇',
           {
             reply_markup: {
-              inline_keyboard: attachBackCancelRow([], pd.buttons.length ? 'poll:menu' : 'poll:entry', 'poll:cancel')
+              inline_keyboard: attachBackCancelRow([], returnTo, 'poll:cancel')
             }
           }
         );
       }
 
+      if (data === 'poll:edit_btns') {
+        await ctx.answerCbQuery().catch(() => {});
+        return openPollEditButtonsList(ctx, userId, false);
+      }
+
+      if (data.startsWith('poll:btn_edit:')) {
+        await ctx.answerCbQuery().catch(() => {});
+        const idx = Number(data.replace('poll:btn_edit:', ''));
+        return openPollSingleButtonEditMenu(ctx, userId, idx, false);
+      }
+
+      if (data.startsWith('poll:btn_edit_text:')) {
+        await ctx.answerCbQuery().catch(() => {});
+        const idx = Number(data.replace('poll:btn_edit_text:', ''));
+        const pd = getOrCreatePollDraft(userId);
+        const btn = pd.buttons[idx];
+        if (!btn) return openPollEditButtonsList(ctx, userId, false);
+        return openPollButtonPromptStep(ctx, userId, normalizePollButtonKind(btn.kind), {
+          editIndex: idx,
+          returnTo: `poll:btn_edit:${idx}`
+        });
+      }
+
+      if (data.startsWith('poll:btn_edit_color:')) {
+        await ctx.answerCbQuery().catch(() => {});
+        const idx = Number(data.replace('poll:btn_edit_color:', ''));
+        const pd = getOrCreatePollDraft(userId);
+        const btn = pd.buttons[idx];
+        if (!btn) return openPollEditButtonsList(ctx, userId, false);
+        savePollDraft(userId, {
+          step: 'choose_btn_color',
+          pending_btn: {
+            kind: normalizePollButtonKind(btn.kind),
+            emoji: btn.emoji,
+            label: btn.label,
+            style: btn.style,
+            icon_custom_emoji_id: null,
+            editIndex: idx,
+            returnTo: `poll:btn_edit:${idx}`
+          },
+          panel_chat_id: Number(cbChatId)
+        });
+        return openPollButtonColorStep(ctx, userId, false);
+      }
+
+      if (data.startsWith('poll:btn_toggle_kind:')) {
+        const idx = Number(data.replace('poll:btn_toggle_kind:', ''));
+        const pd = getOrCreatePollDraft(userId);
+        const btn = pd.buttons[idx];
+        if (!btn) {
+          await ctx.answerCbQuery().catch(() => {});
+          return openPollEditButtonsList(ctx, userId, false);
+        }
+        const curKind = normalizePollButtonKind(btn.kind);
+        const nextKind: PollButtonKind = curKind === 'like' ? 'vote' : 'like';
+        const nextLabel =
+          nextKind === 'like'
+            ? stripLeadingThumbsUp(btn.label) || 'Like'
+            : stripLeadingThumbsUp(btn.label) || btn.label;
+        const nextButtons = [...pd.buttons];
+        nextButtons[idx] = {
+          ...btn,
+          kind: nextKind,
+          emoji: nextKind === 'like' ? '👍' : '',
+          label: nextLabel,
+          icon_custom_emoji_id: null
+        };
+        savePollDraft(userId, { buttons: nextButtons, step: 'edit_btn' });
+        await ctx
+          .answerCbQuery(
+            nextKind === 'like' ? '👍 বাটনটি Like Button-এ রূপান্তরিত হয়েছে!' : '🗳️ বাটনটি Vote Button-এ রূপান্তরিত হয়েছে!'
+          )
+          .catch(() => {});
+        return openPollSingleButtonEditMenu(ctx, userId, idx, false);
+      }
+
+      if (data.startsWith('poll:btn_del:')) {
+        const idx = Number(data.replace('poll:btn_del:', ''));
+        const pd = getOrCreatePollDraft(userId);
+        if (!pd.buttons[idx]) {
+          await ctx.answerCbQuery().catch(() => {});
+          return openPollEditButtonsList(ctx, userId, false);
+        }
+        const nextButtons = normalizeButtonRowLayout(pd.buttons.filter((_, i) => i !== idx));
+        savePollDraft(userId, { buttons: nextButtons, pending_btn: null, step: 'edit_btns' });
+        await ctx.answerCbQuery('🗑️ বাটনটি ডিলিট করা হয়েছে!').catch(() => {});
+        return openPollEditButtonsList(ctx, userId, false);
+      }
+
+      if (data === 'poll:arrange') {
+        const pd = getOrCreatePollDraft(userId);
+        if (!pd.buttons || pd.buttons.length < 2) {
+          await ctx.answerCbQuery('⚠️ বাটন সাজাতে অন্তত ২টি বাটন থাকতে হবে।', { show_alert: true }).catch(() => {});
+          return openPollBuilderMenu(ctx, userId, false);
+        }
+        await ctx.answerCbQuery().catch(() => {});
+        const returnTo =
+          pd.step === 'edit_btns'
+            ? 'poll:edit_btns'
+            : pd.step === 'edit_menu'
+              ? 'poll:edit'
+              : pd.editing_poll_id
+                ? 'poll:edit'
+                : 'poll:menu';
+        return openPollArrangeButtonsMenu(ctx, userId, { returnTo });
+      }
+
+      if (data === 'poll:arrange_done') {
+        await ctx.answerCbQuery('✅ বাটনের বিন্যাস সংরক্ষণ করা হয়েছে!').catch(() => {});
+        const pd = getOrCreatePollDraft(userId);
+        const returnTo = pd.pending_btn?.returnTo || (pd.editing_poll_id ? 'poll:edit' : 'poll:menu');
+        savePollDraft(userId, { pending_btn: null });
+        if (returnTo === 'poll:edit_btns') {
+          return openPollEditButtonsList(ctx, userId, false);
+        }
+        if (returnTo === 'poll:edit') {
+          return openPollEditMenu(ctx, userId, false);
+        }
+        return openPollBuilderMenu(ctx, userId, false);
+      }
+
+      if (data.startsWith('poll:arr_sel:')) {
+        const idx = Number(data.replace('poll:arr_sel:', ''));
+        const pd = getOrCreatePollDraft(userId);
+        if (!pd.buttons || pd.buttons.length < 2) {
+          await ctx.answerCbQuery().catch(() => {});
+          return openPollBuilderMenu(ctx, userId, false);
+        }
+        const safeIdx = Number.isInteger(idx) && idx >= 0 && idx < pd.buttons.length ? idx : 0;
+        const returnTo = pd.pending_btn?.returnTo || (pd.editing_poll_id ? 'poll:edit' : 'poll:menu');
+        savePollDraft(userId, {
+          step: 'arrange_buttons',
+          pending_btn: { returnTo, arrangeSelectedIndex: safeIdx }
+        });
+        await ctx.answerCbQuery(`✅ বাটন #${safeIdx + 1} সিলেক্ট হয়েছে`).catch(() => {});
+        return openPollArrangeButtonsMenu(ctx, userId, { returnTo });
+      }
+
+      if (data.startsWith('poll:arr_mv:')) {
+        const dir = data.replace('poll:arr_mv:', '').trim() as ButtonArrangeDirection;
+        if (dir !== 'up' && dir !== 'down' && dir !== 'left' && dir !== 'right') {
+          await ctx.answerCbQuery().catch(() => {});
+          return;
+        }
+        const pd = getOrCreatePollDraft(userId);
+        if (!pd.buttons || pd.buttons.length < 2) {
+          await ctx.answerCbQuery().catch(() => {});
+          return openPollBuilderMenu(ctx, userId, false);
+        }
+        const returnTo = pd.pending_btn?.returnTo || (pd.editing_poll_id ? 'poll:edit' : 'poll:menu');
+        const selIdx =
+          pd.pending_btn?.arrangeSelectedIndex != null &&
+          Number.isInteger(Number(pd.pending_btn.arrangeSelectedIndex))
+            ? Number(pd.pending_btn.arrangeSelectedIndex)
+            : 0;
+        const result = moveButtonInLayout(pd.buttons, selIdx, dir);
+        if (!result.moved) {
+          await ctx.answerCbQuery('ℹ️ এই দিকে আর সরানো যাবে না।').catch(() => {});
+          return;
+        }
+        savePollDraft(userId, {
+          step: 'arrange_buttons',
+          buttons: result.items,
+          pending_btn: { returnTo, arrangeSelectedIndex: result.nextSelectedIndex }
+        });
+        await upsertPollPreviewMessage(ctx, userId, { ensurePreview: true }).catch(() => {});
+        await ctx.answerCbQuery().catch(() => {});
+        return openPollArrangeButtonsMenu(ctx, userId, { returnTo });
+      }
+
       if (data === 'poll:style_menu') {
         await ctx.answerCbQuery().catch(() => {});
-        return openPollStyleStep(ctx, userId, { forceNewPanel: false, ensurePreview: true });
+        const pd = getOrCreatePollDraft(userId);
+        const backTarget = pd.step === 'edit_menu' ? 'poll:edit' : 'poll:menu';
+        return openPollStyleStep(ctx, userId, {
+          forceNewPanel: false,
+          ensurePreview: true,
+          backTarget
+        });
       }
 
       if (data.startsWith('poll:style:')) {
@@ -11976,6 +13160,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       if (data === 'poll:style_done') {
         await ctx.answerCbQuery().catch(() => {});
+        const pd = getOrCreatePollDraft(userId);
+        if (pd.pending_btn?.returnTo === 'poll:edit') {
+          return openPollEditMenu(ctx, userId, false);
+        }
         return openPollBuilderMenu(ctx, userId, false);
       }
 
@@ -11986,44 +13174,94 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       if (data === 'poll:add_btn') {
         await ctx.answerCbQuery().catch(() => {});
+        const pd = getOrCreatePollDraft(userId);
+        const returnTo =
+          pd.pending_btn?.originReturnTo ||
+          (pd.step === 'edit_menu' || pd.step === 'edit_btns' || pd.step === 'edit_btn'
+            ? pd.step === 'edit_btns'
+              ? 'poll:edit_btns'
+              : 'poll:edit'
+            : 'poll:menu');
+        return openPollButtonTypeStep(ctx, userId, {
+          forceNewPanel: false,
+          returnTo,
+          originReturnTo: returnTo
+        });
+      }
+
+      if (data.startsWith('poll:btn_kind:')) {
+        await ctx.answerCbQuery().catch(() => {});
+        const kind = normalizePollButtonKind(data.replace('poll:btn_kind:', '').trim());
+        const pd = getOrCreatePollDraft(userId);
+        const originReturnTo = pd.pending_btn?.originReturnTo || 'poll:menu';
+        return openPollButtonPromptStep(ctx, userId, kind, {
+          editIndex: null,
+          returnTo: 'poll:add_btn',
+          originReturnTo
+        });
+      }
+
+      if (data === 'poll:btn_quick_like') {
+        await ctx.answerCbQuery().catch(() => {});
+        const pd = getOrCreatePollDraft(userId);
+        const pending = pd.pending_btn || {};
         savePollDraft(userId, {
-          step: 'await_btn_name',
-          pending_btn: null,
+          step: 'choose_btn_color',
+          pending_btn: {
+            kind: 'like',
+            emoji: '👍',
+            label: 'Like',
+            returnTo: pending.returnTo || 'poll:add_btn',
+            ...(pending.originReturnTo ? { originReturnTo: pending.originReturnTo } : {})
+          },
           panel_chat_id: Number(cbChatId)
         });
-        return sendPollPanelMessage(
-          ctx,
-          userId,
-          '➕ বাটনের নাম লিখে পাঠান (নিজে কোনো ইমোজি দিতে চাইলে নামের সাথেই দিন — অটো-ইমোজি যুক্ত হবে না, শুধু `[0]` ভোট কাউন্টার ও রঙ বাছাই পাবেন) 👇',
-          {
-            reply_markup: {
-              inline_keyboard: attachBackCancelRow([], 'poll:menu', 'poll:cancel')
-            }
-          }
-        );
+        return openPollButtonColorStep(ctx, userId, false);
       }
 
       if (data.startsWith('poll:btn_color:')) {
         const chosenColor = normalizePollButtonStyle(data.replace('poll:btn_color:', '').trim());
         const pd = getOrCreatePollDraft(userId);
         const pending = pd.pending_btn;
-        if (!pending || !pending.label) {
+        if (!pending || (!pending.label && pending.editIndex == null)) {
           await ctx.answerCbQuery().catch(() => {});
           return openPollBuilderMenu(ctx, userId, false);
         }
 
+        const editIdx = pending.editIndex != null ? Number(pending.editIndex) : null;
+        if (editIdx != null && Number.isInteger(editIdx) && pd.buttons[editIdx]) {
+          const updatedButtons = [...pd.buttons];
+          updatedButtons[editIdx] = {
+            ...updatedButtons[editIdx],
+            style: chosenColor
+          };
+          savePollDraft(userId, {
+            step: 'edit_btn',
+            buttons: updatedButtons,
+            pending_btn: null,
+            panel_chat_id: Number(cbChatId)
+          });
+          await ctx
+            .answerCbQuery(`🎨 বাটনের রঙ আপডেট হয়েছে (${formatPollButtonColorLabel(chosenColor)})!`)
+            .catch(() => {});
+          return openPollSingleButtonEditMenu(ctx, userId, editIdx, false);
+        }
+
+        const kind = normalizePollButtonKind(pending.kind);
+        const rawLabel = String(pending.label || 'Like').trim().slice(0, 48);
+        const appendRow = getNextAppendRowIndex(pd.buttons || []);
         const newButton: PollButtonDef = {
-          emoji: String(pending.emoji || '').trim(),
-          label: String(pending.label).trim().slice(0, 48),
+          kind,
+          emoji: kind === 'like' ? '👍' : String(pending.emoji || '').trim(),
+          label: kind === 'like' ? stripLeadingThumbsUp(rawLabel) || 'Like' : rawLabel,
           style: chosenColor,
-          ...(pending.icon_custom_emoji_id
-            ? { icon_custom_emoji_id: String(pending.icon_custom_emoji_id).trim() }
-            : {})
+          ...(appendRow != null ? { row: appendRow } : {})
         };
         const nextButtons: PollButtonDef[] = [...(pd.buttons || []), newButton];
+        const dest = pending.originReturnTo || pending.returnTo || 'poll:menu';
 
         savePollDraft(userId, {
-          step: 'menu',
+          step: dest === 'poll:edit_btns' ? 'edit_btns' : dest === 'poll:edit' ? 'edit_menu' : 'menu',
           buttons: nextButtons,
           pending_btn: null,
           panel_chat_id: Number(cbChatId)
@@ -12032,13 +13270,23 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         await ctx
           .answerCbQuery(`✅ বাটন যুক্ত হয়েছে (${formatPollButtonColorLabel(chosenColor)})!`)
           .catch(() => {});
+        if (dest === 'poll:edit_btns') {
+          return openPollEditButtonsList(ctx, userId, false);
+        }
+        if (dest === 'poll:edit') {
+          return openPollEditMenu(ctx, userId, false);
+        }
         return openPollBuilderMenu(ctx, userId, false);
       }
 
       if (data === 'poll:rm_last_btn') {
         const pd = getOrCreatePollDraft(userId);
         if (pd.buttons.length > 0) {
-          savePollDraft(userId, { buttons: pd.buttons.slice(0, -1), pending_btn: null, step: 'menu' });
+          savePollDraft(userId, {
+            buttons: normalizeButtonRowLayout(pd.buttons.slice(0, -1)),
+            pending_btn: null,
+            step: 'menu'
+          });
         }
         await ctx.answerCbQuery('🗑️ শেষ বাটনটি মুছে ফেলা হয়েছে।').catch(() => {});
         return openPollBuilderMenu(ctx, userId, false);
@@ -13021,11 +14269,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data.startsWith('btn:layout_row:')) {
+      ctx.answerCbQuery().catch(() => {});
       const pickedRow = sanitizePerRow(data.replace('btn:layout_row:', ''));
       const draft = getOrCreateDraft(userId);
-      const updatedButtons = (draft.custom_buttons || []).map((b: any) => ({
+      const updatedButtons = (draft.custom_buttons || []).map((b: any, idx: number) => ({
         ...b,
-        per_row: pickedRow
+        per_row: pickedRow,
+        row: Math.floor(idx / pickedRow)
       }));
       saveDraft(userId, {
         step: 'arrange_buttons',
@@ -13036,7 +14286,60 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return openArrangeButtonsMenu(ctx, userId);
     }
 
+    if (data.startsWith('btn:arr_sel:')) {
+      const idx = Number(data.replace('btn:arr_sel:', ''));
+      const draft = getOrCreateDraft(userId);
+      const list = Array.isArray(draft.custom_buttons) ? draft.custom_buttons : [];
+      if (list.length < 2) {
+        ctx.answerCbQuery().catch(() => {});
+        return openAddButtonTypeMenu(ctx, userId);
+      }
+      const safeIdx = Number.isInteger(idx) && idx >= 0 && idx < list.length ? idx : 0;
+      saveDraft(userId, {
+        step: 'arrange_buttons',
+        btn_draft: { ...(draft.btn_draft || {}), arrange_selected_index: safeIdx }
+      });
+      await ctx.answerCbQuery(`✅ বাটন #${safeIdx + 1} সিলেক্ট হয়েছে`).catch(() => {});
+      return openArrangeButtonsMenu(ctx, userId);
+    }
+
+    if (data.startsWith('btn:arr_mv:')) {
+      const dir = data.replace('btn:arr_mv:', '').trim() as ButtonArrangeDirection;
+      if (dir !== 'up' && dir !== 'down' && dir !== 'left' && dir !== 'right') {
+        ctx.answerCbQuery().catch(() => {});
+        return;
+      }
+      const draft = getOrCreateDraft(userId);
+      const list = Array.isArray(draft.custom_buttons) ? draft.custom_buttons : [];
+      if (list.length < 2) {
+        ctx.answerCbQuery().catch(() => {});
+        return openAddButtonTypeMenu(ctx, userId);
+      }
+      const activePerRow = sanitizePerRow(
+        (draft.btn_draft && draft.btn_draft.layout_per_row) || (list[0] && list[0].per_row) || 1
+      );
+      const rawSel = draft.btn_draft && draft.btn_draft.arrange_selected_index;
+      const selIdx = rawSel != null && Number.isInteger(Number(rawSel)) ? Number(rawSel) : 0;
+      const result = moveButtonInLayout(list, selIdx, dir, { fallbackPerRow: activePerRow });
+      if (!result.moved) {
+        await ctx.answerCbQuery('ℹ️ এই দিকে আর সরানো যাবে না।').catch(() => {});
+        return;
+      }
+      saveDraft(userId, {
+        step: 'arrange_buttons',
+        custom_buttons: result.items,
+        btn_draft: {
+          ...(draft.btn_draft || {}),
+          arrange_selected_index: result.nextSelectedIndex
+        }
+      });
+      await upsertPostPreviewMessage(ctx, userId).catch(() => {});
+      await ctx.answerCbQuery().catch(() => {});
+      return openArrangeButtonsMenu(ctx, userId);
+    }
+
     if (data.startsWith('btn:move_up:')) {
+      ctx.answerCbQuery().catch(() => {});
       const idx = Number(data.replace('btn:move_up:', ''));
       const draft = getOrCreateDraft(userId);
       const list = [...(draft.custom_buttons || [])];
@@ -13051,6 +14354,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data.startsWith('btn:move_down:')) {
+      ctx.answerCbQuery().catch(() => {});
       const idx = Number(data.replace('btn:move_down:', ''));
       const draft = getOrCreateDraft(userId);
       const list = [...(draft.custom_buttons || [])];
@@ -13156,6 +14460,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const defaultRow = sanitizePerRow(
         bd.layout_per_row || (draft.custom_buttons[0] && draft.custom_buttons[0].per_row) || 1
       );
+      const appendRow = getNextAppendRowIndex(draft.custom_buttons || []);
       const newBtn = {
         type: bd.type || 'link',
         style: chosenColor,
@@ -13163,7 +14468,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         text: bd.text,
         copy_text: bd.copy_text || undefined,
         url: bd.url || undefined,
-        icon_custom_emoji_id: bd.icon_custom_emoji_id || null
+        icon_custom_emoji_id: bd.icon_custom_emoji_id || null,
+        ...(appendRow != null ? { row: appendRow } : {})
       };
 
       const nextButtons = [...(draft.custom_buttons || []), newBtn];
@@ -13178,7 +14484,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         ctx,
         userId,
         `✅ বাটন যোগ হয়েছে (${newBtn.style.toUpperCase()} | মোট: ${nextButtons.length}) — উপরের Live Preview আপডেট করা হয়েছে। আরও যোগ করবেন নাকি Done?`,
-        { reply_markup: buildAddMoreOrDoneKeyboard() }
+        { reply_markup: buildAddMoreOrDoneKeyboard(nextButtons.length > 1) }
       );
     }
 
@@ -13845,10 +15151,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         mediaFileId = msg.voice.file_id;
       }
 
-      const rawText = msg.text || msg.caption || '';
-      const rawEntities = msg.entities || msg.caption_entities || [];
+      const incomingText = msg.text || msg.caption || '';
+      const incomingEntities = msg.entities || msg.caption_entities || [];
+      const priorText = String(activePollDraft.raw_text || activePollDraft.rendered_text || '').trim();
+      const returnTo = activePollDraft.pending_btn?.returnTo || null;
 
-      if (!rawText && mediaType !== 'none') {
+      if (!incomingText && mediaType !== 'none' && !priorText) {
+        const backCb = returnTo || (activePollDraft.buttons.length || activePollDraft.editing_poll_id ? 'poll:edit' : 'poll:entry');
         savePollDraft(userId, {
           step: 'await_post',
           media_type: mediaType,
@@ -13861,7 +15170,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           formatMessageTemplate('media_saved_ask_caption', getCtxUserVars(ctx)),
           {
             reply_markup: {
-              inline_keyboard: attachCancelOnlyRow([], 'poll:cancel')
+              inline_keyboard: attachBackCancelRow([], backCb, 'poll:cancel')
             }
           }
         );
@@ -13869,14 +15178,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return res;
       }
 
-      if (!rawText) {
+      const effectiveRawText = incomingText || activePollDraft.raw_text || '';
+      const effectiveRawEntities = incomingText ? incomingEntities : activePollDraft.raw_entities || [];
+
+      if (!effectiveRawText && mediaType === 'none') {
+        const backCb = returnTo || (activePollDraft.buttons.length || activePollDraft.editing_poll_id ? 'poll:edit' : 'poll:entry');
         const res = await sendPollPanelMessage(
           ctx,
           userId,
           '⚠️ অনুগ্রহ করে Poll পোস্টের মেসেজ বা মিডিয়া+ক্যাপশন পাঠান 👇',
           {
             reply_markup: {
-              inline_keyboard: attachCancelOnlyRow([], 'poll:cancel')
+              inline_keyboard: attachBackCancelRow([], backCb, 'poll:cancel')
             }
           }
         );
@@ -13890,21 +15203,31 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         Boolean(mediaFileId) &&
         (mediaType !== activePollDraft.media_type || mediaFileId !== activePollDraft.media_file_id);
 
-      const transformed = transformPostEmojis(rawText, rawEntities, { isRefresh: false });
+      const transformed = incomingText
+        ? transformPostEmojis(incomingText, incomingEntities, { isRefresh: false })
+        : {
+            text: activePollDraft.rendered_text || activePollDraft.raw_text || '',
+            entities: activePollDraft.rendered_entities || activePollDraft.raw_entities || []
+          };
       incrementUserUses(userId);
       savePollDraft(userId, {
-        step: 'choose_style',
+        step: returnTo === 'poll:edit' ? 'edit_menu' : 'choose_style',
         media_type: mediaType !== 'none' ? mediaType : activePollDraft.media_type,
         media_file_id: mediaFileId || activePollDraft.media_file_id,
-        raw_text: rawText,
-        raw_entities: rawEntities,
+        raw_text: effectiveRawText,
+        raw_entities: effectiveRawEntities,
         rendered_text: transformed.text,
         rendered_entities: transformed.entities,
         text_style: normalizePollTextStyle(activePollDraft.text_style),
+        pending_btn: null,
         panel_chat_id: Number(chatId)
       });
 
       deleteMsgBackground(ctx, chatId, msg.message_id);
+      if (returnTo === 'poll:edit') {
+        await upsertPollPreviewMessage(ctx, userId, { ensurePreview: true, mediaChanged });
+        return openPollEditMenu(ctx, userId, !hadExistingPreview);
+      }
       return openPollStyleStep(ctx, userId, {
         forceNewPanel: !hadExistingPreview,
         ensurePreview: true,
@@ -13913,6 +15236,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (activePollDraft.step === 'await_btn_name') {
+      const pending = activePollDraft.pending_btn || {};
+      const kind = normalizePollButtonKind(pending.kind);
+      const editIndex =
+        pending.editIndex != null && Number.isInteger(Number(pending.editIndex)) && Number(pending.editIndex) >= 0
+          ? Number(pending.editIndex)
+          : null;
+      const backCb =
+        pending.returnTo || (editIndex != null ? `poll:btn_edit:${editIndex}` : 'poll:add_btn');
+
       const rawLabel = (msg.text || msg.caption || '').trim().replace(/\s+/g, ' ');
       if (!rawLabel) {
         const res = await sendPollPanelMessage(
@@ -13921,7 +15253,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           '⚠️ সঠিক বাটনের নাম লিখুন 👇',
           {
             reply_markup: {
-              inline_keyboard: attachBackCancelRow([], 'poll:menu', 'poll:cancel')
+              inline_keyboard: attachBackCancelRow([], backCb, 'poll:cancel')
             }
           }
         );
@@ -13929,21 +15261,39 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return res;
       }
 
-      const cleanLabel = rawLabel.slice(0, 48);
-      const entities = msg.entities || [];
-      const customEnt = entities.find((e: any) => e.type === 'custom_emoji' && e.custom_emoji_id);
-      const spans = findOrdinaryEmojiSpans(cleanLabel, entities);
-      let iconId = customEnt ? String(customEnt.custom_emoji_id) : null;
-      if (!iconId && spans.length > 0) {
-        iconId = resolvePremiumEmojiIdForButtonSpan(spans[0].emoji);
+      let cleanLabel = rawLabel.slice(0, 48);
+      if (kind === 'like') {
+        cleanLabel = stripLeadingThumbsUp(cleanLabel) || 'Like';
+      }
+
+      if (editIndex != null && activePollDraft.buttons[editIndex]) {
+        const nextButtons = [...activePollDraft.buttons];
+        const prevBtn = nextButtons[editIndex];
+        nextButtons[editIndex] = {
+          ...prevBtn,
+          kind,
+          emoji: kind === 'like' ? '👍' : '',
+          label: cleanLabel,
+          icon_custom_emoji_id: null
+        };
+        savePollDraft(userId, {
+          step: 'edit_btn',
+          buttons: nextButtons,
+          pending_btn: null,
+          panel_chat_id: Number(chatId)
+        });
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return openPollSingleButtonEditMenu(ctx, userId, editIndex, false);
       }
 
       savePollDraft(userId, {
         step: 'choose_btn_color',
         pending_btn: {
-          emoji: '',
+          kind,
+          emoji: kind === 'like' ? '👍' : '',
           label: cleanLabel,
-          ...(iconId ? { icon_custom_emoji_id: iconId } : {})
+          returnTo: pending.returnTo || null,
+          ...(pending.originReturnTo ? { originReturnTo: pending.originReturnTo } : {})
         },
         panel_chat_id: Number(chatId)
       });

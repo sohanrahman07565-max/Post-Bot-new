@@ -1892,6 +1892,7 @@ function initializeMainDbSchema(targetDb: InstanceType<typeof DatabaseSync>): vo
       buttons_json TEXT NOT NULL DEFAULT '[]',
       text_style TEXT NOT NULL DEFAULT 'none',
       pending_btn_json TEXT NOT NULL DEFAULT '{}',
+      editing_poll_id TEXT,
       panel_chat_id INTEGER,
       panel_message_id INTEGER,
       panel_is_media INTEGER NOT NULL DEFAULT 0,
@@ -1915,7 +1916,8 @@ function initializeMainDbSchema(targetDb: InstanceType<typeof DatabaseSync>): vo
     'ALTER TABLE bot_users ADD COLUMN uses INTEGER NOT NULL DEFAULT 0',
     "ALTER TABLE polls ADD COLUMN text_style TEXT NOT NULL DEFAULT 'none'",
     "ALTER TABLE poll_drafts ADD COLUMN text_style TEXT NOT NULL DEFAULT 'none'",
-    "ALTER TABLE poll_drafts ADD COLUMN pending_btn_json TEXT NOT NULL DEFAULT '{}'"
+    "ALTER TABLE poll_drafts ADD COLUMN pending_btn_json TEXT NOT NULL DEFAULT '{}'",
+    "ALTER TABLE poll_drafts ADD COLUMN editing_poll_id TEXT"
   ]) {
     try {
       targetDb.exec(col);
@@ -2901,6 +2903,7 @@ pruneExpiredActivityLogs(true);
 
 export type PollTextStyle = 'none' | 'bold' | 'italic' | 'mono';
 export type PollButtonStyle = 'primary' | 'danger' | 'success' | 'default';
+export type PollButtonKind = 'vote' | 'like';
 
 export function normalizePollTextStyle(val: unknown): PollTextStyle {
   const s = String(val || '').trim().toLowerCase();
@@ -2914,18 +2917,32 @@ export function normalizePollButtonStyle(val: unknown): PollButtonStyle {
   return 'primary';
 }
 
+export function normalizePollButtonKind(val: unknown): PollButtonKind {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'like') return 'like';
+  return 'vote';
+}
+
 export interface PollButtonDef {
+  kind?: PollButtonKind;
   emoji: string;
   label: string;
   style?: PollButtonStyle;
   icon_custom_emoji_id?: string | null;
+  origIndex?: number | null;
+  row?: number | null;
 }
 
 export interface PollPendingButtonDraft {
+  kind?: PollButtonKind;
   emoji?: string;
   label?: string;
   style?: PollButtonStyle;
   icon_custom_emoji_id?: string | null;
+  editIndex?: number | null;
+  returnTo?: string | null;
+  originReturnTo?: string | null;
+  arrangeSelectedIndex?: number | null;
 }
 
 export interface PollDraftRecord {
@@ -2940,6 +2957,7 @@ export interface PollDraftRecord {
   buttons: PollButtonDef[];
   text_style: PollTextStyle;
   pending_btn: PollPendingButtonDraft | null;
+  editing_poll_id: string | null;
   panel_chat_id: number | null;
   panel_message_id: number | null;
   panel_is_media: number;
@@ -2982,17 +3000,29 @@ function safeParsePendingBtn(raw: unknown): PollPendingButtonDraft | null {
   try {
     const parsed = JSON.parse(String(raw || '{}'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const label = String((parsed as any).label || '').trim();
-    const emoji = String((parsed as any).emoji || '').trim();
-    const iconId = (parsed as any).icon_custom_emoji_id
-      ? String((parsed as any).icon_custom_emoji_id).trim()
-      : null;
-    if (!label && !emoji) return null;
+    const p = parsed as any;
+    const label = String(p.label || '').trim();
+    const emoji = String(p.emoji || '').trim();
+    const hasKind = p.kind === 'like' || p.kind === 'vote';
+    const hasEditIndex = p.editIndex != null && Number.isInteger(Number(p.editIndex)) && Number(p.editIndex) >= 0;
+    const hasArrangeSel =
+      p.arrangeSelectedIndex != null &&
+      Number.isInteger(Number(p.arrangeSelectedIndex)) &&
+      Number(p.arrangeSelectedIndex) >= 0;
+    const returnTo = p.returnTo ? String(p.returnTo).trim() : null;
+    const originReturnTo = p.originReturnTo ? String(p.originReturnTo).trim() : null;
+    const iconId = p.icon_custom_emoji_id ? String(p.icon_custom_emoji_id).trim() : null;
+    if (!label && !emoji && !hasKind && !hasEditIndex && !returnTo && !originReturnTo && !hasArrangeSel) return null;
     return {
+      ...(hasKind ? { kind: normalizePollButtonKind(p.kind) } : {}),
       emoji,
       label: label ? label.slice(0, 64) : undefined,
-      style: (parsed as any).style ? normalizePollButtonStyle((parsed as any).style) : undefined,
-      icon_custom_emoji_id: iconId || null
+      style: p.style ? normalizePollButtonStyle(p.style) : undefined,
+      icon_custom_emoji_id: iconId || null,
+      editIndex: hasEditIndex ? Number(p.editIndex) : null,
+      returnTo,
+      ...(originReturnTo ? { originReturnTo } : {}),
+      ...(hasArrangeSel ? { arrangeSelectedIndex: Number(p.arrangeSelectedIndex) } : {})
     };
   } catch {
     return null;
@@ -3003,12 +3033,20 @@ function normalizePollButtonsArray(raw: unknown): PollButtonDef[] {
   const arr = safeParseJsonArray<any>(typeof raw === 'string' ? raw : JSON.stringify(raw || []));
   return arr
     .filter((b) => b && typeof b === 'object' && String(b.label || '').trim())
-    .map((b) => ({
-      emoji: String(b.emoji || '').trim(),
-      label: String(b.label || '').trim().slice(0, 64),
-      style: normalizePollButtonStyle(b.style),
-      ...(b.icon_custom_emoji_id ? { icon_custom_emoji_id: String(b.icon_custom_emoji_id).trim() } : {})
-    }));
+    .map((b) => {
+      const kind = normalizePollButtonKind(b.kind);
+      const hasOrig = b.origIndex != null && Number.isInteger(Number(b.origIndex)) && Number(b.origIndex) >= 0;
+      const hasRow = b.row != null && Number.isInteger(Number(b.row)) && Number(b.row) >= 0;
+      return {
+        kind,
+        emoji: String(b.emoji || '').trim(),
+        label: String(b.label || '').trim().slice(0, 64),
+        style: normalizePollButtonStyle(b.style),
+        ...(b.icon_custom_emoji_id ? { icon_custom_emoji_id: String(b.icon_custom_emoji_id).trim() } : {}),
+        ...(hasOrig ? { origIndex: Number(b.origIndex) } : {}),
+        ...(hasRow ? { row: Number(b.row) } : {})
+      };
+    });
 }
 
 export function getOrCreatePollDraft(userId: number): PollDraftRecord {
@@ -3030,6 +3068,7 @@ export function getOrCreatePollDraft(userId: number): PollDraftRecord {
     buttons: normalizePollButtonsArray(row.buttons_json),
     text_style: normalizePollTextStyle(row.text_style),
     pending_btn: safeParsePendingBtn(row.pending_btn_json),
+    editing_poll_id: row.editing_poll_id ? String(row.editing_poll_id) : null,
     panel_chat_id: row.panel_chat_id != null ? Number(row.panel_chat_id) : null,
     panel_message_id: row.panel_message_id != null ? Number(row.panel_message_id) : null,
     panel_is_media: Number(row.panel_is_media || 0),
@@ -3051,6 +3090,7 @@ export function savePollDraft(
     buttons: PollButtonDef[];
     text_style: PollTextStyle;
     pending_btn: PollPendingButtonDraft | null;
+    editing_poll_id: string | null;
     panel_chat_id: number | null;
     panel_message_id: number | null;
     panel_is_media: number;
@@ -3063,6 +3103,7 @@ export function savePollDraft(
     ...patch,
     text_style: patch.text_style !== undefined ? normalizePollTextStyle(patch.text_style) : cur.text_style,
     pending_btn: patch.pending_btn !== undefined ? patch.pending_btn : cur.pending_btn,
+    editing_poll_id: patch.editing_poll_id !== undefined ? (patch.editing_poll_id ? String(patch.editing_poll_id) : null) : cur.editing_poll_id,
     user_id: Number(userId)
   };
   db.prepare(
@@ -3077,6 +3118,7 @@ export function savePollDraft(
          buttons_json = ?,
          text_style = ?,
          pending_btn_json = ?,
+         editing_poll_id = ?,
          panel_chat_id = ?,
          panel_message_id = ?,
          panel_is_media = ?,
@@ -3094,6 +3136,7 @@ export function savePollDraft(
     JSON.stringify(Array.isArray(next.buttons) ? next.buttons : []),
     normalizePollTextStyle(next.text_style),
     JSON.stringify(next.pending_btn && typeof next.pending_btn === 'object' ? next.pending_btn : {}),
+    next.editing_poll_id ?? null,
     next.panel_chat_id ?? null,
     next.panel_message_id ?? null,
     Number(next.panel_is_media || 0),
@@ -3115,6 +3158,7 @@ export function resetPollDraft(userId: number): PollDraftRecord {
     buttons: [],
     text_style: 'none',
     pending_btn: null,
+    editing_poll_id: null,
     panel_message_id: null,
     panel_is_media: 0,
     preview_message_id: null
@@ -3189,12 +3233,17 @@ export function createPublishedPoll(input: {
   const pollId = String(input.id || crypto.randomBytes(6).toString('hex')).trim();
   const cleanButtons = (Array.isArray(input.buttons) ? input.buttons : [])
     .filter((b) => b && String(b.label || '').trim())
-    .map((b) => ({
-      emoji: String(b.emoji || '').trim(),
-      label: String(b.label || '').trim().slice(0, 64),
-      style: normalizePollButtonStyle(b.style),
-      ...(b.icon_custom_emoji_id ? { icon_custom_emoji_id: String(b.icon_custom_emoji_id).trim() } : {})
-    }));
+    .map((b) => {
+      const hasRow = b.row != null && Number.isInteger(Number(b.row)) && Number(b.row) >= 0;
+      return {
+        kind: normalizePollButtonKind(b.kind),
+        emoji: String(b.emoji || '').trim(),
+        label: String(b.label || '').trim().slice(0, 64),
+        style: normalizePollButtonStyle(b.style),
+        ...(b.icon_custom_emoji_id ? { icon_custom_emoji_id: String(b.icon_custom_emoji_id).trim() } : {}),
+        ...(hasRow ? { row: Number(b.row) } : {})
+      };
+    });
   const cleanStyle = normalizePollTextStyle(input.textStyle);
 
   db.prepare(
@@ -3220,6 +3269,103 @@ export function createPublishedPoll(input: {
     cleanStyle
   );
   return getPollById(pollId)!;
+}
+
+export function updatePublishedPoll(
+  pollId: string,
+  patch: {
+    channelMessageId?: number;
+    mediaType?: string;
+    mediaFileId?: string | null;
+    rawText?: string;
+    rawEntities?: any[];
+    renderedText?: string;
+    renderedEntities?: any[];
+    textStyle?: PollTextStyle;
+    buttons: PollButtonDef[];
+  }
+): PollRecord | null {
+  const existing = getPollById(pollId);
+  if (!existing) return null;
+
+  const incomingButtons = Array.isArray(patch.buttons) ? patch.buttons : [];
+  const validIncoming = incomingButtons.filter((b) => b && String(b.label || '').trim());
+  const cleanButtons = validIncoming.map((b) => {
+    const hasRow = b.row != null && Number.isInteger(Number(b.row)) && Number(b.row) >= 0;
+    return {
+      kind: normalizePollButtonKind(b.kind),
+      emoji: String(b.emoji || '').trim(),
+      label: String(b.label || '').trim().slice(0, 64),
+      style: normalizePollButtonStyle(b.style),
+      ...(b.icon_custom_emoji_id ? { icon_custom_emoji_id: String(b.icon_custom_emoji_id).trim() } : {}),
+      ...(hasRow ? { row: Number(b.row) } : {})
+    };
+  });
+
+  const oldToNew = new Map<number, number>();
+  validIncoming.forEach((b, newIdx) => {
+    if (b && b.origIndex != null && Number.isInteger(Number(b.origIndex)) && Number(b.origIndex) >= 0) {
+      oldToNew.set(Number(b.origIndex), newIdx);
+    }
+  });
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (oldToNew.size > 0) {
+      const votes = db
+        .prepare(`SELECT user_id, button_index, voted_at FROM poll_votes WHERE poll_id = ?`)
+        .all(existing.id) as Array<{ user_id: number; button_index: number; voted_at: string }>;
+      db.prepare(`DELETE FROM poll_votes WHERE poll_id = ?`).run(existing.id);
+      const insVote = db.prepare(
+        `INSERT INTO poll_votes (poll_id, user_id, button_index, voted_at) VALUES (?, ?, ?, ?)`
+      );
+      for (const v of votes) {
+        const mapped = oldToNew.get(Number(v.button_index));
+        if (mapped !== undefined && mapped >= 0 && mapped < cleanButtons.length) {
+          insVote.run(existing.id, Number(v.user_id), mapped, String(v.voted_at || ''));
+        }
+      }
+    } else {
+      db.prepare(`DELETE FROM poll_votes WHERE poll_id = ? AND button_index >= ?`).run(
+        existing.id,
+        cleanButtons.length
+      );
+    }
+
+    db.prepare(
+      `UPDATE polls
+       SET channel_message_id = ?,
+           media_type = ?,
+           media_file_id = ?,
+           raw_text = ?,
+           raw_entities_json = ?,
+           rendered_text = ?,
+           rendered_entities_json = ?,
+           buttons_json = ?,
+           text_style = ?,
+           updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      patch.channelMessageId != null ? Number(patch.channelMessageId) : existing.channelMessageId,
+      String(patch.mediaType ?? existing.mediaType ?? 'none'),
+      patch.mediaFileId !== undefined ? patch.mediaFileId : existing.mediaFileId,
+      String(patch.rawText ?? existing.rawText ?? ''),
+      JSON.stringify(Array.isArray(patch.rawEntities) ? patch.rawEntities : existing.rawEntities),
+      String(patch.renderedText ?? existing.renderedText ?? ''),
+      JSON.stringify(Array.isArray(patch.renderedEntities) ? patch.renderedEntities : existing.renderedEntities),
+      JSON.stringify(cleanButtons),
+      normalizePollTextStyle(patch.textStyle ?? existing.textStyle),
+      existing.id
+    );
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {}
+    throw err;
+  }
+
+  return getPollById(existing.id);
 }
 
 export function updatePollChannelMessageId(pollId: string, channelMessageId: number): PollRecord | null {
