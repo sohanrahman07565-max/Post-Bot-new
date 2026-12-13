@@ -431,7 +431,6 @@ export function createTerminalSession(customName?: string): TerminalSessionSumma
     createdAt: now,
     updatedAt: now
   };
-  appendLine(session, 'sys', `Bot Terminal session [${session.name}] ready. Type "tlog" for live logs or "help" for bot CLI.`);
   sessions.set(id, session);
   return toSummary(session);
 }
@@ -1227,7 +1226,10 @@ export function startCommandInSession(
   }
 
   // Termux-style `pkg` compatibility guidance & safe mapping to Linux `apt` / `python3` / built-in `nano`
-  if (cmdLower === 'pkg') {
+  // Only intercept single unchained `pkg` commands here; chained commands (`pkg update && pkg upgrade -y`, pipes, etc.)
+  // fall through to bash where our real `pkg()` shell function executes every step in full.
+  const hasShellChain = /[;&|]/.test(cmd);
+  if (cmdLower === 'pkg' && !hasShellChain) {
     const sub = (args[0] || '').toLowerCase();
     const rest = args.slice(1);
     if (!sub || sub === 'help' || sub === '--help') {
@@ -1421,11 +1423,24 @@ function runShellCommand(
   const mergedPath = process.env.PATH
     ? `${basePath}:${process.env.PATH}`
     : basePath;
-  // Ensure `python` -> `python3` and provide helpful guidance if `pip`/`pip3` is not installed yet
+  // Ensure `python` -> `python3`, `pkg` works natively in chained commands (`pkg update && pkg upgrade -y`),
+  // and `pip`/`pip3` provide helpful guidance if not installed yet.
   const shimPrefix =
     'command -v python >/dev/null 2>&1 || python() { command python3 "$@"; }; ' +
     'command -v pip >/dev/null 2>&1 || pip() { if command python3 -m pip --version >/dev/null 2>&1; then command python3 -m pip "$@"; else echo "pip is not installed yet in this container. Install it with: apt update && apt install -y python3-pip" >&2; return 127; fi; }; ' +
-    'command -v pip3 >/dev/null 2>&1 || pip3() { if command python3 -m pip --version >/dev/null 2>&1; then command python3 -m pip "$@"; else echo "pip3 is not installed yet in this container. Install it with: apt update && apt install -y python3-pip" >&2; return 127; fi; }; ';
+    'command -v pip3 >/dev/null 2>&1 || pip3() { if command python3 -m pip --version >/dev/null 2>&1; then command python3 -m pip "$@"; else echo "pip3 is not installed yet in this container. Install it with: apt update && apt install -y python3-pip" >&2; return 127; fi; }; ' +
+    'pkg() { ' +
+    'local sub="$1"; shift || true; ' +
+    'case "$sub" in ' +
+    'update) echo "[pkg] Running: apt-get update"; DEBIAN_FRONTEND=noninteractive apt-get update ;; ' +
+    'upgrade) echo "[pkg] Running: apt-get upgrade -y"; DEBIAN_FRONTEND=noninteractive apt-get upgrade -y ;; ' +
+    'install|i|add) ' +
+    'local pkgs=(); for p in "$@"; do case "$p" in python) pkgs+=("python3") ;; python-pip|pip) pkgs+=("python3-pip") ;; nano) echo "Built-in inline nano <file> editor is already ready." ;; -*) pkgs+=("$p") ;; *) pkgs+=("$p") ;; esac; done; ' +
+    'if [ ${#pkgs[@]} -gt 0 ]; then DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"; fi ;; ' +
+    'search) apt-cache search "$@" ;; ' +
+    'list-installed) dpkg -l ;; ' +
+    '*) echo "pkg subcommands: update, upgrade, install <pkg>, search <query>, list-installed" ;; ' +
+    'esac; }; ';
   const child = spawn('/bin/bash', ['-c', `${shimPrefix}${execCmd}`], {
     cwd: session.cwd,
     detached: true,
@@ -1433,6 +1448,8 @@ function runShellCommand(
       ...process.env,
       HOME: getTerminalHomeDir(),
       PATH: mergedPath,
+      DEBIAN_FRONTEND: 'noninteractive',
+      PYTHONUNBUFFERED: '1',
       TERM: 'xterm-256color',
       FORCE_COLOR: '0',
       CI: 'true'

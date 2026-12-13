@@ -11732,6 +11732,20 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (!cmd) {
         return { ok: false, error: 'Please provide a command to run.' };
       }
+      const lowerCmd = cmd.toLowerCase();
+      let statusLabel = 'Running command...';
+      if (/\b(npm|yarn|pnpm|pip|pip3|pkg|apt|apt-get)\s+(install|i|add)\b/.test(lowerCmd)) {
+        statusLabel = 'Installing package...';
+      } else if (/\b(pkg|apt|apt-get)\s+(update|upgrade)\b/.test(lowerCmd)) {
+        statusLabel = 'Updating packages...';
+      } else if (/\b(unzip|tar|zipfile)\b/.test(lowerCmd)) {
+        statusLabel = 'Extracting archive...';
+      } else if (/\btlog\b/.test(lowerCmd)) {
+        statusLabel = 'Reading live logs...';
+      } else if (/\b(cat|head|tail|ls|find|grep)\b/.test(lowerCmd)) {
+        statusLabel = 'Reading files...';
+      }
+      onActivity?.({ phase: 'working', toolName: name, detail: statusLabel });
       const res = await runTerminalCommandSafe(
         cmd,
         {
@@ -11756,6 +11770,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const rawAction = String(args.action || 'list').toLowerCase();
       const action: 'list' | 'read' | 'write' =
         rawAction === 'read' ? 'read' : rawAction === 'write' ? 'write' : 'list';
+      onActivity?.({
+        phase: 'working',
+        toolName: name,
+        detail: action === 'write' ? 'Editing file...' : action === 'read' ? 'Reading file...' : 'Checking files...'
+      });
       const targetUserId = args.targetUserId ? String(args.targetUserId).trim() : String(userId);
       return manageIsolatedProjectFile({
         action,
@@ -11776,6 +11795,20 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         rawAction === 'start' || rawAction === 'restart' || rawAction === 'stop' || rawAction === 'logs'
           ? rawAction
           : 'list';
+      onActivity?.({
+        phase: 'working',
+        toolName: name,
+        detail:
+          action === 'restart'
+            ? 'Restarting bot...'
+            : action === 'start'
+              ? 'Starting bot...'
+              : action === 'stop'
+                ? 'Stopping bot...'
+                : action === 'logs'
+                  ? 'Checking bot logs...'
+                  : 'Checking bot status...'
+      });
       const targetUserId = args.targetUserId ? String(args.targetUserId).trim() : String(userId);
       return await manageUserBotProcess({
         action,
@@ -12031,10 +12064,32 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return parts;
   }
 
+  function formatDetailedAiStatus(phase: AiActivityPhase, detail?: string): string {
+    const d = String(detail || '').trim();
+    const low = d.toLowerCase();
+    if (phase === 'working' && d) {
+      if (low.includes('installing package')) return '📦 প্যাকেজ ইনস্টল হচ্ছে... (Installing package...)';
+      if (low.includes('updating package')) return '🔄 প্যাকেজ আপডেট হচ্ছে... (Updating packages...)';
+      if (low.includes('extracting')) return '📂 ফাইল এক্সট্র্যাক্ট হচ্ছে... (Extracting archive...)';
+      if (low.includes('reading file') || low.includes('checking file')) return '📄 ফাইল দেখা হচ্ছে... (Reading files...)';
+      if (low.includes('editing file')) return '✏️ ফাইল এডিট হচ্ছে... (Editing file...)';
+      if (low.includes('restarting bot')) return '🔄 বট রিস্টার্ট হচ্ছে... (Restarting bot...)';
+      if (low.includes('starting bot')) return '🚀 বট চালু হচ্ছে... (Starting bot...)';
+      if (low.includes('stopping bot')) return '⏹ বট বন্ধ হচ্ছে... (Stopping bot...)';
+      if (low.includes('live log') || low.includes('bot log')) return '📋 লগ পড়া হচ্ছে... (Reading logs...)';
+      if (low.includes('running command') || low === 'run_terminal_command') return '💻 কমান্ড রান হচ্ছে... (Running command...)';
+      if (low.includes('broadcast')) return '📢 ব্রডকাস্ট পাঠানো হচ্ছে... (Sending broadcast...)';
+      if (low.includes('user')) return '👥 ইউজার তথ্য দেখা হচ্ছে... (Managing users...)';
+      if (low.includes('voice')) return '🎙 ভয়েস প্রসেস হচ্ছে... (Processing voice...)';
+      if (low.includes('trigger_bot_command')) return '⚡ বট কমান্ড চালু হচ্ছে... (Running bot command...)';
+    }
+    return formatAiActivityLabel(phase);
+  }
+
   function createTelegramAiStatusTracker(ctx: any, chatId: number) {
     let statusMsgId: number | null = null;
-    let currentPhase: AiActivityPhase | null = null;
-    let desiredPhase: AiActivityPhase | null = null;
+    let currentText: string | null = null;
+    let desiredText: string | null = null;
     let closed = false;
     let lastTypingAt = 0;
     let queue: Promise<void> = Promise.resolve();
@@ -12052,32 +12107,34 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     };
 
     const setPhase = (phase: AiActivityPhase, detail?: string) => {
+      const resolvedDetail =
+        detail ||
+        (phase === 'working'
+          ? 'Executing action'
+          : phase === 'writing'
+            ? 'Drafting reply'
+            : 'Analyzing request');
+      const rawStatusText = formatDetailedAiStatus(phase, resolvedDetail);
+
       setLiveAiActivity({
         active: true,
         phase,
-        label: formatAiActivityLabel(phase),
-        detail:
-          detail ||
-          (phase === 'working'
-            ? 'Executing action'
-            : phase === 'writing'
-              ? 'Drafting reply'
-              : 'Analyzing request'),
+        label: rawStatusText,
+        detail: resolvedDetail,
         source: 'telegram_ai'
       });
 
       if (closed) return;
       triggerTyping();
-      if (desiredPhase === phase) return;
-      desiredPhase = phase;
+      if (desiredText === rawStatusText) return;
+      desiredText = rawStatusText;
 
       enqueue(async () => {
         if (closed) return;
-        const targetPhase = desiredPhase;
-        if (!targetPhase || currentPhase === targetPhase) return;
+        const targetText = desiredText;
+        if (!targetText || currentText === targetText) return;
 
-        const rawStatusText = formatAiActivityLabel(targetPhase);
-        const renderedStatus = renderBotText(rawStatusText);
+        const renderedStatus = renderBotText(targetText);
         if (!statusMsgId) {
           try {
             const sent = await ctx.telegram.sendMessage(
@@ -12087,7 +12144,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             );
             if (sent && sent.message_id) {
               statusMsgId = sent.message_id;
-              currentPhase = targetPhase;
+              currentText = targetText;
               if (closed) {
                 const idToDelete = statusMsgId;
                 statusMsgId = null;
@@ -12106,7 +12163,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             renderedStatus.text,
             renderedStatus.entities.length ? { entities: renderedStatus.entities } : undefined
           );
-          currentPhase = targetPhase;
+          currentText = targetText;
         } catch (err: any) {
           const msg = String(err?.description || err?.message || '').toLowerCase();
           if (msg.includes('message to edit not found') || msg.includes("message can't be edited")) {
