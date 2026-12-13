@@ -284,7 +284,7 @@ export default function AuthGate({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [skipLoading]);
 
-  // Dismiss gate immediately once session authentication is confirmed
+  // Dismiss gate immediately once session authentication is confirmed, or transition to login/denied
   useEffect(() => {
     if (!authChecked) return;
     if (authenticated) {
@@ -292,11 +292,30 @@ export default function AuthGate({
       setLoadingFinished(true);
       setPhase('done');
       onGateDismissed();
-    } else if (phase === 'loading' && loadingCleared) {
+    } else if (phase === 'loading' && (loadingCleared || skipLoading)) {
+      setLoadingCleared(true);
+      setLoadingFinished(true);
       setPhase('login');
-      setTimeout(() => adminInputRef.current?.focus({ preventScroll: true }), 160);
     }
-  }, [authChecked, authenticated, loadingCleared, phase, onGateDismissed]);
+  }, [authChecked, authenticated, loadingCleared, skipLoading, phase, onGateDismissed]);
+
+  // Hard fallback timer so background/throttled WebViews never stay stuck on loading
+  useEffect(() => {
+    if (phase !== 'loading') return;
+    const t = window.setTimeout(() => {
+      if (authStatusRef.current.authenticated) {
+        setLoadingCleared(true);
+        setLoadingFinished(true);
+        setPhase('done');
+        onGateDismissed();
+      } else if (authStatusRef.current.authChecked) {
+        setLoadingCleared(true);
+        setLoadingFinished(true);
+        setPhase('login');
+      }
+    }, 4500);
+    return () => window.clearTimeout(t);
+  }, [phase, authChecked, onGateDismissed]);
 
   const triggerError = (msg: string) => {
     setErrorMsg(msg);
@@ -736,6 +755,16 @@ export default function AuthGate({
               >
                 Telegram ID: {miniAppDenied.telegramUserId}
               </p>
+            ) : null}
+            {!miniAppDenied.telegramUserId ? (
+              <button
+                type="button"
+                className="btn"
+                style={{ marginBottom: 10 }}
+                onClick={() => window.location.reload()}
+              >
+                Retry
+              </button>
             ) : null}
             {typeof (window as any)?.Telegram?.WebApp?.close === 'function' ? (
               <button

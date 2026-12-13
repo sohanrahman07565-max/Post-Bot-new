@@ -631,6 +631,16 @@ export default function App() {
       return { tgApp, inMiniApp, initData };
     };
 
+    const fetchWithTimeout = async (url: string, init: RequestInit, timeoutMs = 8000): Promise<Response> => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await fetch(url, { ...init, signal: controller.signal });
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
+
     const waitAndReadTgMiniApp = async () => {
       const initial = readTgMiniApp();
       if (initial.initData || (window as any)?.Telegram?.WebApp) {
@@ -647,31 +657,44 @@ export default function App() {
         };
         scriptEl.addEventListener('load', finish, { once: true });
         scriptEl.addEventListener('error', finish, { once: true });
-        setTimeout(finish, 450);
+        setTimeout(finish, 900);
       });
       return readTgMiniApp();
     };
 
+    let safetyTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (active && mountEpoch === authEpochRef.current) {
+        setSkipLoading(true);
+        setAuthChecked(true);
+      }
+    }, 9500);
+
     const checkSession = async () => {
+      let inMiniAppAttempt = false;
       try {
         const tgCtx = await waitAndReadTgMiniApp();
         if (!active || mountEpoch !== authEpochRef.current) return;
 
         if (tgCtx.inMiniApp) {
+          inMiniAppAttempt = true;
           try {
             tgCtx.tgApp?.ready?.();
             tgCtx.tgApp?.expand?.();
           } catch {}
 
-          const r = await fetch('/api/auth/telegram-webapp', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Requested-With': 'XMLHttpRequest'
+          const r = await fetchWithTimeout(
+            '/api/auth/telegram-webapp',
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'XMLHttpRequest'
+              },
+              credentials: 'same-origin',
+              body: JSON.stringify({ initData: tgCtx.initData })
             },
-            credentials: 'same-origin',
-            body: JSON.stringify({ initData: tgCtx.initData })
-          });
+            8000
+          );
           const data = await r.json().catch(() => null);
           if (!active || mountEpoch !== authEpochRef.current) return;
 
@@ -709,10 +732,14 @@ export default function App() {
         if (sessionToken) {
           headers.Authorization = `Bearer ${sessionToken}`;
         }
-        const r = await fetch('/api/auth/me', {
-          credentials: 'same-origin',
-          headers
-        });
+        const r = await fetchWithTimeout(
+          '/api/auth/me',
+          {
+            credentials: 'same-origin',
+            headers
+          },
+          7000
+        );
         const data = await r.json().catch(() => null);
         if (!active || !data || mountEpoch !== authEpochRef.current) return;
 
@@ -722,11 +749,15 @@ export default function App() {
 
           // When Remember me was unchecked and sessionStorage is available, end session if tab closed
           if (data.ephemeral && storageWorks && tabMarker !== '1') {
-            await fetch('/api/auth/logout', {
-              method: 'POST',
-              credentials: 'same-origin',
-              headers: { 'X-Requested-With': 'XMLHttpRequest' }
-            }).catch(() => {});
+            await fetchWithTimeout(
+              '/api/auth/logout',
+              {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' }
+              },
+              4000
+            ).catch(() => {});
             if (!active || mountEpoch !== authEpochRef.current) return;
             setInMemorySessionToken(null);
             setAuthenticated(false);
@@ -745,16 +776,32 @@ export default function App() {
           setAuthAdmin(null);
           setNeedsBootstrap(Boolean(data.needsBootstrap));
         }
-      } catch {
+      } catch (err: any) {
         if (!active || mountEpoch !== authEpochRef.current) return;
+        const isAbort = err?.name === 'AbortError';
         setAuthenticated(false);
+        setSkipLoading(true);
+        if (inMiniAppAttempt) {
+          setMiniAppDenied({
+            denied: true,
+            message: isAbort
+              ? 'Connection timed out while verifying your Telegram session. Please close and reopen the Mini App or retry.'
+              : 'Network error while verifying your Telegram session. Please try again.'
+          });
+          setGateOpen(true);
+        }
       } finally {
+        if (safetyTimer) {
+          clearTimeout(safetyTimer);
+          safetyTimer = null;
+        }
         if (active) setAuthChecked(true);
       }
     };
     checkSession();
     return () => {
       active = false;
+      if (safetyTimer) clearTimeout(safetyTimer);
     };
   }, [handleAuthSuccess]);
 
