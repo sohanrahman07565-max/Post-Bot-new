@@ -15,6 +15,13 @@ import net from 'node:net';
 import axios from 'axios';
 import { createRequire } from 'node:module';
 import {
+  runTerminalCommandSafe,
+  getTerminalHomeDir,
+  extractZipToFolder,
+  manageIsolatedProjectFile,
+  manageUserBotProcess
+} from './terminal.ts';
+import {
   db,
   BOT_START_TIME,
   DB_PATH,
@@ -1157,12 +1164,56 @@ function renderBotText(text: string, incomingEntities: any[] = []) {
   });
 }
 
-async function importEmojisFromMessage(ctx: any, msg: any) {
-  const text = msg.text || msg.caption || '';
-  const entities = msg.entities || msg.caption_entities || [];
+export function extractTelegramEmojiPackNames(text: string, entities: any[] = []): string[] {
+  const sources: string[] = [];
+  if (text) sources.push(String(text));
+  if (Array.isArray(entities)) {
+    for (const ent of entities) {
+      if (ent && ent.type === 'text_link' && typeof ent.url === 'string' && ent.url.trim()) {
+        sources.push(ent.url.trim());
+      }
+    }
+  }
+  const combined = sources.join(' ');
+  if (!combined) return [];
+
+  const packRegex = /(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/(?:addemoji|addstickers)\/([A-Za-z0-9_]{3,64})/gi;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = packRegex.exec(combined)) !== null) {
+    const rawName = String(m[1] || '').trim();
+    const dedupeKey = rawName.toLowerCase();
+    if (rawName && !seen.has(dedupeKey)) {
+      seen.add(dedupeKey);
+      out.push(rawName);
+    }
+  }
+  return out;
+}
+
+async function importEmojisFromMessage(
+  ctx: any,
+  msg: any,
+  options: { overrideText?: string | null; overrideEntities?: any[] | null } = {}
+) {
+  const text =
+    options.overrideText !== undefined && options.overrideText !== null
+      ? String(options.overrideText)
+      : String(msg?.text || msg?.caption || '');
+  const entities =
+    options.overrideEntities !== undefined && options.overrideEntities !== null
+      ? options.overrideEntities
+      : Array.isArray(msg?.entities)
+        ? msg.entities
+        : Array.isArray(msg?.caption_entities)
+          ? msg.caption_entities
+          : [];
+
   const customIds = entities
-    .filter((e: any) => e.type === 'custom_emoji' && e.custom_emoji_id)
+    .filter((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id)
     .map((e: any) => String(e.custom_emoji_id));
+  const packLinkNames = extractTelegramEmojiPackNames(text, entities);
 
   const catId = getDefaultCategory().id;
   const insVault = db.prepare(`
@@ -1173,40 +1224,148 @@ async function importEmojisFromMessage(ctx: any, msg: any) {
     INSERT OR IGNORE INTO post_emoji_mappings (standard_emoji, custom_emoji_id, fallback_emoji)
     VALUES (?, ?, ?)
   `);
+  const insBotMapIgnore = db.prepare(`
+    INSERT OR IGNORE INTO bot_emoji_mappings (standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at)
+    VALUES (?, ?, ?, ?, datetime('now'))
+  `);
+  const insBotMapReplace = db.prepare(`
+    INSERT OR REPLACE INTO bot_emoji_mappings (standard_emoji_key, standard_emoji, custom_emoji_id, fallback_emoji, updated_at)
+    VALUES (?, ?, ?, ?, datetime('now'))
+  `);
 
   let addedCount = 0;
+  let botMappedCount = 0;
   let totalPackEmojis = 0;
   const packNames = new Set<string>();
+  const packTitles: string[] = [];
+  const sampleEmojis: string[] = [];
+  const seenSampleKeys = new Set<string>();
+  const failedPacks: Array<{ name: string; reason: string }> = [];
+
+  const recordSample = (emojiChar: string) => {
+    const clean = String(emojiChar || '').trim();
+    if (!clean || sampleEmojis.length >= 12) return;
+    const k = normKey(clean) || clean;
+    if (!seenSampleKeys.has(k)) {
+      seenSampleKeys.add(k);
+      sampleEmojis.push(clean);
+    }
+  };
+
+  const importedAnySource = customIds.length > 0 || packLinkNames.length > 0;
+  if (!importedAnySource) {
+    return {
+      addedCount: 0,
+      botMappedCount: 0,
+      totalPackEmojis: 0,
+      packsCount: 0,
+      packTitles: [],
+      sampleEmojis: [],
+      failedPacks: [],
+      hadCustom: false,
+      hadPackLink: false
+    };
+  }
+
+  const processedSets = new Set<string>();
+  const fetchedStickerSets: Array<{ setName: string; title: string; stickers: any[] }> = [];
+
+  const fetchAndCollectSet = async (setName: string, fromPackLink: boolean) => {
+    const cleanName = String(setName || '').trim();
+    if (!cleanName) return;
+    const lowerKey = cleanName.toLowerCase();
+    if (processedSets.has(lowerKey)) return;
+    processedSets.add(lowerKey);
+
+    try {
+      const stickerSet = await ctx.telegram.getStickerSet(cleanName);
+      const packList = Array.isArray(stickerSet?.stickers) ? stickerSet.stickers : [];
+      const customStickers = packList.filter((st: any) => st && st.custom_emoji_id);
+      if (customStickers.length === 0) {
+        if (fromPackLink) {
+          failedPacks.push({
+            name: cleanName,
+            reason: 'এই প্যাকে কোনো কাস্টম প্রিমিয়াম ইমোজি পাওয়া যায়নি (সাধারণ স্টিকার প্যাক)।'
+          });
+        }
+        return;
+      }
+      packNames.add(cleanName);
+      const title = String(stickerSet?.title || cleanName).trim();
+      if (title && !packTitles.includes(title)) {
+        packTitles.push(title);
+      }
+      fetchedStickerSets.push({ setName: cleanName, title, stickers: customStickers });
+    } catch (err: any) {
+      if (fromPackLink) {
+        const errMsg = String(err?.description || err?.message || 'Pack not found').slice(0, 80);
+        failedPacks.push({ name: cleanName, reason: errMsg });
+      }
+    }
+  };
 
   if (customIds.length > 0) {
+    try {
+      const stickers = (await ctx.telegram.callApi('getCustomEmojiStickers', {
+        custom_emoji_ids: customIds
+      })) as any[];
+      const setNames = [...new Set((stickers || []).map((s) => s && s.set_name).filter(Boolean))];
+      for (const sName of setNames) {
+        await fetchAndCollectSet(String(sName), false);
+      }
+    } catch (_) {}
+  }
+
+  for (const linkPackName of packLinkNames) {
+    await fetchAndCollectSet(linkPackName, true);
+  }
+
+  const hasDirectOrPackItems = fetchedStickerSets.length > 0 || customIds.length > 0;
+  if (hasDirectOrPackItems) {
     db.exec('BEGIN');
     try {
-      try {
-        const stickers = (await ctx.telegram.callApi('getCustomEmojiStickers', {
-          custom_emoji_ids: customIds
-        })) as any[];
-        const setNames = [...new Set((stickers || []).map((s) => s.set_name).filter(Boolean))];
-        for (const setName of setNames) {
-          packNames.add(setName);
-          const stickerSet = await ctx.telegram.getStickerSet(setName);
-          const packList = (stickerSet && stickerSet.stickers) || [];
-          totalPackEmojis += packList.length;
-          for (const st of packList as any[]) {
-            if (!st.custom_emoji_id) continue;
-            const fb = st.emoji || '✨';
-            const r = insVault.run(String(st.custom_emoji_id), fb, fb, catId);
-            insMap.run(fb, String(st.custom_emoji_id), fb);
-            if (r.changes > 0) addedCount++;
+      for (const setObj of fetchedStickerSets) {
+        totalPackEmojis += setObj.stickers.length;
+        for (const st of setObj.stickers) {
+          const cid = String(st.custom_emoji_id);
+          const rawFb = String(st.emoji || '').trim();
+          const fb = rawFb || '✨';
+          const r = insVault.run(cid, fb, fb, catId);
+          insMap.run(fb, cid, fb);
+          if (r.changes > 0) addedCount++;
+
+          if (rawFb) {
+            const key = normKey(rawFb);
+            if (key) {
+              const bmRes = insBotMapIgnore.run(key, rawFb, cid, rawFb);
+              if (bmRes.changes > 0) {
+                botMappedCount++;
+              }
+            }
+            recordSample(rawFb);
           }
         }
-      } catch (_) {}
+      }
 
       for (const e of entities) {
-        if (e.type === 'custom_emoji' && e.custom_emoji_id) {
-          const fb = text.slice(e.offset, e.offset + e.length) || '✨';
-          const r = insVault.run(String(e.custom_emoji_id), fb, fb, catId);
-          insMap.run(fb, String(e.custom_emoji_id), fb);
+        if (e && e.type === 'custom_emoji' && e.custom_emoji_id) {
+          const cid = String(e.custom_emoji_id);
+          const rawFb = text.slice(e.offset, e.offset + e.length).trim();
+          const fb = rawFb || '✨';
+          const r = insVault.run(cid, fb, fb, catId);
+          insMap.run(fb, cid, fb);
           if (r.changes > 0) addedCount++;
+
+          if (rawFb) {
+            const key = normKey(rawFb);
+            if (key) {
+              const bmRes = insBotMapReplace.run(key, rawFb, cid, rawFb);
+              if (bmRes.changes > 0) {
+                botMappedCount++;
+              }
+            }
+            recordSample(rawFb);
+          }
         }
       }
       db.exec('COMMIT');
@@ -1216,16 +1375,54 @@ async function importEmojisFromMessage(ctx: any, msg: any) {
       } catch (_) {}
       throw err;
     }
+
     invalidateEmojiCache();
     rebuildEmojiMemoryCache();
   }
 
   return {
     addedCount,
+    botMappedCount,
     totalPackEmojis,
     packsCount: packNames.size,
-    hadCustom: customIds.length > 0
+    packTitles,
+    sampleEmojis,
+    failedPacks,
+    hadCustom: customIds.length > 0,
+    hadPackLink: packLinkNames.length > 0
   };
+}
+
+function formatEmojiImportReply(result: Awaited<ReturnType<typeof importEmojisFromMessage>>): string {
+  if (!result.hadCustom && !result.hadPackLink) {
+    return '⚠️ কাস্টম প্রিমিয়াম ইমোজি অথবা টেলিগ্রাম প্যাক লিংক (`t.me/addemoji/...` / `t.me/addstickers/...`) পাঠান। শেষ করতে /cancel দিন।';
+  }
+
+  if (result.packsCount === 0 && !result.hadCustom) {
+    const firstFail = result.failedPacks[0];
+    const failNote = firstFail ? `\n• ${firstFail.name}: ${firstFail.reason}` : '';
+    return `⚠️ প্যাক থেকে কোনো কাস্টম ইমোজি ইমপোর্ট করা যায়নি।${failNote}\nসঠিক emoji pack link বা কাস্টম ইমোজি পাঠান (শেষ করতে /cancel)।`;
+  }
+
+  const lines: string[] = ['✅ ইমোজি ইমপোর্ট সম্পন্ন হয়েছে!'];
+  if (result.packTitles.length > 0) {
+    lines.push(`📦 প্যাক: ${result.packTitles.slice(0, 3).join(', ')}`);
+  }
+  if (result.totalPackEmojis > 0) {
+    lines.push(`• প্যাকে মোট কাস্টম ইমোজি: ${result.totalPackEmojis}`);
+  }
+  lines.push(`• ভল্টে নতুন যোগ হয়েছে: ${result.addedCount}`);
+  lines.push(`• ম্যাপিং-এ নতুন সিঙ্ক হয়েছে (বট ও অ্যাডমিন প্যানেল): ${result.botMappedCount}`);
+  if (result.sampleEmojis.length > 0) {
+    lines.push(`• নমুনা ইমোজি: ${result.sampleEmojis.join(' ')}`);
+  }
+  if (result.failedPacks.length > 0) {
+    lines.push(
+      `⚠️ বাদ পড়েছে: ${result.failedPacks.map((f) => `${f.name} (${f.reason})`).join('; ')}`
+    );
+  }
+  lines.push('\nআরেকটি ইমোজি বা প্যাক লিংক পাঠান, অথবা শেষ করতে /cancel দিন।');
+  return lines.join('\n');
 }
 
 function recordJoinRequest(chatId: string, userId: number, inviteLink: string | null = null) {
@@ -2530,10 +2727,18 @@ async function openPollStyleStep(
     return startCreatePollFlow(ctx, userId);
   }
 
-  const returnTo = options.backTarget || pd.pending_btn?.returnTo || (pd.buttons.length > 0 || pd.editing_poll_id ? 'poll:edit' : 'poll:menu');
+  const returnTo =
+    options.backTarget ||
+    pd.pending_btn?.returnTo ||
+    (pd.editing_poll_id ? 'poll:edit' : pd.buttons.length > 0 ? 'poll:menu' : 'poll:entry');
+  const originReturnTo = pd.pending_btn?.originReturnTo || null;
   savePollDraft(userId, {
     step: 'choose_style',
-    pending_btn: returnTo ? { ...(pd.pending_btn || {}), returnTo } : null
+    pending_btn: {
+      ...(pd.pending_btn || {}),
+      returnTo,
+      ...(originReturnTo ? { originReturnTo } : {})
+    }
   });
   const previewResult = await upsertPollPreviewMessage(ctx, userId, {
     ensurePreview: options.ensurePreview !== false,
@@ -2569,10 +2774,7 @@ async function openPollStyleStep(
     styleRows.push([makeTemplateButton('inl_poll_continue', { callback_data: 'poll:style_done' })]);
   }
 
-  styleRows.push([
-    makeTemplateButton('inl_poll_edit_msg', { callback_data: 'poll:edit_msg' }),
-    makeTemplateButton('inl_poll_edit', { callback_data: 'poll:edit' })
-  ]);
+  styleRows.push([makeTemplateButton('inl_poll_edit', { callback_data: 'poll:edit' })]);
 
   const panelText = [
     '🎨 Poll Text Style নির্বাচন করুন',
@@ -2758,7 +2960,12 @@ async function openPollButtonColorStep(ctx: any, userId: number, forceNewPanel =
   );
 }
 
-async function openPollEditMenu(ctx: any, userId: number, forceNew = false) {
+async function openPollEditMenu(
+  ctx: any,
+  userId: number,
+  forceNew = false,
+  options: { backTarget?: string } = {}
+) {
   let pd = getOrCreatePollDraft(userId);
   const hasPost =
     Boolean((pd.rendered_text || pd.raw_text || '').trim()) ||
@@ -2768,7 +2975,15 @@ async function openPollEditMenu(ctx: any, userId: number, forceNew = false) {
     return startCreatePollFlow(ctx, userId);
   }
 
-  savePollDraft(userId, { step: 'edit_menu', pending_btn: null });
+  const editBackTarget =
+    options.backTarget ||
+    pd.pending_btn?.originReturnTo ||
+    (pd.editing_poll_id ? `poll:view:${pd.editing_poll_id}` : 'poll:menu');
+
+  savePollDraft(userId, {
+    step: 'edit_menu',
+    pending_btn: { returnTo: editBackTarget, originReturnTo: editBackTarget }
+  });
   const previewResult = await upsertPollPreviewMessage(ctx, userId, { ensurePreview: true }).catch(() => ({
     recreated: false
   }));
@@ -2832,7 +3047,7 @@ async function openPollEditMenu(ctx: any, userId: number, forceNew = false) {
     panelText,
     {
       reply_markup: {
-        inline_keyboard: attachBackCancelRow(rows, 'poll:menu', 'poll:cancel')
+        inline_keyboard: attachBackCancelRow(rows, editBackTarget, 'poll:cancel')
       }
     },
     { forceNew: Boolean(forceNew || previewResult.recreated) }
@@ -3150,7 +3365,7 @@ async function openPollBuilderMenu(ctx: any, userId: number, forceNew = false) {
 
   const replyKeyboard = pd.editing_poll_id
     ? attachBackCancelRow(rows, `poll:view:${pd.editing_poll_id}`, 'poll:cancel')
-    : attachCancelOnlyRow(rows, 'poll:cancel');
+    : attachBackCancelRow(rows, 'poll:style_menu', 'poll:cancel');
 
   return sendPollPanelMessage(
     ctx,
@@ -3492,7 +3707,7 @@ async function startEditSavedPollFlow(ctx: any, userId: number, pollId: string) 
     preview_message_id: null
   });
 
-  return openPollEditMenu(ctx, userId, true);
+  return openPollEditMenu(ctx, userId, true, { backTarget: `poll:view:${poll.id}` });
 }
 
 async function saveEditedPublishedPoll(ctx: any, userId: number) {
@@ -9290,6 +9505,102 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         },
         required: ['pollId']
       }
+    },
+    {
+      name: 'run_terminal_command',
+      description:
+        'Execute a command in the genuine Termux/VS Code-style Admin Terminal (shared with More -> Terminal). Supports built-in bot CLI ("status", "users", "user <id>", "ban <id>", "unban <id>", "polls", "admins", "ai status", "ai reset-cooldowns", "emojis", "logs", "ap", "config", "env", "tlog" for live server log snapshot), package installs ("npm install ..."), running scripts/services ("node ..."), and full workspace CLI commands. Optionally pass sessionId to target a specific session.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          command: {
+            type: Type.STRING,
+            description: 'The terminal/CLI command to run (e.g. "status", "tlog", "users 10", "npm install lodash", "ls server").'
+          },
+          sessionId: {
+            type: Type.STRING,
+            description: 'Optional terminal session ID (e.g. "s1", "s2").'
+          }
+        },
+        required: ['command']
+      }
+    },
+    {
+      name: 'trigger_bot_command',
+      description:
+        'Trigger a real Telegram bot command directly into the admin Telegram chat (for example, "/ap", "/poll", "/addlink", "/setap", "/add_emoji", "/start", "/status", or "/cancel") so the actual bot message and inline buttons are delivered straight to the admin just like typing the command manually.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          command: {
+            type: Type.STRING,
+            description: 'The bot command to trigger (e.g. "/ap", "/poll", "/addlink", "/add_emoji", "/start", "/status").'
+          }
+        },
+        required: ['command']
+      }
+    },
+    {
+      name: 'manage_project_file',
+      description:
+        'Locate, read, and apply exact targeted code/config edits inside an isolated per-user or project folder in HOME (~). Protects the main bot core source files and blocks secret .env dumps.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: {
+            type: Type.STRING,
+            description: 'One of "list", "read", or "write".'
+          },
+          targetUserId: {
+            type: Type.STRING,
+            description: 'Optional owner user ID to target ~/users/<targetUserId>.'
+          },
+          projectFolder: {
+            type: Type.STRING,
+            description: 'Optional project subfolder name inside the user workspace or HOME.'
+          },
+          filePath: {
+            type: Type.STRING,
+            description: 'Relative file path to read or write (e.g. "bot.py", "config.json", "index.js").'
+          },
+          content: {
+            type: Type.STRING,
+            description: 'Full updated file content when action is "write".'
+          }
+        },
+        required: ['action']
+      }
+    },
+    {
+      name: 'manage_user_bot',
+      description:
+        'Manage isolated user/project bot processes (list, start, restart, stop, logs) without ever touching or restarting the main bot. Always call action="restart" after editing a running user bot file and verify status.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: {
+            type: Type.STRING,
+            description: 'One of "list", "start", "restart", "stop", or "logs".'
+          },
+          projectKey: {
+            type: Type.STRING,
+            description: 'Optional managed process key returned by start/list.'
+          },
+          targetUserId: {
+            type: Type.STRING,
+            description: 'Optional owner user ID for the isolated workspace.'
+          },
+          projectFolder: {
+            type: Type.STRING,
+            description: 'Project folder name inside the user workspace or HOME.'
+          },
+          command: {
+            type: Type.STRING,
+            description: 'Command to run the bot (e.g. "node index.js", "python3 bot.py").'
+          }
+        },
+        required: ['action']
+      }
     }
   ];
 
@@ -9355,6 +9666,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   if (aiToolSchemaLookup.has('list_users') && !aiToolSchemaLookup.has('list_user')) {
     aiToolSchemaLookup.set('list_user', aiToolSchemaLookup.get('list_users'));
   }
+  if (aiToolSchemaLookup.has('run_terminal_command') && !aiToolSchemaLookup.has('runTerminalCommand')) {
+    aiToolSchemaLookup.set('runTerminalCommand', aiToolSchemaLookup.get('run_terminal_command'));
+  }
+  if (aiToolSchemaLookup.has('trigger_bot_command') && !aiToolSchemaLookup.has('triggerBotCommand')) {
+    aiToolSchemaLookup.set('triggerBotCommand', aiToolSchemaLookup.get('trigger_bot_command'));
+  }
 
   async function executeAdminAiTool(
     ctx: any,
@@ -9373,7 +9690,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         ? 'list_users'
         : rawToolName === 'broadcastMessage'
           ? 'broadcast_message'
-          : rawToolName;
+          : rawToolName === 'runTerminalCommand'
+            ? 'run_terminal_command'
+            : rawToolName === 'triggerBotCommand'
+              ? 'trigger_bot_command'
+              : rawToolName;
 
     const args = sanitizeAndCoerceToolArgs(rawArgs, aiToolSchemaLookup.get(name));
 
@@ -9414,7 +9735,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       manage_post_emoji_mapping: 'emoji',
       list_polls: ['dashboard', 'templates', 'users'],
       get_poll_details: ['dashboard', 'templates', 'users'],
-      delete_poll: ['templates', 'admins']
+      delete_poll: ['templates', 'admins'],
+      run_terminal_command: 'admins',
+      runTerminalCommand: 'admins',
+      trigger_bot_command: 'admins',
+      triggerBotCommand: 'admins',
+      manage_project_file: 'admins',
+      manage_user_bot: 'admins'
     };
 
     const requiredToolPerm = TOOL_PERMISSION_MAP[name];
@@ -11399,6 +11726,195 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       };
     }
 
+    if (name === 'run_terminal_command') {
+      const cmd = String(args.command || args.cmd || '').trim();
+      const targetSessionId = args.sessionId ? String(args.sessionId).trim() : undefined;
+      if (!cmd) {
+        return { ok: false, error: 'Please provide a command to run.' };
+      }
+      const res = await runTerminalCommandSafe(
+        cmd,
+        {
+          id: String(userId),
+          name: getUserDisplayName(ctx?.from),
+          source: 'ai_agent'
+        },
+        targetSessionId
+      );
+      return {
+        ok: res.ok,
+        sessionId: res.sessionId,
+        mode: res.mode,
+        command: res.command,
+        exitCode: res.exitCode,
+        durationMs: res.durationMs,
+        output: res.output
+      };
+    }
+
+    if (name === 'manage_project_file') {
+      const rawAction = String(args.action || 'list').toLowerCase();
+      const action: 'list' | 'read' | 'write' =
+        rawAction === 'read' ? 'read' : rawAction === 'write' ? 'write' : 'list';
+      const targetUserId = args.targetUserId ? String(args.targetUserId).trim() : String(userId);
+      return manageIsolatedProjectFile({
+        action,
+        targetUserId,
+        projectFolder: args.projectFolder ? String(args.projectFolder).trim() : undefined,
+        filePath: args.filePath ? String(args.filePath).trim() : undefined,
+        content: typeof args.content === 'string' ? args.content : undefined,
+        actor: {
+          id: String(userId),
+          name: getUserDisplayName(ctx?.from)
+        }
+      });
+    }
+
+    if (name === 'manage_user_bot') {
+      const rawAction = String(args.action || 'list').toLowerCase();
+      const action: 'list' | 'start' | 'restart' | 'stop' | 'logs' =
+        rawAction === 'start' || rawAction === 'restart' || rawAction === 'stop' || rawAction === 'logs'
+          ? rawAction
+          : 'list';
+      const targetUserId = args.targetUserId ? String(args.targetUserId).trim() : String(userId);
+      return await manageUserBotProcess({
+        action,
+        projectKey: args.projectKey ? String(args.projectKey).trim() : undefined,
+        targetUserId,
+        projectFolder: args.projectFolder ? String(args.projectFolder).trim() : undefined,
+        command: args.command ? String(args.command).trim() : undefined,
+        actor: {
+          id: String(userId),
+          name: getUserDisplayName(ctx?.from)
+        }
+      });
+    }
+
+    if (name === 'trigger_bot_command') {
+      const rawCmd = String(args.command || args.cmd || '').trim();
+      if (!rawCmd) {
+        return { ok: false, error: 'Please provide a bot command to trigger (e.g. "/ap").' };
+      }
+      const cleanToken = rawCmd.split(/\s+/)[0].toLowerCase().replace(/^\/+/, '').replace(/@\w+$/, '');
+      const targetChatId = ctx?.chat?.id || userId;
+      if (!targetChatId) {
+        return { ok: false, error: 'Unable to determine target Telegram chat ID.' };
+      }
+
+      if (cleanToken === 'ap') {
+        const sent = await sendApMessageToChat(ctx, Number(targetChatId));
+        logActivityEvent({
+          actorRole: 'ai',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx?.from),
+          actionType: 'bot_command_triggered',
+          targetType: 'command',
+          targetId: '/ap',
+          details: `Triggered real /ap command directly into chat ${targetChatId} via /ai Agent`
+        });
+        return {
+          ok: true,
+          command: '/ap',
+          deliveredMessageId: sent?.message_id || null,
+          note: 'Delivered real /ap message and inline button directly to the Telegram chat.'
+        };
+      }
+
+      if (cleanToken === 'poll') {
+        const sent = await openPollEntryMenu(ctx, userId, true);
+        return {
+          ok: true,
+          command: '/poll',
+          deliveredMessageId: sent?.message_id || null,
+          note: 'Opened Poll Post menu directly in the Telegram chat.'
+        };
+      }
+
+      if (cleanToken === 'addlink' || cleanToken === 'setap') {
+        apSetupSessions.set(Number(userId), {
+          step: 'await_url',
+          chatId: Number(targetChatId),
+          message: '',
+          entities: [],
+          url: '',
+          buttonText: '',
+          buttonStyle: 'primary',
+          openMode: 'browser'
+        });
+        const sent = await promptApStep1(ctx, Number(targetChatId));
+        return {
+          ok: true,
+          command: `/${cleanToken}`,
+          deliveredMessageId: sent?.message_id || null,
+          note: 'Opened /ap link setup prompt directly in the Telegram chat.'
+        };
+      }
+
+      if (cleanToken === 'addemoji' || cleanToken === 'add_emoji') {
+        saveDraft(userId, { step: 'adding_emojis', pending_bot_emoji: null });
+        const sent = await sendPanelMessage(
+          ctx,
+          userId,
+          '✨ কাস্টম ইমোজি যোগ করুন:\n• সরাসরি কাস্টম/প্রিমিয়াম ইমোজি পাঠাতে পারেন, অথবা\n• টেলিগ্রাম প্যাক লিংক পেস্ট করুন (যেমন: https://t.me/addemoji/PackName বা t.me/addstickers/PackName)\n\nশেষ করতে /cancel দিন।',
+          { reply_markup: { inline_keyboard: attachCancelOnlyRow([], 'post:cancel') } },
+          { forceNew: true }
+        );
+        return {
+          ok: true,
+          command: '/add_emoji',
+          deliveredMessageId: sent?.message_id || null,
+          note: 'Opened /add_emoji prompt directly in the Telegram chat.'
+        };
+      }
+
+      if (cleanToken === 'start') {
+        const sent = await sendPanelMessage(
+          ctx,
+          userId,
+          formatMessageTemplate('welcome_verified', getCtxUserVars(ctx)),
+          buildMainKeyboard()
+        );
+        return {
+          ok: true,
+          command: '/start',
+          deliveredMessageId: sent?.message_id || null,
+          note: 'Sent /start welcome message and main keyboard directly to the Telegram chat.'
+        };
+      }
+
+      if (cleanToken === 'status') {
+        const stRes = await runTerminalCommandSafe('status', {
+          id: String(userId),
+          name: getUserDisplayName(ctx?.from),
+          source: 'ai_agent'
+        });
+        const sent = await sendPanelMessage(ctx, userId, stRes.output, buildMainKeyboard());
+        return {
+          ok: true,
+          command: '/status',
+          deliveredMessageId: sent?.message_id || null,
+          output: stRes.output
+        };
+      }
+
+      if (cleanToken === 'cancel') {
+        apSetupSessions.delete(Number(userId));
+        clearAllAiSetupInputs(userId);
+        aiAgentSessions.delete(Number(userId));
+        downloaderModeUsers.delete(userId);
+        return {
+          ok: true,
+          command: '/cancel',
+          note: 'Cleared active sessions and exited /ai mode.'
+        };
+      }
+
+      return {
+        ok: false,
+        error: `Unsupported bot command "/${cleanToken}". Supported: /ap, /poll, /addlink, /setap, /add_emoji, /start, /status, /cancel.`
+      };
+    }
+
     return { ok: false, error: `Unknown tool: ${name}` };
     } catch (toolErr: any) {
       return {
@@ -11657,6 +12173,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '5. If the admin asks (by text or voice) to exit, cancel, stop, end, or close AI Mode / this chat (e.g., "exit", "cancel", "stop", "chat cancel koro", "বন্ধ করো", "এক্সিট করো"), call exit_ai_agent and confirm briefly.',
       '6. STRICT SAME-LANGUAGE RULE: Always reply in the EXACT SAME language the admin uses in text or voice (if Bengali -> reply ONLY in natural Bengali script; if Banglish -> Banglish; if English -> English). NEVER reply in Korean, Chinese, Japanese, Russian, or any unrelated foreign language. When listening to voice messages, treat Bengali (বাংলা) and English as primary languages.',
       '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
+      '8. You also have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). Main bot core source files are strictly protected. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/logs, and (d) clearly confirm that changes were applied and the bot restarted successfully (or explain any error/missing item step by step). When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
       '',
       '=== SAVED AI INSTRUCTIONS (FOLLOW ALL ACTIVE RULES & MEMORY POINTS) ===',
       combinedInstructions
@@ -12429,20 +12946,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return sent;
   });
 
-  bot.command('ap', async (ctx: any) => {
-    const chatId = ctx.chat?.id;
-    if (!chatId) return;
-
+  async function sendApMessageToChat(ctx: any, chatId: number) {
     const cfg = readApConfig();
     if (!cfg) {
-      const emptyMsg = await sendApSetupMessage(
+      return sendApSetupMessage(
         ctx,
         chatId,
         '⚠️ এখনো কোনো /ap লিংক বা মেসেজ সেট করা হয়নি।\nঅ্যাডমিনকে আগে /addlink অথবা /setap দিয়ে সেটআপ করতে বলুন।',
         buildMainKeyboard()
       );
-      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
-      return emptyMsg;
     }
 
     const useMiniApp = cfg.openMode === 'mini_app' && /^https:\/\//i.test(cfg.url);
@@ -12460,7 +12972,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     };
 
     const primaryMarkup = buildApMarkup(useMiniApp);
-
     const renderedAp = applyPremiumEmojis(cfg.message, cfg.entities || [], {
       darkBold: false,
       normalizeBullets: false
@@ -12497,6 +13008,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (sent && sent.message_id) {
       replaceTrackedBotMessages(ctx, chatId, [sent.message_id]);
     }
+    return sent;
+  }
+
+  bot.command('ap', async (ctx: any) => {
+    const chatId = ctx.chat?.id;
+    if (!chatId) return;
+    const sent = await sendApMessageToChat(ctx, chatId);
     deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
     return sent;
   });
@@ -12772,7 +13290,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return res;
   });
 
-  bot.command('addemoji', async (ctx: any) => {
+  bot.command(['addemoji', 'add_emoji'], async (ctx: any) => {
     const userId = ctx.from.id;
     const chatId = ctx.chat && ctx.chat.id;
     if (!isAuthorizedAdmin(userId)) return;
@@ -12785,10 +13303,53 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     clearAllAiSetupInputs(userId);
     aiAgentSessions.delete(Number(userId));
     saveDraft(userId, { step: 'adding_emojis', pending_bot_emoji: null });
+
+    const msgText = String(ctx.message?.text || '');
+    const msgEntities = Array.isArray(ctx.message?.entities) ? ctx.message.entities : [];
+    const cmdEntity = msgEntities.find((e: any) => e && e.type === 'bot_command' && e.offset === 0);
+    const hasInlineArg = cmdEntity
+      ? msgText.slice(cmdEntity.length).trim().length > 0 ||
+        msgEntities.some((e: any) => e && (e.type === 'custom_emoji' || e.type === 'text_link'))
+      : false;
+
+    if (hasInlineArg) {
+      const result = await importEmojisFromMessage(ctx, ctx.message);
+      if (result.addedCount > 0 || result.botMappedCount > 0) {
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'emoji_updated',
+          targetType: 'emoji_pack',
+          targetId: result.packTitles[0] || 'direct',
+          details: `Imported via /add_emoji (${result.totalPackEmojis} in pack, +${result.addedCount} vault, +${result.botMappedCount} mappings)`
+        });
+      }
+      const res = await sendPanelMessage(
+        ctx,
+        userId,
+        formatEmojiImportReply(result),
+        {
+          reply_markup: {
+            inline_keyboard: attachCancelOnlyRow([], 'post:cancel')
+          }
+        },
+        { forceNew: true }
+      );
+      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
+      return res;
+    }
+
     const res = await sendPanelMessage(
       ctx,
       userId,
-      '✨ প্যাক থেকে কাস্টম ইমোজি পাঠান; পুরো প্যাক ইমপোর্ট হবে (শেষ করতে /cancel)।',
+      [
+        '✨ কাস্টম ইমোজি যোগ করুন:',
+        '• সরাসরি কাস্টম/প্রিমিয়াম ইমোজি পাঠাতে পারেন, অথবা',
+        '• টেলিগ্রাম প্যাক লিংক পেস্ট করুন (যেমন: https://t.me/addemoji/PackName বা t.me/addstickers/PackName)',
+        '',
+        'শেষ করতে /cancel দিন।'
+      ].join('\n'),
       {
         reply_markup: {
           inline_keyboard: attachCancelOnlyRow([], 'post:cancel')
@@ -12936,7 +13497,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       if (data === 'poll:edit' || data === 'poll:edit_post') {
         await ctx.answerCbQuery().catch(() => {});
-        return openPollEditMenu(ctx, userId, false);
+        const pd = getOrCreatePollDraft(userId);
+        const backTarget =
+          pd.step === 'choose_style'
+            ? 'poll:style_menu'
+            : pd.editing_poll_id
+              ? `poll:view:${pd.editing_poll_id}`
+              : 'poll:menu';
+        return openPollEditMenu(ctx, userId, false, { backTarget });
       }
 
       if (data === 'poll:edit_msg') {
@@ -12944,13 +13512,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         const pd = getOrCreatePollDraft(userId);
         const returnTo =
           pd.step === 'choose_style'
-            ? pd.pending_btn?.returnTo || 'poll:style_menu'
+            ? 'poll:style_menu'
             : pd.buttons.length > 0 || pd.editing_poll_id || pd.step === 'edit_menu'
               ? 'poll:edit'
               : 'poll:menu';
+        const originReturnTo =
+          pd.pending_btn?.originReturnTo ||
+          (pd.editing_poll_id ? `poll:view:${pd.editing_poll_id}` : 'poll:menu');
         savePollDraft(userId, {
           step: 'await_post',
-          pending_btn: { returnTo },
+          pending_btn: { returnTo, originReturnTo },
           panel_chat_id: Number(cbChatId)
         });
         return sendPollPanelMessage(
@@ -13139,6 +13710,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         await ctx.answerCbQuery().catch(() => {});
         const pd = getOrCreatePollDraft(userId);
         const backTarget = pd.step === 'edit_menu' ? 'poll:edit' : 'poll:menu';
+        const originReturnTo =
+          pd.step === 'edit_menu'
+            ? pd.pending_btn?.originReturnTo || (pd.editing_poll_id ? `poll:view:${pd.editing_poll_id}` : 'poll:menu')
+            : null;
+        if (originReturnTo) {
+          savePollDraft(userId, {
+            pending_btn: { ...(pd.pending_btn || {}), returnTo: backTarget, originReturnTo }
+          });
+        }
         return openPollStyleStep(ctx, userId, {
           forceNewPanel: false,
           ensurePreview: true,
@@ -13162,7 +13742,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         await ctx.answerCbQuery().catch(() => {});
         const pd = getOrCreatePollDraft(userId);
         if (pd.pending_btn?.returnTo === 'poll:edit') {
-          return openPollEditMenu(ctx, userId, false);
+          return openPollEditMenu(ctx, userId, false, {
+            backTarget: pd.pending_btn?.originReturnTo || (pd.editing_poll_id ? `poll:view:${pd.editing_poll_id}` : 'poll:menu')
+          });
         }
         return openPollBuilderMenu(ctx, userId, false);
       }
@@ -14945,8 +15527,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         deleteMsgBackground(ctx, chatId, msg.message_id);
         return denied;
       } else {
-        const rawAgentText = (msg.text || msg.caption || '').trim();
+        let rawAgentText = (msg.text || msg.caption || '').trim();
         const voiceOrAudio = msg.voice || msg.audio || null;
+        const doc = msg.document || null;
+        const isZipDoc = Boolean(
+          doc &&
+            (/\.zip$/i.test(String(doc.file_name || '')) ||
+              doc.mime_type === 'application/zip' ||
+              doc.mime_type === 'application/x-zip-compressed')
+        );
         if (rawAgentText && isNaturalAiCancelIntent(rawAgentText)) {
           aiAgentSessions.delete(Number(userId));
           const res = await sendApSetupMessage(
@@ -14958,11 +15547,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           deleteMsgBackground(ctx, chatId, msg.message_id);
           return res;
         }
-        if (!rawAgentText && !voiceOrAudio) {
+        if (!rawAgentText && !voiceOrAudio && !isZipDoc) {
           const res = await sendApSetupMessage(
             ctx,
             chatId,
-            '⚠️ অনুগ্রহ করে আপনার নির্দেশনা টেক্সট বা ভয়েস মেসেজে পাঠান, অথবা বন্ধ করতে "বন্ধ করো" লিখুন।',
+            '⚠️ অনুগ্রহ করে আপনার নির্দেশনা টেক্সট, ভয়েস বা `.zip` ফাইল পাঠান, অথবা বন্ধ করতে "বন্ধ করো" লিখুন।',
             buildMainKeyboard()
           );
           deleteMsgBackground(ctx, chatId, msg.message_id);
@@ -14970,6 +15559,64 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
         const statusTracker = createTelegramAiStatusTracker(ctx, chatId);
         try {
+          if (isZipDoc && doc) {
+            if (!isAuthorizedAiAdmin(ctx, userId, 'admins')) {
+              statusTracker.cleanup();
+              const denied = await sendApSetupMessage(
+                ctx,
+                chatId,
+                '⛔ ZIP ফাইল এক্সট্র্যাক্ট করার জন্য Admins/Terminal অনুমতি প্রয়োজন।',
+                buildMainKeyboard()
+              );
+              deleteMsgBackground(ctx, chatId, msg.message_id);
+              return denied;
+            }
+            const maxZipBytes = 20 * 1024 * 1024;
+            if (Number(doc.file_size || 0) > maxZipBytes) {
+              statusTracker.cleanup();
+              const tooBig = await sendApSetupMessage(
+                ctx,
+                chatId,
+                '⚠️ ZIP ফাইলটি ২০ MB এর বেশি হওয়ায় Telegram Bot API দিয়ে ডাউনলোড করা যায়নি।',
+                buildMainKeyboard()
+              );
+              deleteMsgBackground(ctx, chatId, msg.message_id);
+              return tooBig;
+            }
+            statusTracker.setPhase('working', 'Saving & extracting ZIP file');
+            const uploadsDir = path.join(getTerminalHomeDir(), '.uploads');
+            fs.mkdirSync(uploadsDir, { recursive: true });
+            const origName = String(doc.file_name || 'upload.zip')
+              .replace(/[^A-Za-z0-9._-]+/g, '_')
+              .slice(0, 80);
+            const zipSavePath = path.join(uploadsDir, `${Date.now()}_${origName.endsWith('.zip') ? origName : `${origName}.zip`}`);
+            const link = await ctx.telegram.getFileLink(doc.file_id);
+            const resp = await fetch(link.href);
+            if (!resp.ok) {
+              throw new Error(`Failed to download ZIP from Telegram (${resp.status})`);
+            }
+            const arrBuf = await resp.arrayBuffer();
+            fs.writeFileSync(zipSavePath, Buffer.from(arrBuf));
+            const baseFolder = origName.replace(/\.zip$/i, '') || 'project';
+            const extractRes = await extractZipToFolder(zipSavePath, baseFolder, String(userId));
+            if (!extractRes.ok) {
+              statusTracker.cleanup();
+              const failRes = await sendApSetupMessage(
+                ctx,
+                chatId,
+                `❌ ZIP এক্সট্র্যাক্ট ব্যর্থ হয়েছে: ${extractRes.error || 'Unknown error'}`,
+                buildMainKeyboard()
+              );
+              deleteMsgBackground(ctx, chatId, msg.message_id);
+              return failRes;
+            }
+            const fileList = (extractRes.files || []).join(', ') || '(empty)';
+            const zipContext =
+              `[System: Admin sent Telegram ZIP file "${origName}". It has been safely downloaded and extracted into isolated user folder "~/users/${userId}/${extractRes.folderName}" (${extractRes.targetDir}). Top-level entries: ${fileList}.]`;
+            rawAgentText = rawAgentText
+              ? `${zipContext}\nAdmin request: ${rawAgentText}`
+              : `${zipContext}\nAdmin request: Inspect this extracted folder and summarize what files/project are inside and how to run it.`;
+          }
           let audioInput: { mimeType: string; data: string } | null = null;
           if (voiceOrAudio) {
             statusTracker.setPhase('working', 'Processing voice audio');
@@ -15638,29 +16285,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return;
       }
       const result = await importEmojisFromMessage(ctx, msg);
-      if (!result.hadCustom) {
-        const res = await sendPanelMessage(
-          ctx,
-          userId,
-          '⚠️ Please send a custom/premium emoji from a pack. Keep sending until /cancel.',
-          {
-            reply_markup: {
-              inline_keyboard: attachCancelOnlyRow([], 'post:cancel')
-            }
-          }
-        );
-        deleteMsgBackground(ctx, chatId, msg.message_id);
-        return res;
+      if (result.addedCount > 0 || result.botMappedCount > 0) {
+        logActivityEvent({
+          actorRole: 'admin',
+          actorId: String(userId),
+          actorName: getUserDisplayName(ctx.from),
+          actionType: 'emoji_updated',
+          targetType: 'emoji_pack',
+          targetId: result.packTitles[0] || 'direct',
+          details: `Imported via /add_emoji (${result.totalPackEmojis} in pack, +${result.addedCount} vault, +${result.botMappedCount} mappings)`
+        });
       }
-      const packInfo =
-        result.totalPackEmojis > 0
-          ? `Pack total: ${result.totalPackEmojis} emojis | Newly added: ${result.addedCount}`
-          : `Newly added: ${result.addedCount} emojis`;
-
       const res = await sendPanelMessage(
         ctx,
         userId,
-        `✅ প্যাক ইমপোর্ট হয়েছে! ${packInfo} — আরেকটি পাঠান বা /cancel দিন।`,
+        formatEmojiImportReply(result),
         {
           reply_markup: {
             inline_keyboard: attachCancelOnlyRow([], 'post:cancel')

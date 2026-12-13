@@ -408,6 +408,42 @@ export default function App() {
   const [apNotice, setApNotice] = useState('');
   const [apError, setApError] = useState('');
 
+  // Authentic Termux / VS Code-style Multi-Session Terminal state
+  const [termSessions, setTermSessions] = useState<
+    Array<{
+      id: string;
+      name: string;
+      cwd: string;
+      mode: 'idle' | 'running' | 'tlog';
+      pid: number | null;
+      lineCount: number;
+      lastSeq: number;
+    }>
+  >([]);
+  const [termActiveId, setTermActiveId] = useState<string>('');
+  const [termLines, setTermLines] = useState<
+    Array<{ seq: number; type: 'cmd' | 'stdout' | 'stderr' | 'sys' | 'log'; text: string; ts: string }>
+  >([]);
+  const [termCmdHistory, setTermCmdHistory] = useState<string[]>([]);
+  const [termInput, setTermInput] = useState('');
+  const [termCursorPos, setTermCursorPos] = useState<number>(0);
+  const [termFocused, setTermFocused] = useState<boolean>(false);
+  const [termInputMode, setTermInputMode] = useState<'keyboard' | 'keys'>('keyboard');
+  const [termCtrlArmed, setTermCtrlArmed] = useState<boolean>(false);
+  const [termEditor, setTermEditor] = useState<{
+    path: string;
+    content: string;
+    originalContent: string;
+    saving: boolean;
+    status: string;
+    isNew: boolean;
+  } | null>(null);
+  const [termCmdCursor, setTermCmdCursor] = useState<number>(-1);
+  const termLastSeqRef = useRef<number>(0);
+  const termOutRef = useRef<HTMLDivElement | null>(null);
+  const termInputRef = useRef<HTMLInputElement | null>(null);
+  const termNanoRef = useRef<HTMLTextAreaElement | null>(null);
+
   // Design palette state
   const [customPals, setCustomPals] = useState<PaletteItem[]>(readStoredCustomPals);
   const [selPal, setSelPal] = useState<number>(readStoredPalIdx);
@@ -1895,6 +1931,348 @@ export default function App() {
     }
   };
 
+  // Termux / VS Code-style Multi-Session Terminal handlers
+  const scrollTerminalToBottom = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (termOutRef.current) {
+        termOutRef.current.scrollTop = termOutRef.current.scrollHeight;
+      }
+    });
+  }, []);
+
+  const pollActiveTerminalSession = useCallback(
+    async (sessionId: string, reset = false) => {
+      if (!can('admins') || !sessionId) return;
+      const since = reset ? 0 : termLastSeqRef.current;
+      try {
+        const resp = await apiFetch(`/api/terminal/sessions/${encodeURIComponent(sessionId)}/poll?since=${since}`);
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data?.session) return;
+        const incoming = Array.isArray(data.lines) ? data.lines : [];
+        if (reset) {
+          setTermLines(incoming);
+          termLastSeqRef.current = incoming.length ? incoming[incoming.length - 1].seq : 0;
+          if (incoming.length) scrollTerminalToBottom();
+        } else if (incoming.length > 0) {
+          setTermLines((prev) => [...prev, ...incoming].slice(-1000));
+          termLastSeqRef.current = incoming[incoming.length - 1].seq;
+          scrollTerminalToBottom();
+        }
+        setTermSessions((prev) => {
+          const exists = prev.some((s) => s.id === data.session.id);
+          return exists
+            ? prev.map((s) => (s.id === data.session.id ? data.session : s))
+            : [...prev, data.session];
+        });
+        if (Array.isArray(data.cmdHistory)) {
+          setTermCmdHistory(data.cmdHistory);
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    },
+    [can, apiFetch, scrollTerminalToBottom]
+  );
+
+  const loadTerminalSessions = useCallback(async () => {
+    if (!can('admins')) return;
+    try {
+      const resp = await apiFetch('/api/terminal/sessions');
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) return;
+      const list = Array.isArray(data?.sessions) ? data.sessions : [];
+      setTermSessions(list);
+      const targetId = list.some((s: any) => s.id === termActiveId) ? termActiveId : list[0]?.id || '';
+      if (targetId) {
+        setTermActiveId(targetId);
+        termLastSeqRef.current = 0;
+        await pollActiveTerminalSession(targetId, true);
+      }
+    } catch {
+      // Ignore
+    }
+  }, [can, apiFetch, termActiveId, pollActiveTerminalSession]);
+
+  const handleCreateTermSession = useCallback(async () => {
+    if (!can('admins')) return;
+    try {
+      const resp = await apiFetch('/api/terminal/sessions', { method: 'POST' });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.session) return;
+      setTermSessions(Array.isArray(data.sessions) ? data.sessions : []);
+      setTermActiveId(data.session.id);
+      termLastSeqRef.current = 0;
+      setTermLines([]);
+      await pollActiveTerminalSession(data.session.id, true);
+    } catch {
+      // Ignore
+    }
+  }, [can, apiFetch, pollActiveTerminalSession]);
+
+  const handleSwitchTermSession = useCallback(
+    async (sessionId: string) => {
+      setTermActiveId(sessionId);
+      setTermCmdCursor(-1);
+      termLastSeqRef.current = 0;
+      setTermLines([]);
+      await pollActiveTerminalSession(sessionId, true);
+    },
+    [pollActiveTerminalSession]
+  );
+
+  const handleCloseTermSession = useCallback(
+    async (sessionId: string) => {
+      try {
+        const resp = await apiFetch(`/api/terminal/sessions/${encodeURIComponent(sessionId)}`, {
+          method: 'DELETE'
+        });
+        const data = await resp.json().catch(() => ({}));
+        const remaining = Array.isArray(data?.sessions) ? data.sessions : [];
+        setTermSessions(remaining);
+        if (sessionId === termActiveId) {
+          const nextId = remaining[0]?.id || '';
+          setTermActiveId(nextId);
+          termLastSeqRef.current = 0;
+          setTermLines([]);
+          if (nextId) await pollActiveTerminalSession(nextId, true);
+        }
+      } catch {
+        // Ignore
+      }
+    },
+    [apiFetch, termActiveId, pollActiveTerminalSession]
+  );
+
+  const handleExecTermCommand = useCallback(
+    async (overrideCmd?: string) => {
+      const sid = termActiveId;
+      const cmdToRun = String(overrideCmd !== undefined ? overrideCmd : termInput).trim();
+      if (!sid) return;
+      if (!cmdToRun) {
+        scrollTerminalToBottom();
+        return;
+      }
+      setTermInput('');
+      setTermCursorPos(0);
+      setTermCmdCursor(-1);
+      try {
+        const resp = await apiFetch(`/api/terminal/sessions/${encodeURIComponent(sid)}/exec`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ command: cmdToRun })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (data?.cleared) {
+          setTermLines([]);
+          termLastSeqRef.current = 0;
+        }
+        if (data?.openEditor?.path) {
+          setTermEditor({
+            path: String(data.openEditor.path),
+            content: String(data.openEditor.content || ''),
+            originalContent: String(data.openEditor.content || ''),
+            saving: false,
+            status: data.openEditor.isNew ? '[ New File ]' : `[ Read ${String(data.openEditor.content || '').split('\n').length} lines ]`,
+            isNew: Boolean(data.openEditor.isNew)
+          });
+          return;
+        }
+        await pollActiveTerminalSession(sid, false);
+      } catch {
+        // Ignore
+      }
+      scrollTerminalToBottom();
+    },
+    [termActiveId, termInput, apiFetch, pollActiveTerminalSession, scrollTerminalToBottom]
+  );
+
+  const handleSaveNanoEditor = useCallback(async () => {
+    if (!termActiveId || !termEditor || termEditor.saving) return;
+    setTermEditor((prev) => (prev ? { ...prev, saving: true, status: 'Saving...' } : prev));
+    try {
+      const resp = await apiFetch(`/api/terminal/sessions/${encodeURIComponent(termActiveId)}/file`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: termEditor.path, content: termEditor.content })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.ok) {
+        setTermEditor((prev) => (prev ? { ...prev, saving: false, status: `[ Error: ${data?.error || 'Save failed'} ]` } : prev));
+        return;
+      }
+      setTermEditor((prev) =>
+        prev
+          ? {
+              ...prev,
+              saving: false,
+              isNew: false,
+              originalContent: prev.content,
+              status: `[ Wrote ${prev.content.split('\n').length} lines ]`
+            }
+          : prev
+      );
+      await pollActiveTerminalSession(termActiveId, false);
+    } catch {
+      setTermEditor((prev) => (prev ? { ...prev, saving: false, status: '[ Network error saving file ]' } : prev));
+    }
+  }, [termActiveId, termEditor, apiFetch, pollActiveTerminalSession]);
+
+  const handleCloseNanoEditor = useCallback(() => {
+    setTermEditor(null);
+    setTermCtrlArmed(false);
+    setTimeout(() => {
+      scrollTerminalToBottom();
+    }, 30);
+  }, [scrollTerminalToBottom]);
+
+  const handleInterruptTerm = useCallback(
+    async (signal: 'SIGINT' | 'SIGTSTP' | 'EOF' = 'SIGINT') => {
+      if (!termActiveId) return;
+      try {
+        await apiFetch(`/api/terminal/sessions/${encodeURIComponent(termActiveId)}/interrupt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ signal })
+        });
+        setTermInput('');
+        setTermCursorPos(0);
+        await pollActiveTerminalSession(termActiveId, false);
+      } catch {
+        // Ignore
+      }
+      scrollTerminalToBottom();
+    },
+    [termActiveId, apiFetch, pollActiveTerminalSession, scrollTerminalToBottom]
+  );
+
+  const handleClearTerm = useCallback(async () => {
+    if (!termActiveId) return;
+    try {
+      await apiFetch(`/api/terminal/sessions/${encodeURIComponent(termActiveId)}/clear`, {
+        method: 'POST'
+      });
+      setTermLines([]);
+      termLastSeqRef.current = 0;
+      setTermInput('');
+      setTermCursorPos(0);
+    } catch {
+      // Ignore
+    }
+  }, [termActiveId, apiFetch]);
+
+  const handleControlCombo = useCallback(
+    (keyLower: string) => {
+      setTermCtrlArmed(false);
+      if (termEditor) {
+        if (keyLower === 's' || keyLower === 'o') {
+          handleSaveNanoEditor();
+        } else if (keyLower === 'x') {
+          handleCloseNanoEditor();
+        }
+        return true;
+      }
+      if (keyLower === 'c') {
+        handleInterruptTerm('SIGINT');
+        return true;
+      }
+      if (keyLower === 'z') {
+        handleInterruptTerm('SIGTSTP');
+        return true;
+      }
+      if (keyLower === 'd') {
+        handleInterruptTerm('EOF');
+        return true;
+      }
+      if (keyLower === 'l') {
+        handleClearTerm();
+        return true;
+      }
+      return false;
+    },
+    [termEditor, handleSaveNanoEditor, handleCloseNanoEditor, handleInterruptTerm, handleClearTerm]
+  );
+
+  const handleTabCompleteTerm = useCallback(async () => {
+    if (!termActiveId) return;
+    try {
+      const resp = await apiFetch(`/api/terminal/sessions/${encodeURIComponent(termActiveId)}/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: termInput })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (data?.completed && typeof data.completed === 'string') {
+        setTermInput(data.completed);
+        setTermCursorPos(data.completed.length);
+        requestAnimationFrame(() => {
+          const el = termInputRef.current;
+          if (el && document.activeElement === el) el.setSelectionRange(data.completed.length, data.completed.length);
+        });
+      }
+      if (Array.isArray(data?.suggestions) && data.suggestions.length > 1) {
+        setTermLines((prev) => [
+          ...prev,
+          {
+            seq: (termLastSeqRef.current || 0) + 0.1,
+            type: 'sys',
+            text: data.suggestions.join('  '),
+            ts: ''
+          }
+        ]);
+        scrollTerminalToBottom();
+      }
+    } catch {
+      // Ignore
+    }
+  }, [termActiveId, termInput, apiFetch, scrollTerminalToBottom]);
+
+  const handleTermArrowKey = useCallback(
+    (dir: 'up' | 'down' | 'left' | 'right') => {
+      const el = termInputRef.current;
+      if (dir === 'left' || dir === 'right') {
+        const curPos = el?.selectionStart ?? termCursorPos;
+        const nextPos = dir === 'left' ? Math.max(0, curPos - 1) : Math.min(termInput.length, curPos + 1);
+        setTermCursorPos(nextPos);
+        if (el && document.activeElement === el) {
+          requestAnimationFrame(() => el.setSelectionRange(nextPos, nextPos));
+        }
+        return;
+      }
+      if (termCmdHistory.length === 0) return;
+      if (dir === 'up') {
+        const nextCursor = termCmdCursor < termCmdHistory.length - 1 ? termCmdCursor + 1 : termCmdHistory.length - 1;
+        const nextVal = termCmdHistory[termCmdHistory.length - 1 - nextCursor];
+        setTermCmdCursor(nextCursor);
+        setTermInput(nextVal);
+        setTermCursorPos(nextVal.length);
+        if (el && document.activeElement === el) {
+          requestAnimationFrame(() => el.setSelectionRange(nextVal.length, nextVal.length));
+        }
+      } else {
+        const nextCursor = termCmdCursor - 1;
+        const nextVal = nextCursor >= 0 ? termCmdHistory[termCmdHistory.length - 1 - nextCursor] : '';
+        setTermCmdCursor(nextCursor);
+        setTermInput(nextVal);
+        setTermCursorPos(nextVal.length);
+        if (el && document.activeElement === el) {
+          requestAnimationFrame(() => el.setSelectionRange(nextVal.length, nextVal.length));
+        }
+      }
+      scrollTerminalToBottom();
+    },
+    [termCursorPos, termInput.length, termCmdHistory, termCmdCursor, scrollTerminalToBottom]
+  );
+
+  useEffect(() => {
+    if (cur !== 12 || !termActiveId || !can('admins')) return;
+    const activeSess = termSessions.find((s) => s.id === termActiveId);
+    const intervalMs = activeSess && (activeSess.mode === 'tlog' || activeSess.mode === 'running') ? 450 : 1600;
+    const timer = window.setInterval(() => {
+      pollActiveTerminalSession(termActiveId, false);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [cur, termActiveId, termSessions, can, pollActiveTerminalSession]);
+
   // AI Management handlers
   const handleToggleAiEnabled = async () => {
     const nextEnabled = !aiEnabled;
@@ -2384,6 +2762,10 @@ export default function App() {
             <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
             <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
           </symbol>
+          <symbol id="terminal" viewBox="0 0 24 24">
+            <rect x="3" y="4" width="18" height="16" rx="3" />
+            <path d="M7.5 9.5L11 12l-3.5 2.5M13 15h3.5" />
+          </symbol>
         </defs>
       </svg>
 
@@ -2402,7 +2784,7 @@ export default function App() {
 
       <div className="bg" aria-hidden="true" />
 
-      <div className="app">
+      <div className={`app${cur === 12 ? ' term-locked' : ''}`}>
         <header className="g">
           <div className="hl">
             {authenticated ? (
@@ -2704,6 +3086,28 @@ export default function App() {
                   </div>
                   <div className="tx">
                     <b>AI Management</b>
+                  </div>
+                  <span className="arr">
+                    <Icon name="chev" />
+                  </span>
+                </div>
+              ) : null}
+              {can('admins') ? (
+                <div
+                  className="g row"
+                  id="goTerm"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    loadTerminalSessions();
+                    view(12, 'Terminal', 3);
+                  }}
+                >
+                  <div className="ic" style={{ background: 'linear-gradient(140deg,#16a34a,#0f172a)' }}>
+                    <Icon name="terminal" />
+                  </div>
+                  <div className="tx">
+                    <b>Terminal</b>
                   </div>
                   <span className="arr">
                     <Icon name="chev" />
@@ -3557,6 +3961,367 @@ export default function App() {
                     </div>
                   </div>
                 </>
+              )}
+            </section>
+          ) : null}
+
+          {/* Page 12: Authentic Termux / VS Code-style Multi-Session Terminal */}
+          {cur === 12 ? (
+            <section className="pg on" id="p12">
+              {!can('admins') ? (
+                <div className="empty">Access restricted for this admin</div>
+              ) : (
+                (() => {
+                  const activeSess = termSessions.find((s) => s.id === termActiveId) || termSessions[0] || null;
+                  const isTlog = activeSess?.mode === 'tlog';
+                  const isRunning = activeSess?.mode === 'running';
+                  return (
+                    <div className="term-window">
+                      <div className="term-topbar">
+                        <div className="term-dots" aria-hidden="true">
+                          <span className="term-dot-win red" />
+                          <span className="term-dot-win yellow" />
+                          <span className="term-dot-win green" />
+                        </div>
+                        <span className="term-title-bar">Bot Terminal</span>
+                        {isRunning ? (
+                          <span className="term-mode-pill run">RUNNING</span>
+                        ) : null}
+                      </div>
+
+                      <div className="term-tabs">
+                        {termSessions.map((sess) => (
+                          <div
+                            key={sess.id}
+                            className={`term-tab${sess.id === termActiveId ? ' on' : ''}`}
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => handleSwitchTermSession(sess.id)}
+                          >
+                            <span>
+                              {sess.name}
+                              {sess.mode === 'tlog' ? ' •' : sess.mode === 'running' ? ' *' : ''}
+                            </span>
+                            {termSessions.length > 1 ? (
+                              <span
+                                className="term-tab-close"
+                                role="button"
+                                aria-label={`Close ${sess.name}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleCloseTermSession(sess.id);
+                                }}
+                              >
+                                ×
+                              </span>
+                            ) : null}
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          className="term-tab-add"
+                          aria-label="New terminal session"
+                          onClick={handleCreateTermSession}
+                        >
+                          +
+                        </button>
+                      </div>
+
+                      {termEditor ? (
+                        <div className="term-nano">
+                          <div className="term-nano-head">
+                            <span>GNU nano</span>
+                            <span>{termEditor.path}</span>
+                            <span>{termEditor.content !== termEditor.originalContent ? 'Modified' : ''}</span>
+                          </div>
+                          <textarea
+                            ref={termNanoRef}
+                            className="term-nano-ta"
+                            readOnly={termInputMode === 'keys'}
+                            inputMode={termInputMode === 'keyboard' ? 'text' : 'none'}
+                            tabIndex={termInputMode === 'keyboard' ? 0 : -1}
+                            spellCheck={false}
+                            autoCapitalize="none"
+                            autoComplete="off"
+                            autoCorrect="off"
+                            value={termEditor.content}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (termCtrlArmed && nextVal.length === termEditor.content.length + 1) {
+                                const typed = nextVal.slice(-1).toLowerCase();
+                                if (handleControlCombo(typed)) return;
+                              }
+                              setTermEditor((prev) => (prev ? { ...prev, content: nextVal } : prev));
+                            }}
+                            onKeyDown={(e) => {
+                              if ((e.ctrlKey || termCtrlArmed) && e.key.length === 1) {
+                                const k = e.key.toLowerCase();
+                                if (k === 's' || k === 'o' || k === 'x') {
+                                  e.preventDefault();
+                                  handleControlCombo(k);
+                                  return;
+                                }
+                              }
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                if (termCtrlArmed) setTermCtrlArmed(false);
+                                else handleCloseNanoEditor();
+                              }
+                            }}
+                          />
+                          {termEditor.status ? <div className="term-nano-status">{termEditor.status}</div> : null}
+                          <div className="term-nano-bar">
+                            <button type="button" className="term-nano-btn" onClick={handleSaveNanoEditor}>
+                              <b>^S</b> Save
+                            </button>
+                            <button type="button" className="term-nano-btn" onClick={handleSaveNanoEditor}>
+                              <b>^O</b> Write Out
+                            </button>
+                            <button type="button" className="term-nano-btn" onClick={handleCloseNanoEditor}>
+                              <b>^X</b> Exit
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          className="term-screen"
+                          ref={termOutRef}
+                          onClick={() => {
+                            if (termInputMode !== 'keyboard') return;
+                            const sel = window.getSelection()?.toString() || '';
+                            if (!sel) {
+                              termInputRef.current?.focus({ preventScroll: true });
+                              scrollTerminalToBottom();
+                            }
+                          }}
+                        >
+                          {termLines.map((ln, idx) => (
+                            <div key={`${ln.seq}-${idx}`} className={`term-line ${ln.type}`}>
+                              {ln.text || '\u00A0'}
+                            </div>
+                          ))}
+
+                          {(() => {
+                            const safePos = Math.max(0, Math.min(termCursorPos, termInput.length));
+                            const beforeCursor = termInput.slice(0, safePos);
+                            const atCursor = safePos < termInput.length ? termInput[safePos] : '';
+                            const afterCursor = safePos < termInput.length ? termInput.slice(safePos + 1) : '';
+                            return (
+                              <div className={`term-line term-inline-prompt${isTlog ? ' tlog' : ''}`}>
+                                <span className={`term-prompt-inline${isTlog ? ' tlog' : ''}`}>
+                                  {isTlog ? '[tlog] > ' : '$ '}
+                                </span>
+                                <span className="term-typed-text">{beforeCursor}</span>
+                                <span className={`term-cursor${termFocused ? ' blink' : ' idle'}`}>
+                                  {atCursor || '\u00A0'}
+                                </span>
+                                <span className="term-typed-text">{afterCursor}</span>
+                              </div>
+                            );
+                          })()}
+
+                          <input
+                            ref={termInputRef}
+                            className="term-hidden-input"
+                            type="text"
+                            readOnly={termInputMode === 'keys'}
+                            inputMode={termInputMode === 'keyboard' ? 'text' : 'none'}
+                            tabIndex={termInputMode === 'keyboard' ? 0 : -1}
+                            aria-label="Terminal command input"
+                            autoCapitalize="none"
+                            autoComplete="off"
+                            autoCorrect="off"
+                            spellCheck={false}
+                            enterKeyHint="send"
+                            value={termInput}
+                            onFocus={() => {
+                              if (termInputMode !== 'keyboard') {
+                                termInputRef.current?.blur();
+                                return;
+                              }
+                              setTermFocused(true);
+                              scrollTerminalToBottom();
+                            }}
+                            onBlur={() => setTermFocused(false)}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              if (termCtrlArmed && nextVal.length === termInput.length + 1) {
+                                const typed = nextVal.slice(-1).toLowerCase();
+                                if (handleControlCombo(typed)) return;
+                              }
+                              setTermInput(nextVal);
+                              setTermCursorPos(e.target.selectionStart ?? nextVal.length);
+                              scrollTerminalToBottom();
+                            }}
+                            onSelect={(e) => {
+                              const target = e.currentTarget;
+                              setTermCursorPos(target.selectionStart ?? target.value.length);
+                            }}
+                            onKeyUp={(e) => {
+                              const target = e.currentTarget;
+                              setTermCursorPos(target.selectionStart ?? target.value.length);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                setTermCtrlArmed(false);
+                                handleExecTermCommand();
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setTermCtrlArmed(false);
+                              } else if ((e.ctrlKey || termCtrlArmed) && e.key.length === 1) {
+                                const k = e.key.toLowerCase();
+                                const sel = window.getSelection()?.toString() || '';
+                                if (k === 'c' && sel && !termCtrlArmed) return;
+                                if (handleControlCombo(k)) {
+                                  e.preventDefault();
+                                  return;
+                                }
+                                if (termCtrlArmed) setTermCtrlArmed(false);
+                              } else if (e.key === 'Tab') {
+                                e.preventDefault();
+                                handleTabCompleteTerm();
+                              } else if (e.key === 'ArrowUp') {
+                                e.preventDefault();
+                                handleTermArrowKey('up');
+                              } else if (e.key === 'ArrowDown') {
+                                e.preventDefault();
+                                handleTermArrowKey('down');
+                              } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+                                requestAnimationFrame(() => {
+                                  const el = termInputRef.current;
+                                  if (el) setTermCursorPos(el.selectionStart ?? el.value.length);
+                                });
+                              }
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      <div className="term-ctrl-bar">
+                        <button
+                          type="button"
+                          className={`term-key mode${termInputMode === 'keyboard' ? ' kb' : ' keys'}`}
+                          aria-pressed={termInputMode === 'keyboard'}
+                          title={termInputMode === 'keyboard' ? 'Keyboard mode active (tap to switch to Key/Mouse mode)' : 'Key/Mouse mode active (tap to switch to Keyboard mode)'}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setTermInputMode((prev) => {
+                              const next = prev === 'keyboard' ? 'keys' : 'keyboard';
+                              if (next === 'keys') {
+                                termInputRef.current?.blur();
+                                termNanoRef.current?.blur();
+                              }
+                              return next;
+                            });
+                          }}
+                        >
+                          {termInputMode === 'keyboard' ? 'KB' : 'Keys'}
+                        </button>
+                        <button
+                          type="button"
+                          className={`term-key ctrl${termCtrlArmed ? ' armed' : ''}`}
+                          aria-pressed={termCtrlArmed}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setTermCtrlArmed((v) => !v);
+                          }}
+                        >
+                          Ctrl
+                        </button>
+                        <button
+                          type="button"
+                          className="term-key"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            if (termCtrlArmed) {
+                              setTermCtrlArmed(false);
+                            } else if (termEditor) {
+                              handleCloseNanoEditor();
+                            }
+                          }}
+                        >
+                          Esc
+                        </button>
+                        <button
+                          type="button"
+                          className="term-key"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            if (termEditor) {
+                              const el = termNanoRef.current;
+                              if (el) {
+                                const start = el.selectionStart ?? termEditor.content.length;
+                                const end = el.selectionEnd ?? start;
+                                const next = `${termEditor.content.slice(0, start)}  ${termEditor.content.slice(end)}`;
+                                setTermEditor((prev) => (prev ? { ...prev, content: next } : prev));
+                                requestAnimationFrame(() => el.setSelectionRange(start + 2, start + 2));
+                              }
+                            } else {
+                              handleTabCompleteTerm();
+                            }
+                          }}
+                        >
+                          Tab
+                        </button>
+                        <button
+                          type="button"
+                          className="term-key"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => handleTermArrowKey('up')}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="term-key"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => handleTermArrowKey('down')}
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          className="term-key"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => handleTermArrowKey('left')}
+                        >
+                          ←
+                        </button>
+                        <button
+                          type="button"
+                          className="term-key"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => handleTermArrowKey('right')}
+                        >
+                          →
+                        </button>
+                        <button
+                          type="button"
+                          className="term-key enter"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            if (termEditor) handleSaveNanoEditor();
+                            else handleExecTermCommand();
+                          }}
+                        >
+                          Enter
+                        </button>
+                        <button
+                          type="button"
+                          className="term-key clear"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            if (termEditor) handleCloseNanoEditor();
+                            else handleClearTerm();
+                          }}
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()
               )}
             </section>
           ) : null}

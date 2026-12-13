@@ -60,6 +60,21 @@ import {
   getLiveAiActivitySnapshot
 } from './server/ai.ts';
 import {
+  listTerminalHistory,
+  clearTerminalHistory,
+  runTerminalCommandSafe,
+  listTerminalSessions,
+  createTerminalSession,
+  closeTerminalSession,
+  pollTerminalSession,
+  startCommandInSession,
+  interruptTerminalSession,
+  clearTerminalSession,
+  autocompleteTerminalInput,
+  readTerminalFile,
+  writeTerminalFile
+} from './server/terminal.ts';
+import {
   startTelegramBot,
   stopTelegramBot,
   getBotInstance,
@@ -2236,6 +2251,172 @@ async function createServer() {
       res.json({ ok: true, configured: false, config: null });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to clear /ap link configuration' });
+    }
+  });
+
+  // Termux / VS Code-style Multi-Session Admin Terminal (strict admin-only via requirePermission('admins'))
+  app.get('/api/terminal/sessions', requirePermission('admins'), (_req, res) => {
+    try {
+      res.json({ ok: true, sessions: listTerminalSessions() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to list terminal sessions' });
+    }
+  });
+
+  app.post('/api/terminal/sessions', requirePermission('admins'), (req, res) => {
+    try {
+      const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
+      const session = createTerminalSession(name);
+      res.json({ ok: true, session, sessions: listTerminalSessions() });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to create terminal session' });
+    }
+  });
+
+  app.delete('/api/terminal/sessions/:id', requirePermission('admins'), (req, res) => {
+    try {
+      const result = closeTerminalSession(String(req.params.id || ''));
+      res.json({ ok: true, sessions: result.remaining });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to close terminal session' });
+    }
+  });
+
+  app.get('/api/terminal/sessions/:id/poll', requirePermission('admins'), (req, res) => {
+    try {
+      const since = Number(req.query.since) || 0;
+      res.json(pollTerminalSession(String(req.params.id || ''), since));
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to poll terminal session' });
+    }
+  });
+
+  app.post('/api/terminal/sessions/:id/exec', requirePermission('admins'), (req, res) => {
+    try {
+      const rawCommand = String(req.body?.command || '').trim();
+      if (!rawCommand) {
+        res.status(400).json({ error: 'Command is required.' });
+        return;
+      }
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      const result = startCommandInSession(String(req.params.id || ''), rawCommand, {
+        id: String(authAdmin?.adminId || 'admin'),
+        name: String(authAdmin?.name || 'Admin'),
+        source: 'web_terminal'
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Terminal execution failed' });
+    }
+  });
+
+  app.post('/api/terminal/sessions/:id/interrupt', requirePermission('admins'), (req, res) => {
+    try {
+      const rawSig = String(req.body?.signal || 'SIGINT').toUpperCase();
+      const signalType = rawSig === 'SIGTSTP' ? 'SIGTSTP' : rawSig === 'EOF' ? 'EOF' : 'SIGINT';
+      const result = interruptTerminalSession(String(req.params.id || ''), signalType);
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to interrupt terminal session' });
+    }
+  });
+
+  app.post('/api/terminal/sessions/:id/clear', requirePermission('admins'), (req, res) => {
+    try {
+      const session = clearTerminalSession(String(req.params.id || ''));
+      res.json({ ok: true, session });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to clear terminal session' });
+    }
+  });
+
+  app.post('/api/terminal/sessions/:id/complete', requirePermission('admins'), (req, res) => {
+    try {
+      const partial = String(req.body?.input || '');
+      res.json(autocompleteTerminalInput(String(req.params.id || ''), partial));
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Autocomplete failed' });
+    }
+  });
+
+  app.get('/api/terminal/sessions/:id/file', requirePermission('admins'), (req, res) => {
+    try {
+      const filePath = String(req.query.path || '');
+      const result = readTerminalFile(String(req.params.id || ''), filePath);
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to read file' });
+    }
+  });
+
+  app.put('/api/terminal/sessions/:id/file', requirePermission('admins'), (req, res) => {
+    try {
+      const filePath = String(req.body?.path || '');
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      const result = writeTerminalFile(String(req.params.id || ''), filePath, content, {
+        id: String(authAdmin?.adminId || 'admin'),
+        name: String(authAdmin?.name || 'Admin')
+      });
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'Failed to save file' });
+    }
+  });
+
+  // Legacy single-shot endpoints kept for compatibility
+  app.get('/api/terminal/history', requirePermission('admins'), (req, res) => {
+    try {
+      const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 100));
+      const history = listTerminalHistory(limit);
+      res.json({ ok: true, history });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load terminal history' });
+    }
+  });
+
+  app.post('/api/terminal/exec', requirePermission('admins'), async (req, res) => {
+    try {
+      const rawCommand = String(req.body?.command || '').trim();
+      if (!rawCommand) {
+        res.status(400).json({ error: 'Command is required.' });
+        return;
+      }
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      const result = await runTerminalCommandSafe(rawCommand, {
+        id: String(authAdmin?.adminId || 'admin'),
+        name: String(authAdmin?.name || 'Admin'),
+        source: 'web_terminal'
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Terminal execution failed' });
+    }
+  });
+
+  app.post('/api/terminal/clear', requirePermission('admins'), (req, res) => {
+    try {
+      const cleared = clearTerminalHistory();
+      const authAdmin = (req as any).authAdmin as AuthSessionContext;
+      logActivityEvent({
+        actorRole: authAdmin?.isSuper ? 'owner' : 'admin',
+        actorId: authAdmin?.adminId,
+        actorName: authAdmin?.name,
+        actionType: 'terminal_cleared',
+        targetType: 'terminal',
+        details: `Cleared ${cleared} terminal history entry(s) from Web Panel`
+      });
+      res.json({ ok: true, cleared });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to clear terminal history' });
     }
   });
 

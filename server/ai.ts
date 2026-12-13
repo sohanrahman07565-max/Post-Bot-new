@@ -99,6 +99,12 @@ export function describeAiToolAction(toolName?: string): string {
       return 'Reading bot data';
     case 'delete_poll':
       return 'Deleting poll';
+    case 'run_terminal_command':
+    case 'runTerminalCommand':
+      return 'Running terminal command';
+    case 'trigger_bot_command':
+    case 'triggerBotCommand':
+      return 'Executing bot command';
     case 'update_ap_config':
     case 'set_ap_config':
     case 'clear_ap_config':

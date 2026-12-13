@@ -355,3 +355,63 @@ header h1{font-size:12.5px;font-weight:700;white-space:nowrap;padding:6px 12px;b
 .ai-live-step{display:flex;align-items:center;justify-content:center;gap:4px;min-height:30px;padding:0 6px;border-radius:10px;font-size:11.5px;font-weight:600;color:var(--t2);background:var(--in);border:1px solid var(--edge);opacity:.65;transition:opacity 120ms,border-color 120ms,color 120ms}
 .ai-live-step.on{opacity:1;color:var(--t);border-color:var(--a);background:color-mix(in srgb,var(--a) 18%,var(--in))}
 @media (prefers-reduced-motion:reduce){.ai-live-step{transition:none}}
+
+/* ================= Authentic Termux / VS Code Terminal ================= */
+.app.term-locked{height:100dvh;max-height:100dvh;overflow:hidden;display:flex;flex-direction:column}
+.app.term-locked main{flex:1 1 0%;min-height:0;overflow:hidden!important;padding:4px 10px calc(max(14px,env(safe-area-inset-bottom,0px)) + 70px)!important;display:flex;flex-direction:column}
+.app.term-locked #p12{flex:1 1 0%;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.term-window{flex:1 1 0%;min-height:0;display:flex;flex-direction:column;border-radius:14px;overflow:hidden;background:#0b0e14;border:1px solid rgba(148,163,184,.2);color:#d4dce8;font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace}
+.term-topbar{flex:none;display:flex;align-items:center;gap:10px;padding:8px 12px;background:#141923;border-bottom:1px solid rgba(148,163,184,.15);min-height:40px}
+.term-dots{display:flex;align-items:center;gap:6px;flex:none}
+.term-dot-win{width:11px;height:11px;border-radius:50%;display:block}
+.term-dot-win.red{background:#ff5f57}
+.term-dot-win.yellow{background:#febc2e}
+.term-dot-win.green{background:#28c840}
+.term-title-bar{font-size:12.5px;font-weight:700;color:#e2e8f0;letter-spacing:.2px;white-space:nowrap;flex:none}
+.term-mode-pill{font-size:10px;font-weight:700;padding:2px 7px;border-radius:6px;white-space:nowrap;margin-left:auto}
+.term-mode-pill.tlog{background:rgba(56,189,248,.18);color:#38bdf8}
+.term-mode-pill.run{background:rgba(250,204,21,.16);color:#facc15}
+.term-tabs{flex:none;display:flex;align-items:center;gap:4px;padding:5px 8px;background:#0f131c;border-bottom:1px solid rgba(148,163,184,.12);overflow-x:auto;scrollbar-width:none}
+.term-tabs::-webkit-scrollbar{display:none}
+.term-tab{display:inline-flex;align-items:center;gap:6px;min-height:26px;padding:0 9px;border-radius:7px;border:1px solid transparent;background:transparent;color:#94a3b8;font:inherit;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap;touch-action:manipulation}
+.term-tab.on{background:#1b2230;color:#f1f5f9;border-color:rgba(148,163,184,.25)}
+.term-tab-close{display:inline-grid;place-items:center;width:15px;height:15px;border-radius:4px;color:#94a3b8;font-size:12px;line-height:1}
+.term-tab-close:hover{background:rgba(248,113,113,.22);color:#fca5a5}
+.term-tab-add{display:inline-grid;place-items:center;min-width:26px;height:26px;border-radius:7px;border:1px dashed rgba(148,163,184,.28);background:transparent;color:#cbd5e1;font:inherit;font-size:14px;cursor:pointer;flex:none;touch-action:manipulation}
+.term-screen{position:relative;flex:1 1 0%;min-height:0;overflow-y:auto;overflow-x:auto;padding:10px 12px 16px;background:#0b0e14;-webkit-overflow-scrolling:touch;font-size:12px;line-height:1.48;cursor:text}
+.term-line{white-space:pre-wrap;word-break:break-word;min-height:1.15em}
+.term-line.cmd{color:#4ade80;font-weight:700;margin-top:4px}
+.term-line.stdout{color:#e2e8f0}
+.term-line.stderr{color:#f87171}
+.term-line.sys{color:#94a3b8;font-style:italic}
+.term-line.log{color:#7dd3fc}
+.term-inline-prompt{color:#f8fafc;margin-top:3px;min-height:1.45em;white-space:pre-wrap;word-break:break-all}
+.term-prompt-inline{color:#4ade80;font-weight:700}
+.term-prompt-inline.tlog{color:#38bdf8}
+.term-typed-text{color:#f8fafc}
+.term-cursor{display:inline-block;min-width:7px;line-height:1.25;vertical-align:text-bottom;background:#4ade80;color:#052e16;border-radius:1px}
+.term-cursor.blink{animation:termCursorBlink 1s steps(1,end) infinite}
+.term-cursor.idle{background:transparent;color:#f8fafc;outline:1px solid #4ade80;outline-offset:-1px}
+.term-inline-prompt.tlog .term-cursor.blink{background:#38bdf8;color:#082f49}
+.term-inline-prompt.tlog .term-cursor.idle{outline-color:#38bdf8}
+@keyframes termCursorBlink{0%,49%{opacity:1}50%,100%{opacity:0}}
+@media (prefers-reduced-motion:reduce){.term-cursor.blink{animation:none}}
+.term-hidden-input{position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;margin:0;pointer-events:none;font-size:16px}
+.term-ctrl-bar{flex:none;display:flex;align-items:center;gap:4px;padding:6px 6px;background:#111620;border-top:1px solid rgba(148,163,184,.14);overflow-x:auto;scrollbar-width:none}
+.term-ctrl-bar::-webkit-scrollbar{display:none}
+.term-key{flex:1 0 auto;min-width:36px;min-height:34px;padding:0 7px;border-radius:7px;border:1px solid rgba(148,163,184,.24);background:#1b2230;color:#e2e8f0;font:inherit;font-size:11px;font-weight:700;cursor:pointer;touch-action:manipulation;text-align:center;white-space:nowrap}
+.term-key:active{background:#2b364a;transform:translateY(1px)}
+.term-key.ctrl{color:#fde68a;border-color:rgba(250,204,21,.34);background:rgba(120,53,15,.22)}
+.term-key.ctrl.armed{color:#0b0e14;border-color:#4ade80;background:#4ade80;box-shadow:0 0 0 2px rgba(74,222,128,.28)}
+.term-key.mode.kb{color:#7dd3fc;border-color:rgba(56,189,248,.4);background:rgba(12,74,110,.32)}
+.term-key.mode.keys{color:#e9d5ff;border-color:rgba(192,132,252,.4);background:rgba(88,28,135,.32)}
+.term-key.enter{color:#86efac;border-color:rgba(74,222,128,.34);background:rgba(20,83,45,.28)}
+.term-key.clear{color:#cbd5e1}
+.term-nano{flex:1 1 0%;min-height:0;display:flex;flex-direction:column;background:#0b0e14}
+.term-nano-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 10px;background:#e2e8f0;color:#0f172a;font-size:11px;font-weight:700}
+.term-nano-ta{flex:1 1 0%;min-height:0;width:100%;border:0;outline:0;resize:none;background:#0b0e14;color:#f1f5f9;font:inherit;font-size:12px;line-height:1.48;padding:8px 10px;-webkit-overflow-scrolling:touch}
+.term-nano-status{flex:none;text-align:center;padding:3px 8px;font-size:11px;background:#1e293b;color:#fde68a}
+.term-nano-bar{flex:none;display:flex;flex-wrap:wrap;gap:6px;padding:5px 8px;background:#0f172a;border-top:1px solid rgba(148,163,184,.18)}
+.term-nano-btn{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border:1px solid rgba(148,163,184,.25);border-radius:5px;background:#1b2230;color:#e2e8f0;font:inherit;font-size:10.5px;font-weight:700;cursor:pointer;touch-action:manipulation}
+.term-nano-btn b{background:#e2e8f0;color:#0f172a;padding:0 3px;border-radius:2px}
+
