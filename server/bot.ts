@@ -13763,12 +13763,23 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     requireText?: boolean;
   };
   type FeedbackDraft = {
-    step: 'await_text' | 'menu' | 'await_btn_label' | 'await_btn_color' | 'await_btn_reqtext' | 'delete_btn' | 'toggle_text';
+    step:
+      | 'await_text'
+      | 'menu'
+      | 'await_btn_label'
+      | 'await_btn_color'
+      | 'await_btn_reqtext'
+      | 'delete_btn'
+      | 'toggle_text'
+      | 'edit_btn_menu'
+      | 'edit_btn'
+      | 'await_edit_btn_label';
     promptText: string;
     buttons: FeedbackButton[];
     perRow: 1 | 2 | 3;
     pendingBtnLabel?: string;
     pendingBtnStyle?: FeedbackButton['style'];
+    editingBtnIndex?: number;
     panelChatId?: number;
     panelMessageId?: number | null;
   };
@@ -13829,31 +13840,35 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const controls: any[][] = [
       [
-        { text: '➕ Add Button', callback_data: 'fb:add_btn' },
-        { text: '✏️ Edit Text', callback_data: 'fb:edit_text' }
+        makeTemplateButton('inl_fb_add_btn', { callback_data: 'fb:add_btn' }),
+        makeTemplateButton('inl_fb_edit_btn', { callback_data: 'fb:edit_btn_menu' })
       ],
       [
-        { text: `↔️ Row: ${fd.perRow}/row`, callback_data: 'fb:toggle_row' },
-        { text: '💬 Toggle Text', callback_data: 'fb:toggle_text_menu' }
+        makeTemplateButton('inl_fb_edit_text', { callback_data: 'fb:edit_text' }),
+        { text: `↔️ Row: ${fd.perRow}/row`, callback_data: 'fb:toggle_row' }
       ],
       [
-        { text: '🗑 Remove Button', callback_data: 'fb:del_btn_menu' }
+        { text: '💬 Toggle Text', callback_data: 'fb:toggle_text_menu' },
+        makeTemplateButton('inl_fb_rm_btn', { callback_data: 'fb:del_btn_menu' })
       ],
       [
-        { text: '🧪 Test Me', callback_data: 'fb:test_me', style: 'primary' },
-        { text: '🚀 Send All', callback_data: 'fb:broadcast', style: 'success' }
+        makeTemplateButton('inl_fb_test_me', { callback_data: 'fb:test_me' }),
+        makeTemplateButton('inl_fb_send_all', { callback_data: 'fb:broadcast' })
       ],
       [
-        { text: '❌ Cancel', callback_data: 'fb:cancel', style: 'danger' }
+        makeTemplateButton('inl_fb_cancel', { callback_data: 'fb:cancel' })
       ]
     ];
 
-    const text = previewLines.join('\n');
-    const markup = { reply_markup: { inline_keyboard: controls } };
+    const rendered = renderBotText(previewLines.join('\n'));
+    const markup: any = {
+      reply_markup: { inline_keyboard: controls },
+      entities: rendered.entities.length ? rendered.entities : undefined
+    };
     if (fd.panelMessageId && Number(fd.panelChatId) === Number(chatId)) {
       try {
         await sendWithStyleFallback(
-          (o) => ctx.telegram.editMessageText(chatId, fd.panelMessageId, undefined, text, o),
+          (o) => ctx.telegram.editMessageText(chatId, fd.panelMessageId, undefined, rendered.text, o),
           markup
         );
         return;
@@ -13862,7 +13877,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
     }
     const sent: any = await sendWithStyleFallback(
-      (o) => ctx.telegram.sendMessage(chatId, text, o),
+      (o) => ctx.telegram.sendMessage(chatId, rendered.text, o),
       markup
     );
     if (sent?.message_id) {
@@ -13967,18 +13982,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     chatId: number,
     messageId: number | null,
     isMedia: boolean,
-    thankText: string
+    rawText: string
   ) => {
     if (!messageId) return;
+    const rendered = renderBotText(rawText);
     if (isMedia) {
       await ctx.telegram
-        .editMessageCaption(chatId, messageId, undefined, thankText, {
+        .editMessageCaption(chatId, messageId, undefined, rendered.text, {
+          caption_entities: rendered.entities.length ? rendered.entities : undefined,
           reply_markup: { inline_keyboard: [] }
         })
         .catch(() => {});
     } else {
       await ctx.telegram
-        .editMessageText(chatId, messageId, undefined, thankText, {
+        .editMessageText(chatId, messageId, undefined, rendered.text, {
+          entities: rendered.entities.length ? rendered.entities : undefined,
           reply_markup: { inline_keyboard: [] }
         })
         .catch(() => {});
@@ -14021,14 +14039,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const chosenBtn = buttons[btnIndex];
       const buttonLabel = chosenBtn ? chosenBtn.label : `Option ${btnIndex + 1}`;
 
-      // Optional per-button text-input flow (never hardcoded to a specific button name)
+      // Optional per-button text-input flow: edit the bot's message IMMEDIATELY on tap
       if (chosenBtn?.requireText) {
         await ctx.answerCbQuery().catch(() => {});
-        const promptSent: any = await ctx.telegram
-          .sendMessage(chatId, tpl.promptText, {
-            reply_parameters: messageId ? { message_id: messageId } : undefined
-          })
-          .catch(() => ctx.telegram.sendMessage(chatId, tpl.promptText).catch(() => null));
+        await finalizeFeedbackMessage(ctx, chatId, messageId, isMedia, tpl.promptText);
         feedbackTextWaiters.set(Number(userId), {
           campaignId,
           btnIndex,
@@ -14036,7 +14050,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           chatId,
           messageId,
           isMedia,
-          promptMessageId: promptSent?.message_id ? Number(promptSent.message_id) : null
+          promptMessageId: null
         });
         return;
       }
@@ -14222,6 +14236,100 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
     }
 
+    if (data === 'fb:edit_btn_menu') {
+      if (!fd.buttons.length) {
+        return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+      }
+      fd.step = 'edit_btn_menu';
+      feedbackDrafts.set(userId, fd);
+      const rows = fd.buttons.map((b, idx) => [
+        {
+          text: `✏️ ${b.label}${b.requireText ? ' [Text]' : ''}`,
+          callback_data: `fb:eb:${idx}`
+        }
+      ]);
+      rows.push([{ text: '🔙 Back', callback_data: 'fb:menu' }]);
+      return ctx.telegram
+        .editMessageText(chatId, fd.panelMessageId!, undefined, 'Select a button to edit:', {
+          reply_markup: { inline_keyboard: rows }
+        })
+        .catch(() => {});
+    }
+
+    const renderSingleBtnEditor = async (idx: number) => {
+      const btn = fd.buttons[idx];
+      if (!btn) return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+      fd.step = 'edit_btn';
+      fd.editingBtnIndex = idx;
+      feedbackDrafts.set(userId, fd);
+      const txt = `✏️ Edit Button #${idx + 1}\n\nLabel: ${btn.label}\nColor: ${btn.style}\nText Input: ${btn.requireText ? 'ON' : 'OFF'}`;
+      const rows = [
+        [
+          { text: '✏️ Edit Label', callback_data: `fb:eb_label:${idx}` },
+          { text: `💬 Text: ${btn.requireText ? 'ON' : 'OFF'}`, callback_data: `fb:eb_reqtext:${idx}` }
+        ],
+        [
+          { text: '🔵 Primary', callback_data: `fb:eb_color:${idx}:primary`, style: 'primary' },
+          { text: '🔴 Danger', callback_data: `fb:eb_color:${idx}:danger`, style: 'danger' }
+        ],
+        [
+          { text: '🟢 Success', callback_data: `fb:eb_color:${idx}:success`, style: 'success' },
+          { text: '⚪ Default', callback_data: `fb:eb_color:${idx}:default` }
+        ],
+        [
+          { text: '🗑 Delete', callback_data: `fb:del_btn:${idx}`, style: 'danger' },
+          { text: '🔙 Back', callback_data: 'fb:edit_btn_menu' }
+        ]
+      ];
+      return sendWithStyleFallback(
+        (o) => ctx.telegram.editMessageText(chatId, fd.panelMessageId!, undefined, txt, o),
+        { reply_markup: { inline_keyboard: rows } }
+      ).catch(() => {});
+    };
+
+    if (/^fb:eb:\d+$/.test(data)) {
+      const idx = Number(data.replace('fb:eb:', ''));
+      return renderSingleBtnEditor(idx);
+    }
+
+    if (/^fb:eb_label:\d+$/.test(data)) {
+      const idx = Number(data.replace('fb:eb_label:', ''));
+      if (Number.isInteger(idx) && idx >= 0 && idx < fd.buttons.length) {
+        fd.editingBtnIndex = idx;
+        fd.step = 'await_edit_btn_label';
+        feedbackDrafts.set(userId, fd);
+        return ctx.telegram
+          .editMessageText(
+            chatId,
+            fd.panelMessageId!,
+            undefined,
+            `✏️ Send new label (emoji optional) for "${fd.buttons[idx].label}":`,
+            { reply_markup: { inline_keyboard: [[{ text: '🔙 Back', callback_data: `fb:eb:${idx}` }]] } }
+          )
+          .catch(() => {});
+      }
+    }
+
+    if (/^fb:eb_reqtext:\d+$/.test(data)) {
+      const idx = Number(data.replace('fb:eb_reqtext:', ''));
+      if (Number.isInteger(idx) && idx >= 0 && idx < fd.buttons.length) {
+        fd.buttons[idx].requireText = !fd.buttons[idx].requireText;
+        feedbackDrafts.set(userId, fd);
+        return renderSingleBtnEditor(idx);
+      }
+    }
+
+    if (/^fb:eb_color:\d+:/.test(data)) {
+      const parts = data.split(':');
+      const idx = Number(parts[2]);
+      const chosen = parts[3] as FeedbackButton['style'];
+      if (Number.isInteger(idx) && idx >= 0 && idx < fd.buttons.length && ['primary', 'danger', 'success', 'default'].includes(chosen)) {
+        fd.buttons[idx].style = chosen;
+        feedbackDrafts.set(userId, fd);
+        return renderSingleBtnEditor(idx);
+      }
+    }
+
     if (data === 'fb:test_me') {
       if (!fd.promptText.trim()) {
         return ctx.reply('⚠️ Please write a feedback message first.').catch(() => {});
@@ -14241,10 +14349,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       ).run(testCampaignId, Number(userId), promptCopy, JSON.stringify(buttonsCopy), perRowCopy);
 
       const testMarkup = buildFeedbackButtonsMarkup(buttonsCopy, perRowCopy, testCampaignId);
+      const renderedTest = renderBotText(promptCopy);
       try {
         await sendWithStyleFallback(
-          (o) => ctx.telegram.sendMessage(chatId, promptCopy, o),
-          { reply_markup: testMarkup }
+          (o) => ctx.telegram.sendMessage(chatId, renderedTest.text, o),
+          {
+            entities: renderedTest.entities.length ? renderedTest.entities : undefined,
+            reply_markup: testMarkup
+          }
         );
       } catch (err: any) {
         return ctx.reply(`❌ Could not send test message: ${String(err?.description || err?.message || 'Error')}`).catch(() => {});
@@ -14278,14 +14390,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         .prepare(`SELECT user_id FROM bot_users WHERE banned = 0`)
         .all() as Array<{ user_id: number }>;
       const markup = buildFeedbackButtonsMarkup(buttonsCopy, perRowCopy, campaignId);
+      const renderedBroadcast = renderBotText(promptCopy);
       let sentCount = 0;
       let failedCount = 0;
 
       for (const u of users) {
         try {
           await sendWithStyleFallback(
-            (o) => ctx.telegram.sendMessage(u.user_id, promptCopy, o),
-            { reply_markup: markup }
+            (o) => ctx.telegram.sendMessage(u.user_id, renderedBroadcast.text, o),
+            {
+              entities: renderedBroadcast.entities.length ? renderedBroadcast.entities : undefined,
+              reply_markup: markup
+            }
           );
           sentCount += 1;
         } catch {
@@ -14347,12 +14463,26 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (pendingComment.promptMessageId) {
         deleteMsgBackground(ctx, pendingComment.chatId, pendingComment.promptMessageId);
       }
-      return ctx.reply(tpl.thankYouText).catch(() => {});
+      // Immediately delete the user's submitted feedback text message so chat stays clean
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return;
     }
 
     // 2. Admin /feed builder text input
     const fd = feedbackDrafts.get(userId);
     if (!fd || !isAuthorizedAdmin(userId)) return next();
+
+    if (fd.step === 'await_edit_btn_label' && typeof fd.editingBtnIndex === 'number') {
+      const idx = fd.editingBtnIndex;
+      if (idx >= 0 && idx < fd.buttons.length) {
+        fd.buttons[idx].label = text.slice(0, 60);
+      }
+      fd.step = 'menu';
+      fd.editingBtnIndex = undefined;
+      feedbackDrafts.set(userId, fd);
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+    }
 
     if (fd.step === 'await_text') {
       fd.promptText = text;
