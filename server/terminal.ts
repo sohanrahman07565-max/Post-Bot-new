@@ -48,11 +48,17 @@ export interface TerminalExecResult {
   sessionId: string;
   command: string;
   output: string;
+  stdout: string;
+  stderr: string;
+  cwd: string;
   exitCode: number;
   durationMs: number;
   source: 'web_terminal' | 'ai_agent';
   mode: 'idle' | 'running' | 'tlog';
   cleared?: boolean;
+  stillRunning?: boolean;
+  timedOut?: boolean;
+  pid?: number | null;
 }
 
 interface InternalServerLogEntry {
@@ -74,6 +80,8 @@ interface InternalTerminalSession {
   cmdHistory: string[];
   tlogTimer: NodeJS.Timeout | null;
   tlogLastSeq: number;
+  lastExitCode?: number;
+  flushPartial?: () => void;
   createdAt: string;
   updatedAt: string;
 }
@@ -209,6 +217,8 @@ export function redactSecrets(raw: string): string {
       text = text.split(v).join('[REDACTED]');
     }
   }
+  // Mask any Telegram bot token pattern (including user bot tokens in error messages / logs)
+  text = text.replace(/\b\d{6,12}:[A-Za-z0-9_-]{25,}\b/g, '[REDACTED_BOT_TOKEN]');
   return text;
 }
 
@@ -542,16 +552,16 @@ function resolveSafeEditorPath(sessionId: string, rawPath: string): { ok: boolea
   }
   const expanded = input === '~' ? TERM_HOME : input.replace(/^~(?=\/|$)/, TERM_HOME);
   const resolved = path.resolve(session.cwd, expanded);
-  const base = path.basename(resolved);
-  if (/^\.env(?:\.(?!example\b)[A-Za-z0-9_-]+)?$/i.test(base)) {
-    return { ok: false, error: 'Access denied: secret .env files cannot be opened in the terminal editor.' };
-  }
-  if (isCoreBotPath(resolved)) {
-    return { ok: false, error: 'Protected: core bot source files cannot be edited via nano.' };
-  }
   const homePrefix = TERM_HOME.endsWith(path.sep) ? TERM_HOME : TERM_HOME + path.sep;
   const inHome = resolved === TERM_HOME || resolved.startsWith(homePrefix);
   const inTmp = resolved === '/tmp' || resolved.startsWith('/tmp/');
+  if (isCoreBotPath(resolved) && !inHome && !inTmp) {
+    const base = path.basename(resolved);
+    if (/^\.env(?:\.(?!example\b)[A-Za-z0-9_-]+)?$/i.test(base)) {
+      return { ok: false, error: 'Access denied: the main bot\'s .env file is protected. Work inside your HOME (~) project folder.' };
+    }
+    return { ok: false, error: 'Protected: core bot source files cannot be edited via nano.' };
+  }
   if (!inHome && !inTmp) {
     return { ok: false, error: 'Access denied: edit files inside your HOME (~) directory.' };
   }
@@ -1041,11 +1051,19 @@ function runBuiltinCli(
   return { handled: false };
 }
 
-function triesToReadSecretEnv(rawCmd: string): boolean {
+function triesToReadSecretEnv(rawCmd: string, cwd: string): boolean {
   const s = String(rawCmd || '');
-  // Block direct attempts to dump .env / .env.local / .env.production (allow .env.example)
-  return /(?:^|\s|\/)\.env(?:\.(?!example\b)[A-Za-z0-9_-]+)?(?:\s|$|;|&&|\|\|)/i.test(s) &&
+  const mentionsEnv = /(?:^|\s|\/)\.env(?:\.(?!example\b)[A-Za-z0-9_-]+)?(?:\s|$|;|&&|\|\|)/i.test(s) &&
     /\b(?:cat|head|tail|less|more|grep|awk|sed|bat|nl|od|xxd|strings|printenv)\b/i.test(s);
+  if (!mentionsEnv) return false;
+  // Allow reading/editing project .env files inside the user's HOME (~) or /tmp workspace
+  const homePrefix = TERM_HOME.endsWith(path.sep) ? TERM_HOME : TERM_HOME + path.sep;
+  const inHomeOrTmp = cwd === TERM_HOME || cwd.startsWith(homePrefix) || cwd === '/tmp' || cwd.startsWith('/tmp/');
+  if (inHomeOrTmp && !s.includes(WORKSPACE_ROOT) && !/(?:^|\s)\.\.\/\.\./.test(s)) {
+    return false;
+  }
+  // Block dumping the main bot's root .env file
+  return true;
 }
 
 function triesToModifyCoreBotFiles(rawCmd: string, cwd: string): boolean {
@@ -1168,8 +1186,8 @@ export function startCommandInSession(
     if (session.cmdHistory.length > MAX_CMD_HISTORY) session.cmdHistory.shift();
   }
 
-  // Print prompt + command
-  appendLine(session, 'cmd', `${formatShortCwd(session.cwd)} $ ${cmd}`);
+  // Print prompt + command (redact secrets such as BOT_TOKEN=...)
+  appendLine(session, 'cmd', `${formatShortCwd(session.cwd)} $ ${redactSecrets(cmd)}`);
 
   const parts = cmd.split(/\s+/);
   const cmdLower = parts[0].toLowerCase();
@@ -1189,11 +1207,17 @@ export function startCommandInSession(
   if (cmdLower === 'cd') {
     const target = args[0] || '~';
     const expanded = target === '~' ? TERM_HOME : target.replace(/^~(?=\/|$)/, TERM_HOME);
-    const resolved = path.resolve(session.cwd, expanded);
+    let resolved = path.resolve(session.cwd, expanded);
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-      const msg = `cd: no such directory: ${target}`;
-      appendLine(session, 'stderr', msg);
-      return { ok: false, session: toSummary(session), immediateOutput: msg, exitCode: 1 };
+      // Prevent path-doubling errors like `cd users/123/proj` when already inside `~/users/123/...`
+      const fromHome = path.resolve(TERM_HOME, expanded.replace(/^\/+/, ''));
+      if (fs.existsSync(fromHome) && fs.statSync(fromHome).isDirectory()) {
+        resolved = fromHome;
+      } else {
+        const msg = `cd: no such directory: ${target}`;
+        appendLine(session, 'stderr', msg);
+        return { ok: false, session: toSummary(session), immediateOutput: msg, exitCode: 1 };
+      }
     }
     session.cwd = resolved;
     return { ok: true, session: toSummary(session), exitCode: 0 };
@@ -1300,15 +1324,22 @@ export function startCommandInSession(
   }
 
   // Built-in inline GNU nano editor (since container does not ship curses nano)
-  if (cmdLower === 'nano') {
-    const targetFile = args.filter((a) => !a.startsWith('-')).join(' ').trim();
+  // Also gracefully handle missing-space typos like `nano.env` -> `nano .env`
+  const nanoTypoMatch = cmd.match(/^nano(\.[A-Za-z0-9._-]+)(?:\s+(.*))?$/i);
+  if (cmdLower === 'nano' || nanoTypoMatch) {
+    let targetFile = nanoTypoMatch
+      ? nanoTypoMatch[1]
+      : args.filter((a) => !a.startsWith('-')).join(' ').trim();
+    if (nanoTypoMatch) {
+      appendLine(session, 'sys', `[nano] Interpreted "${parts[0]}" as "nano ${targetFile}"`);
+    }
     if (!targetFile) {
       const msg = 'Usage: nano <filename>  (Ctrl+S/O save, Ctrl+X or Esc exit)';
       appendLine(session, 'sys', msg);
       return { ok: false, session: toSummary(session), immediateOutput: msg, exitCode: 1 };
     }
     if (actor.source === 'ai_agent') {
-      const msg = 'nano is an interactive editor for the web terminal. Use shell commands (cat/node/python) for automated edits.';
+      const msg = 'nano is an interactive editor for the web terminal. Use shell commands (cat/node/python) or manage_project_file for automated edits.';
       appendLine(session, 'sys', msg);
       return { ok: false, session: toSummary(session), immediateOutput: msg, exitCode: 1 };
     }
@@ -1383,9 +1414,9 @@ export function startCommandInSession(
     return { ok: code === 0, session: toSummary(session), immediateOutput: out, exitCode: code };
   }
 
-  // Protect raw .env secrets from direct printing
-  if (triesToReadSecretEnv(cmd)) {
-    const msg = 'Access denied: .env secret files are protected. Use "env" to inspect configured variable status safely.';
+  // Protect the main bot's root .env secrets from direct printing (project .env inside ~/ is allowed)
+  if (triesToReadSecretEnv(cmd, session.cwd)) {
+    const msg = 'Access denied: the main bot\'s .env file is protected. Work inside your HOME (~) project folder or use "env" to inspect configured variable status safely.';
     appendLine(session, 'stderr', msg);
     return { ok: false, session: toSummary(session), immediateOutput: msg, exitCode: 126 };
   }
@@ -1398,6 +1429,38 @@ export function startCommandInSession(
   }
 
   return runShellCommand(session, cmd, cmd, actor);
+}
+
+function findNestedPackageJsonDir(startDir: string, maxDepth = 3): string | null {
+  try {
+    if (fs.existsSync(path.join(startDir, 'package.json'))) return startDir;
+  } catch {
+    return null;
+  }
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: startDir, depth: 0 }];
+  while (queue.length > 0) {
+    const { dir, depth } = queue.shift()!;
+    if (depth >= maxDepth) continue;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === '__pycache__' || ent.name === '.uploads') {
+        continue;
+      }
+      const next = path.join(dir, ent.name);
+      if (isCoreBotPath(next)) continue;
+      if (fs.existsSync(path.join(next, 'package.json'))) {
+        return next;
+      }
+      queue.push({ dir: next, depth: depth + 1 });
+    }
+  }
+  return null;
 }
 
 function runShellCommand(
@@ -1418,6 +1481,21 @@ function runShellCommand(
   const captured: string[] = [];
   session.mode = 'running';
   const cmd = displayCmd;
+
+  // Smart project root resolution for npm install / start / run (including chained commands like `export X=1 && npm install && npm start`)
+  let effectiveCwd = session.cwd;
+  if (
+    /\bnpm\s+(install|i|ci|start|run)\b/i.test(execCmd) &&
+    !/\bcd\s+/.test(execCmd) &&
+    !fs.existsSync(path.join(effectiveCwd, 'package.json'))
+  ) {
+    const found = findNestedPackageJsonDir(effectiveCwd, 3);
+    if (found && !isCoreBotPath(found)) {
+      effectiveCwd = found;
+      session.cwd = found;
+      appendLine(session, 'sys', `[auto] Located package.json in ${formatShortCwd(found)}`);
+    }
+  }
 
   const basePath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
   const mergedPath = process.env.PATH
@@ -1442,7 +1520,7 @@ function runShellCommand(
     '*) echo "pkg subcommands: update, upgrade, install <pkg>, search <query>, list-installed" ;; ' +
     'esac; }; ';
   const child = spawn('/bin/bash', ['-c', `${shimPrefix}${execCmd}`], {
-    cwd: session.cwd,
+    cwd: effectiveCwd,
     detached: true,
     env: {
       ...process.env,
@@ -1458,6 +1536,7 @@ function runShellCommand(
 
   session.child = child;
   session.pid = child.pid || null;
+  session.lastExitCode = undefined;
 
   let stdoutBuf = '';
   let stderrBuf = '';
@@ -1475,6 +1554,21 @@ function runShellCommand(
     }
   };
 
+  session.flushPartial = () => {
+    if (stdoutBuf) {
+      const safe = redactSecrets(stdoutBuf);
+      appendLine(session, 'stdout', safe);
+      if (captured.length < 300) captured.push(safe);
+      stdoutBuf = '';
+    }
+    if (stderrBuf) {
+      const safe = redactSecrets(stderrBuf);
+      appendLine(session, 'stderr', safe);
+      if (captured.length < 300) captured.push(safe);
+      stderrBuf = '';
+    }
+  };
+
   child.stdout?.on('data', (d: Buffer) => flushLines('stdout', d, true));
   child.stderr?.on('data', (d: Buffer) => flushLines('stderr', d, false));
 
@@ -1484,6 +1578,8 @@ function runShellCommand(
       session.child = null;
       session.pid = null;
       session.mode = 'idle';
+      session.lastExitCode = 1;
+      session.flushPartial = undefined;
     }
   });
 
@@ -1510,6 +1606,8 @@ function runShellCommand(
       session.child = null;
       session.pid = null;
       session.mode = 'idle';
+      session.lastExitCode = exitCode;
+      session.flushPartial = undefined;
     }
 
     const durationMs = Date.now() - startedAt;
@@ -1552,6 +1650,9 @@ export async function runTerminalCommandSafe(
       sessionId: session.id,
       command: cmd,
       output: 'Empty command.',
+      stdout: '',
+      stderr: 'Empty command.',
+      cwd: formatShortCwd(session.cwd),
       exitCode: 1,
       durationMs: 0,
       source: actor.source,
@@ -1561,12 +1662,15 @@ export async function runTerminalCommandSafe(
 
   // If AI invokes `tlog`, return a snapshot of recent live server logs instead of hanging forever
   if (actor.source === 'ai_agent' && cmd.toLowerCase().split(/\s+/)[0] === 'tlog') {
-    const out = getRecentServerLogs(50).join('\n');
+    const out = getRecentServerLogs(50).join('\n') || '(no recent server logs)';
     return {
       ok: true,
       sessionId: session.id,
       command: cmd,
       output: out,
+      stdout: out,
+      stderr: '',
+      cwd: formatShortCwd(session.cwd),
       exitCode: 0,
       durationMs: Date.now() - startedAt,
       source: actor.source,
@@ -1580,12 +1684,17 @@ export async function runTerminalCommandSafe(
 
   const startSeq = session.nextSeq;
   const started = startCommandInSession(session.id, cmd, actor);
+  const cwdAfter = formatShortCwd(session.cwd);
+
   if (started.cleared) {
     return {
       ok: true,
       sessionId: session.id,
       command: cmd,
-      output: '',
+      output: '(terminal cleared)',
+      stdout: '',
+      stderr: '',
+      cwd: cwdAfter,
       exitCode: 0,
       durationMs: Date.now() - startedAt,
       source: actor.source,
@@ -1595,29 +1704,63 @@ export async function runTerminalCommandSafe(
   }
 
   if (started.immediateOutput !== undefined || started.session.mode !== 'running') {
-    const safeOut = redactSecrets(started.immediateOutput || '').slice(0, MAX_AI_OUTPUT_CHARS);
+    const exitCode = Number(started.exitCode ?? (started.ok ? 0 : 1));
+    const safeRaw = redactSecrets(started.immediateOutput || '').slice(0, MAX_AI_OUTPUT_CHARS);
+    const stdout = started.ok ? safeRaw : '';
+    const stderr = started.ok ? '' : safeRaw;
+    const output = safeRaw || (started.ok ? '(completed with no output)' : `(command failed with exit code ${exitCode})`);
     if (actor.source === 'ai_agent') {
-      const logPreview = (safeOut || '(completed with no output)').slice(0, 1200);
       pushServerLog(started.ok ? 'info' : 'warn', [
-        `[AI <- Terminal ${session.id}] (exit=${Number(started.exitCode || 0)})\n${logPreview}`
+        `[AI <- Terminal ${session.id}] (exit=${exitCode}, cwd=${cwdAfter})\n${output.slice(0, 1200)}`
       ]);
     }
     return {
       ok: started.ok,
       sessionId: session.id,
       command: cmd,
-      output: safeOut,
-      exitCode: Number(started.exitCode || 0),
+      output,
+      stdout,
+      stderr,
+      cwd: cwdAfter,
+      exitCode,
       durationMs: Date.now() - startedAt,
       source: actor.source,
       mode: started.session.mode
     };
   }
 
-  // Wait up to AI_EXEC_TIMEOUT_MS for process to finish
+  // Detect commands whose final stage is a long-running bot/server (e.g. `export BOT_TOKEN=... && npm install && npm start`)
+  const segments = cmd.split(/&&|;|\|\|/).map((s) => s.trim()).filter(Boolean);
+  const tailSeg = (segments[segments.length - 1] || cmd).toLowerCase();
+  const isLongRunningTail = /\b(npm\s+start|yarn\s+start|pnpm\s+start|npm\s+run\s+(start|dev|bot|serve)|node\s+\S+|python3?\s+\S+|uvicorn\b|gunicorn\b|flask\s+run)\b/i.test(tailSeg);
+  const isInstallChain = /\b(npm|yarn|pnpm|pip|pip3|pkg|apt|apt-get)\s+(install|i|add|update|upgrade)\b/i.test(cmd);
+  const maxWaitMs = isInstallChain ? Math.max(AI_EXEC_TIMEOUT_MS, 45000) : AI_EXEC_TIMEOUT_MS;
+
+  // Wait for command completion, or detach cleanly once a long-running bot/server finishes starting up
+  let lastSeenSeq = startSeq;
+  let lastOutputAt = Date.now();
   await new Promise<void>((resolve) => {
     const check = setInterval(() => {
       if (session.mode !== 'running') {
+        clearInterval(check);
+        clearTimeout(timer);
+        resolve();
+        return;
+      }
+      if (session.nextSeq > lastSeenSeq) {
+        lastSeenSeq = session.nextSeq;
+        lastOutputAt = Date.now();
+      }
+      const elapsed = Date.now() - startedAt;
+      const idleFor = Date.now() - lastOutputAt;
+      // For AI-run long-running processes, detach promptly once startup output settles
+      if (
+        actor.source === 'ai_agent' &&
+        isLongRunningTail &&
+        elapsed >= (isInstallChain ? 8000 : 4000) &&
+        lastSeenSeq > startSeq &&
+        idleFor >= 2500
+      ) {
         clearInterval(check);
         clearTimeout(timer);
         resolve();
@@ -1626,32 +1769,93 @@ export async function runTerminalCommandSafe(
     const timer = setTimeout(() => {
       clearInterval(check);
       resolve();
-    }, AI_EXEC_TIMEOUT_MS);
+    }, maxWaitMs);
   });
 
-  const collected = session.lines
-    .filter((l) => l.seq > startSeq && l.type !== 'cmd')
-    .map((l) => l.text)
-    .join('\n');
+  // Flush any partial stdout/stderr lines lacking a trailing newline
+  try {
+    session.flushPartial?.();
+  } catch {
+    // Ignore
+  }
+
+  const newLines = session.lines.filter((l) => l.seq > startSeq && l.type !== 'cmd');
+  const stdoutText = redactSecrets(
+    newLines.filter((l) => l.type === 'stdout' || l.type === 'sys' || l.type === 'log').map((l) => l.text).join('\n')
+  ).slice(0, MAX_AI_OUTPUT_CHARS);
+  const stderrText = redactSecrets(
+    newLines.filter((l) => l.type === 'stderr').map((l) => l.text).join('\n')
+  ).slice(0, MAX_AI_OUTPUT_CHARS);
+  const combinedText = redactSecrets(newLines.map((l) => l.text).join('\n')).slice(0, MAX_AI_OUTPUT_CHARS);
 
   const stillRunning = session.mode === 'running';
-  const finalOut = stillRunning
-    ? `${collected}\n[still running in background in session ${session.id}, pid=${session.pid || '?'}]`
-    : collected || '(completed with no output)';
-  const safeFinal = redactSecrets(finalOut).slice(0, MAX_AI_OUTPUT_CHARS);
+  const activePid = session.pid;
+  const finalCwd = formatShortCwd(session.cwd);
+
+  if (stillRunning) {
+    // Detach long-running child so it stays alive even after the AI turn ends
+    if (actor.source === 'ai_agent') {
+      try {
+        session.child?.unref();
+      } catch {
+        // Ignore
+      }
+      if (isLongRunningTail) {
+        // Release session lock so subsequent AI commands do not hit "Session busy"
+        session.child = null;
+        session.pid = null;
+        session.mode = 'idle';
+        session.flushPartial = undefined;
+      }
+    }
+    const statusNote = isLongRunningTail
+      ? `[running in background, pid=${activePid || '?'} — detached cleanly so session ${session.id} is ready for next command]`
+      : `[still running after ${Math.round((Date.now() - startedAt) / 1000)}s in session ${session.id}, pid=${activePid || '?'}]`;
+    const finalOut = redactSecrets(combinedText ? `${combinedText}\n${statusNote}` : statusNote).slice(0, MAX_AI_OUTPUT_CHARS);
+
+    if (actor.source === 'ai_agent') {
+      pushServerLog('info', [
+        `[AI <- Terminal ${session.id}] (exit=0, detached=${isLongRunningTail}, pid=${activePid || '?'}, cwd=${finalCwd})\n${finalOut.slice(0, 1200)}`
+      ]);
+    }
+
+    return {
+      ok: true,
+      sessionId: session.id,
+      command: cmd,
+      output: finalOut,
+      stdout: stdoutText || statusNote,
+      stderr: stderrText,
+      cwd: finalCwd,
+      exitCode: 0,
+      durationMs: Date.now() - startedAt,
+      source: actor.source,
+      mode: session.mode,
+      stillRunning: true,
+      timedOut: !isLongRunningTail,
+      pid: activePid
+    };
+  }
+
+  const exitCode = Number(session.lastExitCode ?? 0);
+  const ok = exitCode === 0;
+  const finalOut = combinedText || (ok ? '(completed with no output)' : `(command failed with exit code ${exitCode})`);
 
   if (actor.source === 'ai_agent') {
-    pushServerLog('info', [
-      `[AI <- Terminal ${session.id}] (exit=0)\n${safeFinal.slice(0, 1200)}`
+    pushServerLog(ok ? 'info' : 'warn', [
+      `[AI <- Terminal ${session.id}] (exit=${exitCode}, cwd=${finalCwd})\n${finalOut.slice(0, 1200)}`
     ]);
   }
 
   return {
-    ok: true,
+    ok,
     sessionId: session.id,
     command: cmd,
-    output: safeFinal,
-    exitCode: 0,
+    output: finalOut,
+    stdout: stdoutText,
+    stderr: stderrText,
+    cwd: finalCwd,
+    exitCode,
     durationMs: Date.now() - startedAt,
     source: actor.source,
     mode: session.mode
@@ -1757,9 +1961,6 @@ export function manageIsolatedProjectFile(opts: {
   const target = path.resolve(baseDir, rawFile);
   if (target !== baseDir && !target.startsWith(baseDir + path.sep)) {
     return { ok: false, error: 'Access denied: file path must stay inside the isolated project folder.' };
-  }
-  if (/^\.env(?:\.(?!example\b)[A-Za-z0-9_-]+)?$/i.test(path.basename(target))) {
-    return { ok: false, error: 'Access denied: secret .env files cannot be read or dumped directly.' };
   }
   if (isCoreBotPath(target)) {
     return { ok: false, error: 'Protected: main bot core source files cannot be edited.' };
@@ -1946,6 +2147,13 @@ export async function manageUserBotProcess(opts: {
     return { ok: false, error: 'Protected: command cannot modify main bot core source files.' };
   }
 
+  if (/\bnpm\s+(install|i|ci|start|run)\b/i.test(runCmd) && !fs.existsSync(path.join(targetCwd, 'package.json'))) {
+    const nested = findNestedPackageJsonDir(targetCwd, 3);
+    if (nested) {
+      targetCwd = nested;
+    }
+  }
+
   if (existing) {
     await stopManagedBotInternal(existing);
   }
@@ -1968,6 +2176,7 @@ export async function manageUserBotProcess(opts: {
       CI: 'true'
     }
   });
+  child.unref();
 
   const proc: ManagedBotProcess = {
     projectKey: key,

@@ -1846,6 +1846,146 @@ async function verifyBotAdminInChat(ctx: any, chatId: string) {
   }
 }
 
+function escapeTelegramHtmlText(s: string): string {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function renderEntitiesToTelegramHtml(text: string, entities: any[] = []): string {
+  const src = String(text || '');
+  if (!src) return '';
+  const list = Array.isArray(entities)
+    ? entities.filter(
+        (e) =>
+          e &&
+          typeof e.offset === 'number' &&
+          typeof e.length === 'number' &&
+          e.length > 0 &&
+          e.offset >= 0 &&
+          e.offset + e.length <= src.length
+      )
+    : [];
+
+  if (!list.length) {
+    return applyPremiumEmojis(escapeTelegramHtmlText(src), [], { parseMode: 'html' }).text;
+  }
+
+  const openTagFor = (e: any): string => {
+    switch (e.type) {
+      case 'custom_emoji':
+        return e.custom_emoji_id ? `<tg-emoji emoji-id="${String(e.custom_emoji_id)}">` : '';
+      case 'bold':
+        return '<b>';
+      case 'italic':
+        return '<i>';
+      case 'underline':
+        return '<u>';
+      case 'strikethrough':
+        return '<s>';
+      case 'spoiler':
+        return '<tg-spoiler>';
+      case 'code':
+        return '<code>';
+      case 'pre':
+        return '<pre>';
+      case 'text_link':
+        return e.url ? `<a href="${escapeTelegramHtmlText(String(e.url))}">` : '';
+      default:
+        return '';
+    }
+  };
+  const closeTagFor = (e: any): string => {
+    switch (e.type) {
+      case 'custom_emoji':
+        return e.custom_emoji_id ? '</tg-emoji>' : '';
+      case 'bold':
+        return '</b>';
+      case 'italic':
+        return '</i>';
+      case 'underline':
+        return '</u>';
+      case 'strikethrough':
+        return '</s>';
+      case 'spoiler':
+        return '</tg-spoiler>';
+      case 'code':
+        return '</code>';
+      case 'pre':
+        return '</pre>';
+      case 'text_link':
+        return e.url ? '</a>' : '';
+      default:
+        return '';
+    }
+  };
+
+  // Sweep-line boundary serializer (safe for nested Bold/Italic/Mono + custom_emoji)
+  const bounds = new Set<number>([0, src.length]);
+  for (const e of list) {
+    bounds.add(e.offset);
+    bounds.add(e.offset + e.length);
+  }
+  const sortedBounds = Array.from(bounds).sort((a, b) => a - b);
+
+  // Order outer formatting (longer spans first, custom_emoji innermost)
+  const activeStack: any[] = [];
+  let html = '';
+
+  for (let i = 0; i < sortedBounds.length - 1; i++) {
+    const pos = sortedBounds[i];
+    const nextPos = sortedBounds[i + 1];
+
+    // Close tags ending at pos (LIFO)
+    const closingIndices: number[] = [];
+    for (let j = activeStack.length - 1; j >= 0; j--) {
+      if (activeStack[j].offset + activeStack[j].length <= pos) {
+        closingIndices.push(j);
+      }
+    }
+    if (closingIndices.length > 0) {
+      const toClose = new Set(closingIndices);
+      // Close down to the earliest affected tag, reopen any survivors in order
+      const earliest = Math.min(...closingIndices);
+      const survivors: any[] = [];
+      for (let j = activeStack.length - 1; j >= earliest; j--) {
+        const ent = activeStack.pop()!;
+        html += closeTagFor(ent);
+        if (!toClose.has(j)) survivors.unshift(ent);
+      }
+      for (const s of survivors) {
+        html += openTagFor(s);
+        activeStack.push(s);
+      }
+    }
+
+    // Open tags starting at pos (outer formatting first, custom_emoji innermost)
+    const starting = list
+      .filter((e) => e.offset === pos && openTagFor(e))
+      .sort((a, b) => {
+        if (b.length !== a.length) return b.length - a.length;
+        if (a.type === 'custom_emoji' && b.type !== 'custom_emoji') return 1;
+        if (b.type === 'custom_emoji' && a.type !== 'custom_emoji') return -1;
+        return 0;
+      });
+    for (const e of starting) {
+      html += openTagFor(e);
+      activeStack.push(e);
+    }
+
+    const slice = src.slice(pos, nextPos);
+    html += escapeTelegramHtmlText(slice);
+  }
+
+  for (let j = activeStack.length - 1; j >= 0; j--) {
+    html += closeTagFor(activeStack[j]);
+  }
+
+  // Ensure any remaining un-tagged mapped emojis become <tg-emoji>
+  return applyPremiumEmojis(html, [], { parseMode: 'html' }).text;
+}
+
 function buildFinalPostContent(draft: any) {
   const rawText = draft.rendered_text || draft.raw_text || '';
   const rawEntities = Array.isArray(draft.rendered_text ? draft.rendered_entities : draft.raw_entities)
@@ -1855,6 +1995,7 @@ function buildFinalPostContent(draft: any) {
   const converted = rawText
     ? applyPremiumEmojis(rawText, rawEntities, { darkBold: false, normalizeBullets: false })
     : { text: rawText, entities: rawEntities };
+  const html = converted.text ? renderEntitiesToTelegramHtml(converted.text, converted.entities) : '';
 
   const layoutPerRow = (draft.btn_draft && draft.btn_draft.layout_per_row) || null;
   const customRows = buildCustomButtonsInlineRows(draft.custom_buttons || [], layoutPerRow);
@@ -1863,6 +2004,7 @@ function buildFinalPostContent(draft: any) {
   return {
     text: converted.text,
     entities: converted.entities,
+    html,
     replyMarkup
   };
 }
@@ -2384,6 +2526,7 @@ function buildPollPostContentPayload(source: {
     ? applyPremiumEmojis(rawText, rawEntities, { darkBold: false, normalizeBullets: false })
     : { text: rawText, entities: rawEntities };
   const styled = applyPollTextStyle(converted.text, converted.entities, source.text_style || 'none');
+  const html = styled.text ? renderEntitiesToTelegramHtml(styled.text, styled.entities) : '';
   const replyMarkup =
     Array.isArray(source.buttons) && source.buttons.length > 0
       ? buildPollInlineKeyboard(pollId, source.buttons, counts, isPreview)
@@ -2392,6 +2535,7 @@ function buildPollPostContentPayload(source: {
   return {
     text: styled.text,
     entities: styled.entities,
+    html,
     mediaType: String(source.media_type || 'none'),
     mediaFileId: source.media_file_id || null,
     replyMarkup
@@ -2400,12 +2544,19 @@ function buildPollPostContentPayload(source: {
 
 async function sendPollPostMessagePayload(ctx: any, chatId: string | number, payload: ReturnType<typeof buildPollPostContentPayload>) {
   const hasMedia = payload.mediaType !== 'none' && Boolean(payload.mediaFileId);
+  const useHtml = Boolean(payload.html && payload.html.includes('<tg-emoji'));
   if (hasMedia && payload.mediaFileId) {
-    const opts = {
-      caption: payload.text || undefined,
-      caption_entities: payload.text && payload.entities.length ? payload.entities : undefined,
-      reply_markup: payload.replyMarkup
-    };
+    const opts = useHtml
+      ? {
+          caption: payload.html || undefined,
+          parse_mode: 'HTML' as const,
+          reply_markup: payload.replyMarkup
+        }
+      : {
+          caption: payload.text || undefined,
+          caption_entities: payload.text && payload.entities.length ? payload.entities : undefined,
+          reply_markup: payload.replyMarkup
+        };
     if (payload.mediaType === 'photo')
       return sendWithStyleFallback((o) => ctx.telegram.sendPhoto(chatId, payload.mediaFileId, o), opts);
     if (payload.mediaType === 'video')
@@ -2420,11 +2571,16 @@ async function sendPollPostMessagePayload(ctx: any, chatId: string | number, pay
       return sendWithStyleFallback((o) => ctx.telegram.sendAnimation(chatId, payload.mediaFileId, o), opts);
   }
   return sendWithStyleFallback(
-    (o) => ctx.telegram.sendMessage(chatId, payload.text || '(Empty Poll)', o),
-    {
-      entities: payload.text && payload.entities.length ? payload.entities : undefined,
-      reply_markup: payload.replyMarkup
-    }
+    (o) => ctx.telegram.sendMessage(chatId, (useHtml ? payload.html : payload.text) || '(Empty Poll)', o),
+    useHtml
+      ? {
+          parse_mode: 'HTML' as const,
+          reply_markup: payload.replyMarkup
+        }
+      : {
+          entities: payload.text && payload.entities.length ? payload.entities : undefined,
+          reply_markup: payload.replyMarkup
+        }
   );
 }
 
@@ -4347,13 +4503,20 @@ async function editPanelMessage(ctx: any, chatId: any, messageId: any, rawText: 
 async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: any) {
   const built = buildFinalPostContent(draft);
   const hasMedia = draft.media_type !== 'none' && Boolean(draft.media_file_id);
+  const useHtml = Boolean(built.html && built.html.includes('<tg-emoji'));
 
   if (hasMedia) {
-    const opts = {
-      caption: built.text || undefined,
-      caption_entities: built.text && built.entities.length ? built.entities : undefined,
-      reply_markup: built.replyMarkup
-    };
+    const opts = useHtml
+      ? {
+          caption: built.html || undefined,
+          parse_mode: 'HTML' as const,
+          reply_markup: built.replyMarkup
+        }
+      : {
+          caption: built.text || undefined,
+          caption_entities: built.text && built.entities.length ? built.entities : undefined,
+          reply_markup: built.replyMarkup
+        };
     if (draft.media_type === 'photo')
       return sendWithStyleFallback((o) => ctx.telegram.sendPhoto(sourceChatId, draft.media_file_id, o), opts);
     if (draft.media_type === 'video')
@@ -4369,11 +4532,16 @@ async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: an
   }
 
   return sendWithStyleFallback(
-    (o) => ctx.telegram.sendMessage(sourceChatId, built.text || '(Empty)', o),
-    {
-      entities: built.text && built.entities.length ? built.entities : undefined,
-      reply_markup: built.replyMarkup
-    }
+    (o) => ctx.telegram.sendMessage(sourceChatId, (useHtml ? built.html : built.text) || '(Empty)', o),
+    useHtml
+      ? {
+          parse_mode: 'HTML' as const,
+          reply_markup: built.replyMarkup
+        }
+      : {
+          entities: built.text && built.entities.length ? built.entities : undefined,
+          reply_markup: built.replyMarkup
+        }
   );
 }
 
@@ -11755,14 +11923,23 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         },
         targetSessionId
       );
+      if (statusLabel === 'Installing package...' || statusLabel === 'Updating packages...') {
+        onActivity?.({ phase: 'working', toolName: name, detail: 'Install complete' });
+      }
       return {
         ok: res.ok,
         sessionId: res.sessionId,
         mode: res.mode,
         command: res.command,
+        cwd: res.cwd,
         exitCode: res.exitCode,
         durationMs: res.durationMs,
-        output: res.output
+        stdout: res.stdout,
+        stderr: res.stderr,
+        output: res.output || '(completed with no output)',
+        stillRunning: Boolean(res.stillRunning),
+        timedOut: Boolean(res.timedOut),
+        pid: res.pid ?? null
       };
     }
 
@@ -12068,20 +12245,20 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const d = String(detail || '').trim();
     const low = d.toLowerCase();
     if (phase === 'working' && d) {
-      if (low.includes('installing package')) return '📦 প্যাকেজ ইনস্টল হচ্ছে... (Installing package...)';
-      if (low.includes('updating package')) return '🔄 প্যাকেজ আপডেট হচ্ছে... (Updating packages...)';
-      if (low.includes('extracting')) return '📂 ফাইল এক্সট্র্যাক্ট হচ্ছে... (Extracting archive...)';
-      if (low.includes('reading file') || low.includes('checking file')) return '📄 ফাইল দেখা হচ্ছে... (Reading files...)';
-      if (low.includes('editing file')) return '✏️ ফাইল এডিট হচ্ছে... (Editing file...)';
-      if (low.includes('restarting bot')) return '🔄 বট রিস্টার্ট হচ্ছে... (Restarting bot...)';
-      if (low.includes('starting bot')) return '🚀 বট চালু হচ্ছে... (Starting bot...)';
-      if (low.includes('stopping bot')) return '⏹ বট বন্ধ হচ্ছে... (Stopping bot...)';
-      if (low.includes('live log') || low.includes('bot log')) return '📋 লগ পড়া হচ্ছে... (Reading logs...)';
-      if (low.includes('running command') || low === 'run_terminal_command') return '💻 কমান্ড রান হচ্ছে... (Running command...)';
-      if (low.includes('broadcast')) return '📢 ব্রডকাস্ট পাঠানো হচ্ছে... (Sending broadcast...)';
-      if (low.includes('user')) return '👥 ইউজার তথ্য দেখা হচ্ছে... (Managing users...)';
-      if (low.includes('voice')) return '🎙 ভয়েস প্রসেস হচ্ছে... (Processing voice...)';
-      if (low.includes('trigger_bot_command')) return '⚡ বট কমান্ড চালু হচ্ছে... (Running bot command...)';
+      if (low.includes('installing package')) return '📦 Installing package...';
+      if (low.includes('updating package')) return '🔄 Updating packages...';
+      if (low.includes('extracting')) return '📂 Extracting archive...';
+      if (low.includes('reading file') || low.includes('checking file')) return '📄 Reading files...';
+      if (low.includes('editing file')) return '✏️ Editing files...';
+      if (low.includes('restarting bot')) return '🔄 Restarting bot...';
+      if (low.includes('starting bot')) return '🚀 Starting bot...';
+      if (low.includes('stopping bot')) return '⏹ Stopping bot...';
+      if (low.includes('live log') || low.includes('bot log')) return '📋 Reading logs...';
+      if (low.includes('running command') || low === 'run_terminal_command') return '💻 Running command...';
+      if (low.includes('broadcast')) return '📢 Sending broadcast...';
+      if (low.includes('user')) return '👥 Managing users...';
+      if (low.includes('voice')) return '🎙 Processing voice...';
+      if (low.includes('trigger_bot_command')) return '⚡ Running bot command...';
     }
     return formatAiActivityLabel(phase);
   }
@@ -12092,6 +12269,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     let desiredText: string | null = null;
     let closed = false;
     let lastTypingAt = 0;
+    let pinnedInstallText: string | null = null;
+    let keepAliveTimer: NodeJS.Timeout | null = null;
     let queue: Promise<void> = Promise.resolve();
 
     const triggerTyping = () => {
@@ -12099,6 +12278,27 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (now - lastTypingAt >= 3000) {
         lastTypingAt = now;
         ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
+      }
+    };
+
+    const ensureKeepAlive = () => {
+      if (keepAliveTimer || closed) return;
+      keepAliveTimer = setInterval(() => {
+        if (closed) {
+          if (keepAliveTimer) {
+            clearInterval(keepAliveTimer);
+            keepAliveTimer = null;
+          }
+          return;
+        }
+        ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
+      }, 3500);
+    };
+
+    const stopKeepAlive = () => {
+      if (keepAliveTimer) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
       }
     };
 
@@ -12114,18 +12314,34 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           : phase === 'writing'
             ? 'Drafting reply'
             : 'Analyzing request');
-      const rawStatusText = formatDetailedAiStatus(phase, resolvedDetail);
+      const lowDetail = String(resolvedDetail || '').toLowerCase();
+      const isInstallEvent =
+        phase === 'working' &&
+        (lowDetail.includes('installing package') || lowDetail.includes('updating package'));
+
+      if (isInstallEvent) {
+        pinnedInstallText = formatDetailedAiStatus(phase, resolvedDetail);
+      } else if (phase === 'writing' || lowDetail.includes('install complete') || lowDetail.includes('restarting bot') || lowDetail.includes('starting bot')) {
+        pinnedInstallText = null;
+      }
+
+      // Keep "Installing package..." pinned until installation actually completes
+      const rawStatusText =
+        pinnedInstallText && !isInstallEvent && phase !== 'writing'
+          ? pinnedInstallText
+          : formatDetailedAiStatus(phase, resolvedDetail);
 
       setLiveAiActivity({
         active: true,
-        phase,
+        phase: pinnedInstallText && phase !== 'writing' ? 'working' : phase,
         label: rawStatusText,
-        detail: resolvedDetail,
+        detail: pinnedInstallText && phase !== 'writing' ? 'Installing package...' : resolvedDetail,
         source: 'telegram_ai'
       });
 
       if (closed) return;
       triggerTyping();
+      ensureKeepAlive();
       if (desiredText === rawStatusText) return;
       desiredText = rawStatusText;
 
@@ -12175,6 +12391,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const cleanup = () => {
       closed = true;
+      pinnedInstallText = null;
+      stopKeepAlive();
       clearLiveAiActivity('telegram_ai');
       queue = queue
         .then(async () => {
