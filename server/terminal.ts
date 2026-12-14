@@ -2097,6 +2097,7 @@ export async function manageUserBotProcess(opts: {
   targetUserId?: string | number;
   projectFolder?: string;
   command?: string;
+  extraEnv?: Record<string, string>;
   actor: { id: string; name: string };
 }): Promise<{
   ok: boolean;
@@ -2180,18 +2181,31 @@ export async function manageUserBotProcess(opts: {
     'command -v python >/dev/null 2>&1 || python() { command python3 "$@"; }; ' +
     'command -v pip >/dev/null 2>&1 || pip() { command python3 -m pip "$@"; }; ';
 
+  const childEnv: Record<string, string | undefined> = {
+    ...process.env,
+    HOME: getTerminalHomeDir(),
+    PATH: mergedPath,
+    NO_COLOR: '1',
+    PIP_NO_COLOR: '1',
+    TERM: 'dumb',
+    FORCE_COLOR: '0',
+    CI: 'true'
+  };
+  // Never leak the host bot's token into a separate user bot process
+  delete childEnv.BOT_TOKEN;
+  delete childEnv.TOKEN;
+  delete childEnv.TELEGRAM_BOT_TOKEN;
+  if (opts.extraEnv) {
+    for (const [k, v] of Object.entries(opts.extraEnv)) {
+      if (typeof v === 'string') childEnv[k] = v;
+    }
+  }
+
   const child = spawn('/bin/bash', ['-c', `${shimPrefix}${runCmd}`], {
     cwd: targetCwd,
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      HOME: getTerminalHomeDir(),
-      PATH: mergedPath,
-      TERM: 'xterm-256color',
-      FORCE_COLOR: '0',
-      CI: 'true'
-    }
+    env: childEnv as NodeJS.ProcessEnv
   });
   child.unref();
 

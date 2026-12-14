@@ -12689,32 +12689,50 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const safeUid = String(userId).replace(/[^A-Za-z0-9._-]+/g, '_');
       const userBase = path.resolve(homeDir, 'users', safeUid);
 
-      // Find the latest project folder inside ~/users/<userId> (or HOME) containing package.json / index.js / bot.py
-      const candidates: Array<{ dir: string; mtime: number; startCmd: string }> = [];
+      // Find the real bot project folder inside ~/users/<userId> (or HOME), avoiding one-off setup.js wrappers
+      const candidates: Array<{ dir: string; mtime: number; startCmd: string; priority: number }> = [];
+      const isSetupOnlyScript = (s: string) => /\b(setup|install|postinstall)\.m?js\b/i.test(s);
       const inspectDir = (dir: string, depth: number) => {
         if (depth > 4) return;
         let ents: fs.Dirent[] = [];
         try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
         const hasPkg = ents.some((e) => e.isFile() && e.name === 'package.json');
-        const hasIndexJs = ents.some((e) => e.isFile() && e.name === 'index.js');
-        const hasBotPy = ents.some((e) => e.isFile() && /^(bot|main|app)\.py$/i.test(e.name));
-        if (hasPkg || hasIndexJs || hasBotPy) {
+        const jsEntry = ents.find((e) => e.isFile() && /^(index|bot|main|app)\.js$/i.test(e.name))?.name || '';
+        const pyEntry = ents.find((e) => e.isFile() && /^(bot|main|app)\.py$/i.test(e.name))?.name || '';
+        if (hasPkg || jsEntry || pyEntry) {
           let startCmd = '';
+          let priority = 1;
           if (hasPkg) {
             try {
               const pkgJson = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-              if (pkgJson?.scripts?.start) startCmd = 'npm start';
-              else if (pkgJson?.main) startCmd = `node ${pkgJson.main}`;
+              const pkgStart = String(pkgJson?.scripts?.start || '').trim();
+              const pkgMain = String(pkgJson?.main || '').trim();
+              if (pkgStart && !isSetupOnlyScript(pkgStart)) {
+                startCmd = 'npm start';
+                priority = 3;
+              } else if (jsEntry) {
+                startCmd = `node ${jsEntry}`;
+                priority = 3;
+              } else if (pkgMain && !isSetupOnlyScript(pkgMain) && fs.existsSync(path.join(dir, pkgMain))) {
+                startCmd = `node ${pkgMain}`;
+                priority = 2;
+              } else if (pkgStart) {
+                startCmd = 'npm start';
+                priority = 0;
+              }
             } catch {}
           }
-          if (!startCmd && hasIndexJs) startCmd = 'node index.js';
-          if (!startCmd && hasBotPy) {
-            const pyFile = ents.find((e) => e.isFile() && /^(bot|main|app)\.py$/i.test(e.name))!.name;
-            startCmd = `python3 ${pyFile}`;
+          if (!startCmd && jsEntry) {
+            startCmd = `node ${jsEntry}`;
+            priority = 3;
+          }
+          if (!startCmd && pyEntry) {
+            startCmd = `python3 ${pyEntry}`;
+            priority = 3;
           }
           if (startCmd) {
             try {
-              candidates.push({ dir, mtime: fs.statSync(dir).mtimeMs, startCmd });
+              candidates.push({ dir, mtime: fs.statSync(dir).mtimeMs, startCmd, priority });
             } catch {}
           }
         }
@@ -12727,7 +12745,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (candidates.length === 0 && fs.existsSync(homeDir)) inspectDir(homeDir, 0);
 
       if (candidates.length > 0) {
-        candidates.sort((a, b) => b.mtime - a.mtime);
+        candidates.sort((a, b) => (b.priority - a.priority) || (b.mtime - a.mtime));
         const chosen = candidates[0];
         const envPath = path.join(chosen.dir, '.env');
         let envContent = '';
@@ -12739,28 +12757,48 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         } else {
           envContent = `${envContent ? envContent.replace(/\s*$/, '\n') : ''}BOT_TOKEN=${providedToken}\n`;
         }
+        if (/^TOKEN\s*=/m.test(envContent)) {
+          envContent = envContent.replace(/^TOKEN\s*=.*$/m, `TOKEN=${providedToken}`);
+        }
+        if (/^TELEGRAM_BOT_TOKEN\s*=/m.test(envContent)) {
+          envContent = envContent.replace(/^TELEGRAM_BOT_TOKEN\s*=.*$/m, `TELEGRAM_BOT_TOKEN=${providedToken}`);
+        }
         fs.writeFileSync(envPath, envContent, 'utf8');
 
+        // Verify the provided bot token identity via Telegram getMe (fast 3s timeout, never logs token)
+        let botIdentity = '';
+        try {
+          const meResp = await axios.get(`https://api.telegram.org/bot${providedToken}/getMe`, { timeout: 3000 });
+          const u = meResp?.data?.result?.username;
+          if (u) botIdentity = `@${u}`;
+        } catch {}
+
         const relProj = path.relative(userBase, chosen.dir).replace(/\\/g, '/');
-        const projLabel = relProj && !relProj.startsWith('..') ? relProj : path.basename(chosen.dir);
-        onActivity?.({ phase: 'working', toolName: 'manage_user_bot', detail: 'Restarting bot...' });
+        const shortCwd = `~/${path.relative(homeDir, chosen.dir).replace(/\\/g, '/')}`;
+        onActivity?.({ phase: 'working', toolName: 'manage_user_bot', detail: 'Starting bot...' });
         const botRes = await manageUserBotProcess({
           action: 'restart',
           targetUserId: String(userId),
           projectFolder: relProj && !relProj.startsWith('..') ? relProj : undefined,
           command: chosen.startCmd,
+          extraEnv: {
+            BOT_TOKEN: providedToken,
+            TOKEN: providedToken,
+            TELEGRAM_BOT_TOKEN: providedToken
+          },
           actor: { id: String(userId), name: getUserDisplayName(ctx?.from) }
         });
 
         const safeLogTail = redactSecrets((botRes.logs || []).slice(-4).join('\n'));
         const isVerifiedRunning = Boolean(botRes.ok && botRes.pid && botRes.status === 'running');
+        const identityPart = botIdentity ? ` (${botIdentity})` : '';
         const replyText = isVerifiedRunning
           ? isBnPrompt
-            ? `✅ আপনার \`${projLabel}\` প্রজেক্টের \`.env\` ফাইলে টোকেন সেট করা হয়েছে এবং বট চালু হয়েছে (নিরাপত্তার জন্য টোকেন মেসেজটি মুছে ফেলা হয়েছে)।\nস্ট্যাটাস: Running (PID: ${botRes.pid})`
-            : `✅ Updated \`.env\` in \`${projLabel}\` and started your bot cleanly (your raw token message was removed for security).\nStatus: Running (PID: ${botRes.pid})`
+            ? `✅ আপনার আলাদা বট${identityPart} চালু হয়েছে (নিরাপত্তার জন্য টোকেন মেসেজটি মুছে ফেলা হয়েছে)।\nফোল্ডার: \`${shortCwd}\`\nকমান্ড: \`${chosen.startCmd}\`\nস্ট্যাটাস: Running (PID: ${botRes.pid})`
+            : `✅ Started your separate bot${identityPart} cleanly (your raw token message was removed for security).\nPath: \`${shortCwd}\`\nCommand: \`${chosen.startCmd}\`\nStatus: Running (PID: ${botRes.pid})`
           : isBnPrompt
-            ? `⚠️ \`.env\` ফাইলে টোকেন সেট করা হয়েছে (এবং আপনার টোকেন মেসেজটি মুছে ফেলা হয়েছে), কিন্তু \`${projLabel}\` বট চালু হতে সমস্যা হয়েছে:\n${safeLogTail || botRes.error || 'Unknown error'}`
-            : `⚠️ Updated \`.env\` in \`${projLabel}\` (and deleted your raw token message), but the bot failed to start:\n${safeLogTail || botRes.error || 'Unknown error'}`;
+            ? `⚠️ \`${shortCwd}\` এর \`.env\` ফাইলে টোকেন সেট করা হয়েছে (এবং আপনার টোকেন মেসেজটি মুছে ফেলা হয়েছে), কিন্তু বট${identityPart} চালু হতে সমস্যা হয়েছে:\n${safeLogTail || botRes.error || 'Unknown error'}`
+            : `⚠️ Updated \`.env\` in \`${shortCwd}\` (and deleted your raw token message), but the bot${identityPart} failed to start:\n${safeLogTail || botRes.error || 'Unknown error'}`;
 
         const redactedUserEntry = redactSecrets(cleanPrompt);
         session.history = [
