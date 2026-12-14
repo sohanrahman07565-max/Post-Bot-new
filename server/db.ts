@@ -1756,6 +1756,30 @@ function initializeMainDbSchema(targetDb: InstanceType<typeof DatabaseSync>): vo
       uses INTEGER NOT NULL DEFAULT 0
     );
 
+    CREATE TABLE IF NOT EXISTS feedback_campaigns (
+      id TEXT PRIMARY KEY,
+      creator_id INTEGER NOT NULL,
+      prompt_text TEXT NOT NULL,
+      buttons_json TEXT NOT NULL DEFAULT '[]',
+      per_row INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'draft',
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS feedback_responses (
+      campaign_id TEXT NOT NULL,
+      user_id INTEGER NOT NULL,
+      button_index INTEGER NOT NULL,
+      button_label TEXT NOT NULL,
+      comment TEXT,
+      chat_id TEXT,
+      message_id INTEGER,
+      responded_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (campaign_id, user_id)
+    );
+
     CREATE TABLE IF NOT EXISTS post_drafts (
       admin_id INTEGER PRIMARY KEY,
       step TEXT NOT NULL DEFAULT 'idle',
@@ -3533,5 +3557,108 @@ export function togglePollVote(pollId: string, userId: number, buttonIndex: numb
   }
 }
 
+try {
+  db.exec(`ALTER TABLE feedback_responses ADD COLUMN comment TEXT`);
+} catch {
+  // Column already exists
+}
 
+export interface FeedbackTemplates {
+  promptText: string;
+  thankYouText: string;
+  summaryHeader: string;
+}
 
+export const DEFAULT_FEEDBACK_TEMPLATES: FeedbackTemplates = {
+  promptText: 'Please enter your feedback:',
+  thankYouText: 'Thanks for your feedback! Thanks for our service.',
+  summaryHeader: '📊 Feedback Stats (/feedall)'
+};
+
+export function getFeedbackTemplates(): FeedbackTemplates {
+  const promptRow = getBotSetting('feedback_prompt_template');
+  const thanksRow = getBotSetting('feedback_thanks_template');
+  const headerRow = getBotSetting('feedback_summary_header');
+  return {
+    promptText: promptRow?.value?.trim() || DEFAULT_FEEDBACK_TEMPLATES.promptText,
+    thankYouText: thanksRow?.value?.trim() || DEFAULT_FEEDBACK_TEMPLATES.thankYouText,
+    summaryHeader: headerRow?.value?.trim() || DEFAULT_FEEDBACK_TEMPLATES.summaryHeader
+  };
+}
+
+export function saveFeedbackTemplates(patch: Partial<FeedbackTemplates>): FeedbackTemplates {
+  if (typeof patch.promptText === 'string' && patch.promptText.trim()) {
+    setBotSetting('feedback_prompt_template', patch.promptText.trim(), 'feedback');
+  }
+  if (typeof patch.thankYouText === 'string' && patch.thankYouText.trim()) {
+    setBotSetting('feedback_thanks_template', patch.thankYouText.trim(), 'feedback');
+  }
+  if (typeof patch.summaryHeader === 'string' && patch.summaryHeader.trim()) {
+    setBotSetting('feedback_summary_header', patch.summaryHeader.trim(), 'feedback');
+  }
+  return getFeedbackTemplates();
+}
+
+export function listFeedbackCampaignsWithDetails(limit = 20) {
+  const campaigns = db
+    .prepare(`SELECT * FROM feedback_campaigns WHERE status = 'sent' ORDER BY created_at DESC LIMIT ?`)
+    .all(Math.max(1, Math.min(100, Number(limit) || 20))) as any[];
+
+  return campaigns.map((camp) => {
+    let buttons: Array<{ label: string; style: string; requireText?: boolean }> = [];
+    try {
+      buttons = JSON.parse(camp.buttons_json || '[]');
+    } catch {
+      buttons = [];
+    }
+
+    const responses = db
+      .prepare(
+        `SELECT r.user_id, r.button_index, r.button_label, r.comment, r.responded_at,
+                u.name AS user_name, u.username AS user_username
+         FROM feedback_responses r
+         LEFT JOIN bot_users u ON u.user_id = r.user_id
+         WHERE r.campaign_id = ?
+         ORDER BY r.responded_at DESC`
+      )
+      .all(camp.id) as Array<{
+      user_id: number;
+      button_index: number;
+      button_label: string;
+      comment: string | null;
+      responded_at: string;
+      user_name: string | null;
+      user_username: string | null;
+    }>;
+
+    const counts = buttons.map(() => 0);
+    for (const r of responses) {
+      const idx = Number(r.button_index);
+      if (idx >= 0 && idx < counts.length) counts[idx] += 1;
+    }
+
+    return {
+      id: String(camp.id),
+      promptText: String(camp.prompt_text || ''),
+      sentCount: Number(camp.sent_count || 0),
+      failedCount: Number(camp.failed_count || 0),
+      createdAt: String(camp.created_at || ''),
+      totalResponses: responses.length,
+      buttons: buttons.map((b, idx) => ({
+        label: b.label,
+        style: b.style || 'default',
+        requireText: Boolean(b.requireText),
+        count: counts[idx] || 0
+      })),
+      responses: responses.map((r) => ({
+        userId: Number(r.user_id),
+        userName: r.user_name || String(r.user_id),
+        username: r.user_username || '',
+        buttonIndex: Number(r.button_index),
+        buttonLabel: String(r.button_label || ''),
+        comment: r.comment ? String(r.comment) : '',
+        respondedAt: String(r.responded_at || '')
+      }))
+    };
+  });
+}

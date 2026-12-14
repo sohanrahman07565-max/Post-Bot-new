@@ -2595,12 +2595,39 @@ export async function runMultiProviderAgentTurn(params: {
     return guard.text;
   };
 
+  const turnStartedAt = Date.now();
+  const turnDeadlineMs = 48_000;
+  const origExecuteTool = params.executeTool;
+  const executeToolBounded = async (name: string, args: any) => {
+    let toolTimer: NodeJS.Timeout | null = null;
+    try {
+      return await Promise.race([
+        origExecuteTool(name, args),
+        new Promise((resolve) => {
+          toolTimer = setTimeout(() => {
+            resolve({
+              ok: false,
+              timedOut: true,
+              error: `Tool "${name}" timed out after 22s. Background process may still be running.`
+            });
+          }, 22_000);
+        })
+      ]);
+    } finally {
+      if (toolTimer) clearTimeout(toolTimer);
+    }
+  };
+  params = { ...params, executeTool: executeToolBounded };
+
   for (let pass = 0; pass < 2; pass++) {
+    if (Date.now() - turnStartedAt >= turnDeadlineMs) {
+      break;
+    }
     if (pass === 1) {
       if (available.length === 0 || hardQuotaHitCount > 0 || totalToolsExecuted > 0) {
         break;
       }
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, 900));
     }
     const passCreds = available;
 

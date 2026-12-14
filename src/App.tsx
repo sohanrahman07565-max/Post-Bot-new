@@ -344,6 +344,80 @@ export default function App() {
 
   // AI Management state
   const [aiSubSection, setAiSubSection] = useState<AiSubSection>('overview');
+
+  // User Feedback state (More -> User Feedback)
+  const [fbCampaigns, setFbCampaigns] = useState<Array<{
+    id: string;
+    promptText: string;
+    sentCount: number;
+    failedCount: number;
+    createdAt: string;
+    totalResponses: number;
+    buttons: Array<{ label: string; style: string; requireText: boolean; count: number }>;
+    responses: Array<{
+      userId: number;
+      userName: string;
+      username: string;
+      buttonIndex: number;
+      buttonLabel: string;
+      comment: string;
+      respondedAt: string;
+    }>;
+  }>>([]);
+  const [fbLoading, setFbLoading] = useState(false);
+  const [fbError, setFbError] = useState('');
+  const [fbNotice, setFbNotice] = useState('');
+  const [fbTemplatesOpen, setFbTemplatesOpen] = useState(false);
+  const [fbPromptTpl, setFbPromptTpl] = useState('Please enter your feedback:');
+  const [fbThanksTpl, setFbThanksTpl] = useState('Thanks for your feedback! Thanks for our service.');
+  const [fbHeaderTpl, setFbHeaderTpl] = useState('📊 Feedback Stats (/feedall)');
+  const [fbSavingTpl, setFbSavingTpl] = useState(false);
+
+  const fetchUserFeedback = async () => {
+    setFbLoading(true);
+    setFbError('');
+    try {
+      const res = await fetch('/api/feedback', { credentials: 'include' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || 'Failed to load feedback');
+      setFbCampaigns(Array.isArray(data.campaigns) ? data.campaigns : []);
+      if (data.templates) {
+        setFbPromptTpl(data.templates.promptText || 'Please enter your feedback:');
+        setFbThanksTpl(data.templates.thankYouText || 'Thanks for your feedback! Thanks for our service.');
+        setFbHeaderTpl(data.templates.summaryHeader || '📊 Feedback Stats (/feedall)');
+      }
+    } catch (err: any) {
+      setFbError(String(err?.message || 'Error'));
+    } finally {
+      setFbLoading(false);
+    }
+  };
+
+  const saveFeedbackTemplatesUi = async () => {
+    setFbSavingTpl(true);
+    setFbNotice('');
+    setFbError('');
+    try {
+      const res = await fetch('/api/feedback/templates', {
+        method: 'PUT',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          promptText: fbPromptTpl,
+          thankYouText: fbThanksTpl,
+          summaryHeader: fbHeaderTpl
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || 'Save failed');
+      setFbNotice('Saved');
+      setTimeout(() => setFbNotice(''), 2000);
+    } catch (err: any) {
+      setFbError(String(err?.message || 'Save failed'));
+    } finally {
+      setFbSavingTpl(false);
+    }
+  };
   const [aiEnabled, setAiEnabled] = useState(true);
   const [aiInstructionItems, setAiInstructionItems] = useState<AiInstructionItem[]>([]);
   const [aiOwnerPresence, setAiOwnerPresence] = useState<OwnerPauseStateView | null>(null);
@@ -3184,6 +3258,28 @@ export default function App() {
                   </span>
                 </div>
               ) : null}
+              {can('admins') ? (
+                <div
+                  className="g row"
+                  id="goFeedback"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => {
+                    fetchUserFeedback();
+                    view(13, 'User Feedback', 3);
+                  }}
+                >
+                  <div className="ic" style={{ background: 'linear-gradient(140deg,#0ea5e9,#6366f1)' }}>
+                    <Icon name="msg" />
+                  </div>
+                  <div className="tx">
+                    <b>User Feedback</b>
+                  </div>
+                  <span className="arr">
+                    <Icon name="chev" />
+                  </span>
+                </div>
+              ) : null}
               {can('admins') || can('templates') ? (
                 <div
                   className="g row"
@@ -4393,6 +4489,151 @@ export default function App() {
                   );
                 })()
               )}
+            </section>
+          ) : null}
+
+          {/* Page 13: User Feedback */}
+          {cur === 13 && can('admins') ? (
+            <section className="page on" style={{ paddingBottom: 100 }}>
+              <div className="g" style={{ padding: 12, marginBottom: 12, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                  <b style={{ fontSize: 15 }}>User Feedback</b>
+                  <span style={{ opacity: 0.7, fontSize: 12 }}>
+                    {fbCampaigns.reduce((sum, c) => sum + c.totalResponses, 0)} total
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={() => setFbTemplatesOpen((o) => !o)}
+                  >
+                    {fbTemplatesOpen ? 'Hide Templates' : 'Templates'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={fetchUserFeedback}
+                    disabled={fbLoading}
+                  >
+                    {fbLoading ? '...' : 'Refresh'}
+                  </button>
+                </div>
+              </div>
+
+              {fbError ? (
+                <div className="g" style={{ padding: 10, marginBottom: 10, color: '#ef4444', fontSize: 13 }}>
+                  {fbError}
+                </div>
+              ) : null}
+              {fbNotice ? (
+                <div className="g" style={{ padding: 10, marginBottom: 10, color: '#22c55e', fontSize: 13 }}>
+                  {fbNotice}
+                </div>
+              ) : null}
+
+              {fbTemplatesOpen ? (
+                <div className="g" style={{ padding: 12, marginBottom: 12, display: 'grid', gap: 10 }}>
+                  <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                    <span>Comment Prompt</span>
+                    <input
+                      className="inp"
+                      value={fbPromptTpl}
+                      onChange={(e) => setFbPromptTpl(e.target.value)}
+                    />
+                  </label>
+                  <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                    <span>Thank You</span>
+                    <input
+                      className="inp"
+                      value={fbThanksTpl}
+                      onChange={(e) => setFbThanksTpl(e.target.value)}
+                    />
+                  </label>
+                  <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+                    <span>/feedall Header</span>
+                    <input
+                      className="inp"
+                      value={fbHeaderTpl}
+                      onChange={(e) => setFbHeaderTpl(e.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={saveFeedbackTemplatesUi}
+                    disabled={fbSavingTpl}
+                  >
+                    {fbSavingTpl ? 'Saving...' : 'Save Templates'}
+                  </button>
+                </div>
+              ) : null}
+
+              {fbCampaigns.length === 0 && !fbLoading ? (
+                <div className="g" style={{ padding: 16, textAlign: 'center', fontSize: 13, opacity: 0.75 }}>
+                  No feedback campaigns yet
+                </div>
+              ) : null}
+
+              {fbCampaigns.map((camp) => (
+                <div key={camp.id} className="g" style={{ padding: 12, marginBottom: 12, display: 'grid', gap: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                    <b style={{ fontSize: 14, lineHeight: 1.35 }}>{camp.promptText}</b>
+                    <span style={{ fontSize: 12, opacity: 0.7, whiteSpace: 'nowrap' }}>
+                      {camp.totalResponses} / {camp.sentCount}
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {camp.buttons.map((b, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          padding: '5px 10px',
+                          borderRadius: 10,
+                          background: 'rgba(255,255,255,0.08)',
+                          fontSize: 12,
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6
+                        }}
+                      >
+                        <span>{b.label}</span>
+                        <b>[{b.count}]</b>
+                      </div>
+                    ))}
+                  </div>
+
+                  {camp.responses.length > 0 ? (
+                    <div style={{ display: 'grid', gap: 6, borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: 8 }}>
+                      {camp.responses.map((r) => (
+                        <div
+                          key={`${camp.id}-${r.userId}`}
+                          style={{
+                            display: 'grid',
+                            gap: 2,
+                            fontSize: 12,
+                            padding: '6px 8px',
+                            borderRadius: 8,
+                            background: 'rgba(255,255,255,0.04)'
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                            <span>
+                              <b>{r.userName}</b>
+                              {r.username ? <span style={{ opacity: 0.65 }}> @{r.username}</span> : null}
+                            </span>
+                            <span style={{ opacity: 0.85 }}>{r.buttonLabel}</span>
+                          </div>
+                          {r.comment ? (
+                            <div style={{ opacity: 0.9, whiteSpace: 'pre-wrap' }}>{r.comment}</div>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ))}
             </section>
           ) : null}
         </main>

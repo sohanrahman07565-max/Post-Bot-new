@@ -51,6 +51,9 @@ import {
   logActivityEvent,
   searchActivityLogs,
   XKIRO_FREE_MODEL_CHAIN,
+  getFeedbackTemplates,
+  saveFeedbackTemplates,
+  listFeedbackCampaignsWithDetails,
   type AiInstructionItem,
   type AdminPermissionKey,
   type AdminPermissions
@@ -1227,6 +1230,31 @@ async function createServer() {
       res.json({ ok: true, deleted: Number(result.changes || 0), items: getForceSubChats() });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to delete channel' });
+    }
+  });
+
+  // User Feedback stats & editable templates
+  app.get('/api/feedback', requirePermission('admins'), (_req, res) => {
+    try {
+      const campaigns = listFeedbackCampaignsWithDetails(30);
+      const templates = getFeedbackTemplates();
+      return res.json({ ok: true, campaigns, templates });
+    } catch (err: any) {
+      return res.status(500).json({ error: String(err?.message || 'Failed to load feedback') });
+    }
+  });
+
+  app.put('/api/feedback/templates', requirePermission('admins'), (req, res) => {
+    try {
+      const body = req.body || {};
+      const templates = saveFeedbackTemplates({
+        promptText: typeof body.promptText === 'string' ? body.promptText : undefined,
+        thankYouText: typeof body.thankYouText === 'string' ? body.thankYouText : undefined,
+        summaryHeader: typeof body.summaryHeader === 'string' ? body.summaryHeader : undefined
+      });
+      return res.json({ ok: true, templates });
+    } catch (err: any) {
+      return res.status(500).json({ error: String(err?.message || 'Failed to save feedback templates') });
     }
   });
 

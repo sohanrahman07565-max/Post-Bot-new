@@ -106,6 +106,7 @@ import {
   type PollButtonKind,
   type PollRecord,
   type PollTextStyle,
+  getFeedbackTemplates,
   type PollButtonStyle
 } from './db.ts';
 import {
@@ -13118,7 +13119,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       sentPaths: new Set<string>(),
       allowMultipleZips
     };
-    const turnTimeoutMs = 65_000;
+    const turnTimeoutMs = 55_000;
     let turnTimer: NodeJS.Timeout | null = null;
     const agentRes = await Promise.race([
       runMultiProviderAgentTurn({
@@ -13753,6 +13754,611 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const sent = await sendApSetupMessage(ctx, chatId, panel.text, panel.keyboard);
     deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
     return sent;
+  });
+
+  // ==================== Broadcast User Feedback System (/feed & /feedall) ====================
+  type FeedbackButton = {
+    label: string;
+    style: 'primary' | 'danger' | 'success' | 'default';
+    requireText?: boolean;
+  };
+  type FeedbackDraft = {
+    step: 'await_text' | 'menu' | 'await_btn_label' | 'await_btn_color' | 'await_btn_reqtext' | 'delete_btn' | 'toggle_text';
+    promptText: string;
+    buttons: FeedbackButton[];
+    perRow: 1 | 2 | 3;
+    pendingBtnLabel?: string;
+    pendingBtnStyle?: FeedbackButton['style'];
+    panelChatId?: number;
+    panelMessageId?: number | null;
+  };
+  type PendingFeedbackComment = {
+    campaignId: string;
+    btnIndex: number;
+    buttonLabel: string;
+    chatId: number;
+    messageId: number | null;
+    isMedia: boolean;
+    promptMessageId?: number | null;
+  };
+  const feedbackDrafts = new Map<number, FeedbackDraft>();
+  const feedbackTextWaiters = new Map<number, PendingFeedbackComment>();
+
+  const buildFeedbackButtonsMarkup = (buttons: FeedbackButton[], perRow: number, campaignId: string) => {
+    const safePerRow = Math.max(1, Math.min(3, Number(perRow) || 1));
+    const rows: any[][] = [];
+    for (let i = 0; i < buttons.length; i += safePerRow) {
+      const slice = buttons.slice(i, i + safePerRow);
+      rows.push(
+        slice.map((b, offset) => {
+          const btnIdx = i + offset;
+          const btn: any = {
+            text: b.label,
+            callback_data: `fb:vote:${campaignId}:${btnIdx}`
+          };
+          if (b.style && b.style !== 'default') {
+            btn.style = b.style;
+          }
+          return applyMappedEmojiToButton(btn);
+        })
+      );
+    }
+    return { inline_keyboard: rows };
+  };
+
+  const renderFeedbackBuilderPanel = async (ctx: any, userId: number, chatId: number) => {
+    const fd = feedbackDrafts.get(userId);
+    if (!fd) return;
+    const previewLines = [
+      '📣 Feedback Builder (/feed)',
+      '',
+      fd.promptText || '(No text yet)',
+      '',
+      `Buttons (${fd.buttons.length}) | ${fd.perRow}/row:`
+    ];
+    if (fd.buttons.length === 0) {
+      previewLines.push('• (None)');
+    } else {
+      fd.buttons.forEach((b, i) => {
+        const badge =
+          b.style === 'primary' ? '🔵' : b.style === 'danger' ? '🔴' : b.style === 'success' ? '🟢' : '⚪';
+        const txtBadge = b.requireText ? ' • [Text Input]' : '';
+        previewLines.push(`${i + 1}. ${badge} ${b.label}${txtBadge}`);
+      });
+    }
+
+    const controls: any[][] = [
+      [
+        { text: '➕ Add Button', callback_data: 'fb:add_btn' },
+        { text: '✏️ Edit Text', callback_data: 'fb:edit_text' }
+      ],
+      [
+        { text: `↔️ Row: ${fd.perRow}/row`, callback_data: 'fb:toggle_row' },
+        { text: '💬 Toggle Text', callback_data: 'fb:toggle_text_menu' }
+      ],
+      [
+        { text: '🗑 Remove Button', callback_data: 'fb:del_btn_menu' }
+      ],
+      [
+        { text: '🚀 Broadcast', callback_data: 'fb:broadcast', style: 'success' },
+        { text: '❌ Cancel', callback_data: 'fb:cancel', style: 'danger' }
+      ]
+    ];
+
+    const text = previewLines.join('\n');
+    const markup = { reply_markup: { inline_keyboard: controls } };
+    if (fd.panelMessageId && Number(fd.panelChatId) === Number(chatId)) {
+      try {
+        await sendWithStyleFallback(
+          (o) => ctx.telegram.editMessageText(chatId, fd.panelMessageId, undefined, text, o),
+          markup
+        );
+        return;
+      } catch (err: any) {
+        if (isMessageNotModifiedError(err)) return;
+      }
+    }
+    const sent: any = await sendWithStyleFallback(
+      (o) => ctx.telegram.sendMessage(chatId, text, o),
+      markup
+    );
+    if (sent?.message_id) {
+      fd.panelChatId = Number(chatId);
+      fd.panelMessageId = Number(sent.message_id);
+      feedbackDrafts.set(userId, fd);
+    }
+  };
+
+  const sendAllFeedbackStats = async (ctx: any) => {
+    const userId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    if (!userId || !chatId) return;
+    // Strictly silent ignore for non-admins
+    if (!isAuthorizedAdmin(userId)) return;
+    try {
+      const tpl = getFeedbackTemplates();
+      const campaigns = db
+        .prepare(`SELECT * FROM feedback_campaigns WHERE status = 'sent' ORDER BY created_at DESC LIMIT 15`)
+        .all() as any[];
+      if (!campaigns.length) {
+        return ctx.reply('No feedback campaigns yet. Use /feed to create one.');
+      }
+      const lines: string[] = [tpl.summaryHeader, ''];
+      for (const camp of campaigns) {
+        let buttons: FeedbackButton[] = [];
+        try {
+          buttons = JSON.parse(camp.buttons_json || '[]');
+        } catch {
+          buttons = [];
+        }
+        const countsRows = db
+          .prepare(
+            `SELECT button_index, COUNT(*) AS cnt FROM feedback_responses WHERE campaign_id = ? GROUP BY button_index`
+          )
+          .all(camp.id) as Array<{ button_index: number; cnt: number }>;
+        const countMap = new Map<number, number>();
+        let total = 0;
+        for (const r of countsRows) {
+          countMap.set(Number(r.button_index), Number(r.cnt));
+          total += Number(r.cnt);
+        }
+        const shortPrompt = String(camp.prompt_text || '').replace(/\s+/g, ' ').slice(0, 70);
+        lines.push(`🆔 ${camp.id} • Sent: ${camp.sent_count} • Total: ${total}`);
+        lines.push(`"${shortPrompt}${String(camp.prompt_text || '').length > 70 ? '...' : ''}"`);
+        buttons.forEach((b, idx) => {
+          lines.push(`  • ${b.label}: ${countMap.get(idx) || 0}`);
+        });
+        lines.push('');
+      }
+      const out = lines.join('\n');
+      return ctx.reply(out.length > 3900 ? `${out.slice(0, 3897)}...` : out);
+    } catch (err: any) {
+      return ctx.reply(`❌ Could not load feedback stats: ${String(err?.message || 'DB error')}`);
+    }
+  };
+
+  bot.command('feed', async (ctx: any) => {
+    const userId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    if (!userId || !chatId) return;
+    // Strictly silent ignore for non-admins
+    if (!isAuthorizedAdmin(userId)) return;
+    const rawMsgText = String(ctx.message?.text || '').trim();
+    const feedArg = rawMsgText.replace(/^\/feed(?:@\w+)?\s*/i, '').trim().toLowerCase();
+    if (feedArg === 'all') {
+      return sendAllFeedbackStats(ctx);
+    }
+
+    const fd: FeedbackDraft = {
+      step: 'await_text',
+      promptText: '',
+      buttons: [],
+      perRow: 2,
+      panelChatId: Number(chatId),
+      panelMessageId: null
+    };
+    const sent: any = await ctx.telegram.sendMessage(
+      chatId,
+      '📣 Feedback Builder (/feed)\n\nSend the feedback message text:',
+      { reply_markup: { inline_keyboard: [[{ text: '❌ Cancel', callback_data: 'fb:cancel' }]] } }
+    );
+    if (sent?.message_id) fd.panelMessageId = Number(sent.message_id);
+    feedbackDrafts.set(userId, fd);
+    deleteMsgBackground(ctx, chatId, ctx.message?.message_id);
+  });
+
+  bot.command('feedall', async (ctx: any) => {
+    const userId = ctx.from?.id;
+    if (!userId || !isAuthorizedAdmin(userId)) return;
+    return sendAllFeedbackStats(ctx);
+  });
+
+  bot.command('feedback_all', async (ctx: any) => {
+    const userId = ctx.from?.id;
+    if (!userId || !isAuthorizedAdmin(userId)) return;
+    return sendAllFeedbackStats(ctx);
+  });
+
+  const finalizeFeedbackMessage = async (
+    ctx: any,
+    chatId: number,
+    messageId: number | null,
+    isMedia: boolean,
+    thankText: string
+  ) => {
+    if (!messageId) return;
+    if (isMedia) {
+      await ctx.telegram
+        .editMessageCaption(chatId, messageId, undefined, thankText, {
+          reply_markup: { inline_keyboard: [] }
+        })
+        .catch(() => {});
+    } else {
+      await ctx.telegram
+        .editMessageText(chatId, messageId, undefined, thankText, {
+          reply_markup: { inline_keyboard: [] }
+        })
+        .catch(() => {});
+    }
+  };
+
+  bot.action(/^fb:vote:([^:]+):(\d+)$/, async (ctx: any) => {
+    const userId = ctx.from?.id;
+    const match = ctx.match;
+    if (!userId || !match) return ctx.answerCbQuery().catch(() => {});
+    const campaignId = String(match[1]);
+    const btnIndex = Number(match[2]);
+    const cbMsg = ctx.callbackQuery?.message;
+    const chatId = Number(cbMsg?.chat?.id ?? userId);
+    const messageId = cbMsg?.message_id ? Number(cbMsg.message_id) : null;
+    const isMedia = Boolean(cbMsg?.photo || cbMsg?.video || cbMsg?.document || cbMsg?.animation);
+    const tpl = getFeedbackTemplates();
+
+    try {
+      const camp = db.prepare(`SELECT * FROM feedback_campaigns WHERE id = ?`).get(campaignId) as any;
+      if (!camp) {
+        await ctx.answerCbQuery('Inactive feedback.').catch(() => {});
+        return;
+      }
+      const existing = db
+        .prepare(`SELECT 1 FROM feedback_responses WHERE campaign_id = ? AND user_id = ?`)
+        .get(campaignId, Number(userId));
+      if (existing) {
+        await ctx.answerCbQuery(tpl.thankYouText.slice(0, 190)).catch(() => {});
+        await finalizeFeedbackMessage(ctx, chatId, messageId, isMedia, tpl.thankYouText);
+        return;
+      }
+
+      let buttons: FeedbackButton[] = [];
+      try {
+        buttons = JSON.parse(camp.buttons_json || '[]');
+      } catch {
+        buttons = [];
+      }
+      const chosenBtn = buttons[btnIndex];
+      const buttonLabel = chosenBtn ? chosenBtn.label : `Option ${btnIndex + 1}`;
+
+      // Optional per-button text-input flow (never hardcoded to a specific button name)
+      if (chosenBtn?.requireText) {
+        await ctx.answerCbQuery().catch(() => {});
+        const promptSent: any = await ctx.telegram
+          .sendMessage(chatId, tpl.promptText, {
+            reply_parameters: messageId ? { message_id: messageId } : undefined
+          })
+          .catch(() => ctx.telegram.sendMessage(chatId, tpl.promptText).catch(() => null));
+        feedbackTextWaiters.set(Number(userId), {
+          campaignId,
+          btnIndex,
+          buttonLabel,
+          chatId,
+          messageId,
+          isMedia,
+          promptMessageId: promptSent?.message_id ? Number(promptSent.message_id) : null
+        });
+        return;
+      }
+
+      db.prepare(
+        `INSERT OR IGNORE INTO feedback_responses (campaign_id, user_id, button_index, button_label, comment, chat_id, message_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).run(campaignId, Number(userId), btnIndex, buttonLabel, null, String(chatId), messageId);
+
+      await ctx.answerCbQuery(tpl.thankYouText.slice(0, 190)).catch(() => {});
+      await finalizeFeedbackMessage(ctx, chatId, messageId, isMedia, tpl.thankYouText);
+    } catch {
+      await ctx.answerCbQuery('Could not record feedback right now.').catch(() => {});
+    }
+  });
+
+  bot.action(/^fb:/, async (ctx: any) => {
+    const userId = ctx.from?.id;
+    const chatId = ctx.callbackQuery?.message?.chat?.id ?? ctx.chat?.id;
+    const data = String(ctx.callbackQuery?.data || '');
+    if (!userId || !chatId) return ctx.answerCbQuery().catch(() => {});
+    if (!isAuthorizedAdmin(userId)) return ctx.answerCbQuery().catch(() => {});
+    ctx.answerCbQuery().catch(() => {});
+
+    const fd = feedbackDrafts.get(userId);
+    if (data === 'fb:cancel') {
+      const oldMsgId = fd?.panelMessageId || ctx.callbackQuery?.message?.message_id;
+      feedbackDrafts.delete(userId);
+      if (oldMsgId) deleteMsgBackground(ctx, chatId, oldMsgId);
+      return ctx.reply('❌ Feedback canceled.').catch(() => {});
+    }
+    if (!fd) {
+      return ctx.reply('No active feedback draft. Send /feed to start.').catch(() => {});
+    }
+
+    if (data === 'fb:edit_text') {
+      fd.step = 'await_text';
+      feedbackDrafts.set(userId, fd);
+      return ctx.telegram
+        .editMessageText(chatId, fd.panelMessageId!, undefined, '✏️ Send the new feedback message text:', {
+          reply_markup: { inline_keyboard: [[{ text: '❌ Cancel', callback_data: 'fb:cancel' }]] }
+        })
+        .catch(() => {});
+    }
+
+    if (data === 'fb:add_btn') {
+      fd.step = 'await_btn_label';
+      feedbackDrafts.set(userId, fd);
+      return ctx.telegram
+        .editMessageText(
+          chatId,
+          fd.panelMessageId!,
+          undefined,
+          '➕ Send the button label (emoji optional):',
+          { reply_markup: { inline_keyboard: [[{ text: '🔙 Back', callback_data: 'fb:menu' }]] } }
+        )
+        .catch(() => {});
+    }
+
+    if (data === 'fb:menu') {
+      fd.step = 'menu';
+      fd.pendingBtnLabel = undefined;
+      fd.pendingBtnStyle = undefined;
+      feedbackDrafts.set(userId, fd);
+      return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+    }
+
+    if (data.startsWith('fb:color:')) {
+      const chosen = data.replace('fb:color:', '') as FeedbackButton['style'];
+      const validStyle = ['primary', 'danger', 'success', 'default'].includes(chosen) ? chosen : 'default';
+      fd.pendingBtnStyle = validStyle;
+      fd.step = 'await_btn_reqtext';
+      feedbackDrafts.set(userId, fd);
+      return sendWithStyleFallback(
+        (o) =>
+          ctx.telegram.editMessageText(
+            chatId,
+            fd.panelMessageId!,
+            undefined,
+            `💬 Ask user for text comment on "${fd.pendingBtnLabel || 'button'}"?`,
+            o
+          ),
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: '💬 Yes (Text Input)', callback_data: 'fb:reqtext:1', style: 'primary' },
+                { text: '⚡ No (Instant)', callback_data: 'fb:reqtext:0' }
+              ],
+              [{ text: '🔙 Back', callback_data: 'fb:menu' }]
+            ]
+          }
+        }
+      ).catch(() => {});
+    }
+
+    if (data === 'fb:reqtext:1' || data === 'fb:reqtext:0') {
+      const requireText = data === 'fb:reqtext:1';
+      if (fd.pendingBtnLabel) {
+        fd.buttons.push({
+          label: fd.pendingBtnLabel,
+          style: fd.pendingBtnStyle || 'default',
+          requireText
+        });
+        fd.pendingBtnLabel = undefined;
+        fd.pendingBtnStyle = undefined;
+      }
+      fd.step = 'menu';
+      feedbackDrafts.set(userId, fd);
+      return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+    }
+
+    if (data === 'fb:toggle_row') {
+      fd.perRow = fd.perRow === 1 ? 2 : fd.perRow === 2 ? 3 : 1;
+      feedbackDrafts.set(userId, fd);
+      return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+    }
+
+    if (data === 'fb:toggle_text_menu') {
+      if (!fd.buttons.length) {
+        return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+      }
+      fd.step = 'toggle_text';
+      feedbackDrafts.set(userId, fd);
+      const rows = fd.buttons.map((b, idx) => [
+        {
+          text: `${b.requireText ? '💬 ON' : '⚡ OFF'} — ${b.label}`,
+          callback_data: `fb:toggle_text:${idx}`
+        }
+      ]);
+      rows.push([{ text: '🔙 Back', callback_data: 'fb:menu' }]);
+      return ctx.telegram
+        .editMessageText(chatId, fd.panelMessageId!, undefined, 'Tap a button to toggle text input:', {
+          reply_markup: { inline_keyboard: rows }
+        })
+        .catch(() => {});
+    }
+
+    if (data.startsWith('fb:toggle_text:')) {
+      const idx = Number(data.replace('fb:toggle_text:', ''));
+      if (Number.isInteger(idx) && idx >= 0 && idx < fd.buttons.length) {
+        fd.buttons[idx].requireText = !fd.buttons[idx].requireText;
+      }
+      feedbackDrafts.set(userId, fd);
+      const rows = fd.buttons.map((b, i) => [
+        {
+          text: `${b.requireText ? '💬 ON' : '⚡ OFF'} — ${b.label}`,
+          callback_data: `fb:toggle_text:${i}`
+        }
+      ]);
+      rows.push([{ text: '🔙 Back', callback_data: 'fb:menu' }]);
+      return ctx.telegram
+        .editMessageText(chatId, fd.panelMessageId!, undefined, 'Tap a button to toggle text input:', {
+          reply_markup: { inline_keyboard: rows }
+        })
+        .catch(() => {});
+    }
+
+    if (data === 'fb:del_btn_menu') {
+      if (!fd.buttons.length) {
+        return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+      }
+      fd.step = 'delete_btn';
+      feedbackDrafts.set(userId, fd);
+      const delRows = fd.buttons.map((b, idx) => [
+        { text: `🗑 Remove: ${b.label}`, callback_data: `fb:del_btn:${idx}` }
+      ]);
+      delRows.push([{ text: '🔙 Back', callback_data: 'fb:menu' }]);
+      return ctx.telegram
+        .editMessageText(chatId, fd.panelMessageId!, undefined, 'Select a button to remove:', {
+          reply_markup: { inline_keyboard: delRows }
+        })
+        .catch(() => {});
+    }
+
+    if (data.startsWith('fb:del_btn:')) {
+      const idx = Number(data.replace('fb:del_btn:', ''));
+      if (Number.isInteger(idx) && idx >= 0 && idx < fd.buttons.length) {
+        fd.buttons.splice(idx, 1);
+      }
+      fd.step = 'menu';
+      feedbackDrafts.set(userId, fd);
+      return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+    }
+
+    if (data === 'fb:broadcast') {
+      if (!fd.promptText.trim()) {
+        return ctx.reply('⚠️ Please write a feedback message first.').catch(() => {});
+      }
+      if (fd.buttons.length < 1) {
+        return ctx.reply('⚠️ Please add at least 1 feedback button first.').catch(() => {});
+      }
+      const campaignId = `fb_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+      const buttonsCopy = [...fd.buttons];
+      const promptCopy = fd.promptText;
+      const perRowCopy = fd.perRow;
+      feedbackDrafts.delete(userId);
+
+      db.prepare(
+        `INSERT INTO feedback_campaigns (id, creator_id, prompt_text, buttons_json, per_row, status)
+         VALUES (?, ?, ?, ?, ?, 'sent')`
+      ).run(campaignId, Number(userId), promptCopy, JSON.stringify(buttonsCopy), perRowCopy);
+
+      const statusMsg: any = await ctx.telegram
+        .editMessageText(chatId, fd.panelMessageId!, undefined, `🚀 Broadcasting ${campaignId}...`)
+        .catch(() => ctx.telegram.sendMessage(chatId, `🚀 Broadcasting ${campaignId}...`));
+
+      const users = db
+        .prepare(`SELECT user_id FROM bot_users WHERE banned = 0`)
+        .all() as Array<{ user_id: number }>;
+      const markup = buildFeedbackButtonsMarkup(buttonsCopy, perRowCopy, campaignId);
+      let sentCount = 0;
+      let failedCount = 0;
+
+      for (const u of users) {
+        try {
+          await sendWithStyleFallback(
+            (o) => ctx.telegram.sendMessage(u.user_id, promptCopy, o),
+            { reply_markup: markup }
+          );
+          sentCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+        if ((sentCount + failedCount) % 15 === 0) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+      }
+
+      db.prepare(`UPDATE feedback_campaigns SET sent_count = ?, failed_count = ? WHERE id = ?`).run(
+        sentCount,
+        failedCount,
+        campaignId
+      );
+
+      const summary = `✅ Sent!\n🆔 ${campaignId}\n📨 Delivered: ${sentCount}\n⚠️ Failed: ${failedCount}\n\nUse /feedall to view counts.`;
+      if (statusMsg?.message_id) {
+        return ctx.telegram.editMessageText(chatId, statusMsg.message_id, undefined, summary).catch(() => {});
+      }
+      return ctx.reply(summary).catch(() => {});
+    }
+  });
+
+  bot.on('message', async (ctx: any, next) => {
+    const userId = ctx.from?.id;
+    const chatId = ctx.chat?.id;
+    const msg = ctx.message;
+    if (!userId || !chatId || !msg) return next();
+    const text = String(msg.text || msg.caption || '').trim();
+    if (!text || text.startsWith('/')) return next();
+
+    // 1. User follow-up comment for a feedback button with requireText enabled
+    const pendingComment = feedbackTextWaiters.get(Number(userId));
+    if (pendingComment) {
+      feedbackTextWaiters.delete(Number(userId));
+      const tpl = getFeedbackTemplates();
+      try {
+        db.prepare(
+          `INSERT OR IGNORE INTO feedback_responses (campaign_id, user_id, button_index, button_label, comment, chat_id, message_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          pendingComment.campaignId,
+          Number(userId),
+          pendingComment.btnIndex,
+          pendingComment.buttonLabel,
+          text.slice(0, 2000),
+          String(pendingComment.chatId),
+          pendingComment.messageId
+        );
+      } catch {}
+      await finalizeFeedbackMessage(
+        ctx,
+        pendingComment.chatId,
+        pendingComment.messageId,
+        pendingComment.isMedia,
+        tpl.thankYouText
+      );
+      if (pendingComment.promptMessageId) {
+        deleteMsgBackground(ctx, pendingComment.chatId, pendingComment.promptMessageId);
+      }
+      return ctx.reply(tpl.thankYouText).catch(() => {});
+    }
+
+    // 2. Admin /feed builder text input
+    const fd = feedbackDrafts.get(userId);
+    if (!fd || !isAuthorizedAdmin(userId)) return next();
+
+    if (fd.step === 'await_text') {
+      fd.promptText = text;
+      fd.step = 'menu';
+      feedbackDrafts.set(userId, fd);
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+    }
+
+    if (fd.step === 'await_btn_label') {
+      fd.pendingBtnLabel = text.slice(0, 60);
+      fd.step = 'await_btn_color';
+      feedbackDrafts.set(userId, fd);
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+      const colorRows = [
+        [
+          { text: '🔵 Primary', callback_data: 'fb:color:primary', style: 'primary' },
+          { text: '🔴 Danger', callback_data: 'fb:color:danger', style: 'danger' }
+        ],
+        [
+          { text: '🟢 Success', callback_data: 'fb:color:success', style: 'success' },
+          { text: '⚪ Default', callback_data: 'fb:color:default' }
+        ],
+        [{ text: '🔙 Back', callback_data: 'fb:menu' }]
+      ];
+      return sendWithStyleFallback(
+        (o) =>
+          ctx.telegram.editMessageText(
+            chatId,
+            fd.panelMessageId!,
+            undefined,
+            `🎨 Choose color for "${fd.pendingBtnLabel}":`,
+            o
+          ),
+        { reply_markup: { inline_keyboard: colorRows } }
+      ).catch(() => {});
+    }
+
+    return next();
   });
 
   bot.command('ai', async (ctx: any) => {
