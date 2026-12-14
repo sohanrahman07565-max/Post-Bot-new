@@ -4512,6 +4512,9 @@ async function editPanelMessage(ctx: any, chatId: any, messageId: any, rawText: 
 async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: any) {
   const built = buildFinalPostContent(draft);
   const hasMedia = draft.media_type !== 'none' && Boolean(draft.media_file_id);
+  const hasCustomEmojiEntities =
+    Array.isArray(built.entities) &&
+    built.entities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id);
   const useHtml = Boolean(built.html && built.html.includes('<tg-emoji'));
 
   const sendMedia = (opts: any) => {
@@ -4531,16 +4534,27 @@ async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: an
   };
 
   if (hasMedia) {
-    const htmlOpts = {
-      caption: built.html || undefined,
-      parse_mode: 'HTML' as const,
-      reply_markup: built.replyMarkup
-    };
     const entOpts = {
       caption: built.text || undefined,
       caption_entities: built.text && built.entities.length ? built.entities : undefined,
       reply_markup: built.replyMarkup
     };
+    const htmlOpts = {
+      caption: built.html || undefined,
+      parse_mode: 'HTML' as const,
+      reply_markup: built.replyMarkup
+    };
+    // Prefer exact native UTF-16 caption_entities whenever custom_emoji entities are already present
+    if (hasCustomEmojiEntities) {
+      try {
+        const res = await sendMedia(entOpts);
+        if (res) return res;
+      } catch (err: any) {
+        if (!useHtml || !/entity|offset|custom_emoji/i.test(String(err?.description || err?.message || ''))) {
+          throw err;
+        }
+      }
+    }
     if (useHtml) {
       try {
         const res = await sendMedia(htmlOpts);
@@ -4555,14 +4569,27 @@ async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: an
     if (res) return res;
   }
 
-  const textHtmlOpts = {
-    parse_mode: 'HTML' as const,
-    reply_markup: built.replyMarkup
-  };
   const textEntOpts = {
     entities: built.text && built.entities.length ? built.entities : undefined,
     reply_markup: built.replyMarkup
   };
+  const textHtmlOpts = {
+    parse_mode: 'HTML' as const,
+    reply_markup: built.replyMarkup
+  };
+  // Prefer exact native UTF-16 entities whenever custom_emoji entities are already present
+  if (hasCustomEmojiEntities) {
+    try {
+      return await sendWithStyleFallback(
+        (o) => ctx.telegram.sendMessage(sourceChatId, built.text || '(Empty)', o),
+        textEntOpts
+      );
+    } catch (err: any) {
+      if (!useHtml || !/entity|offset|custom_emoji/i.test(String(err?.description || err?.message || ''))) {
+        throw err;
+      }
+    }
+  }
   if (useHtml) {
     try {
       return await sendWithStyleFallback(
