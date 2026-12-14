@@ -9769,6 +9769,33 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         },
         required: ['action']
       }
+    },
+    {
+      name: 'send_workspace_file',
+      description:
+        'Send a file or zipped project folder from the user/admin HOME workspace (`~/` or `~/users/<userId>/...`) directly to Telegram via sendDocument. Use this whenever an authorized user/admin asks for their own uploaded/edited bot file or project folder. Strictly blocks host bot core source files.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          targetUserId: {
+            type: Type.STRING,
+            description: 'Optional owner user ID to target ~/users/<targetUserId> (defaults to current user).'
+          },
+          projectFolder: {
+            type: Type.STRING,
+            description: 'Optional project subfolder name inside ~/users/<targetUserId> or HOME.'
+          },
+          filePath: {
+            type: Type.STRING,
+            description: 'Relative path to the file or folder to send (e.g. "bot.py", "index.js", "mybot", or "." to zip the project folder).'
+          },
+          caption: {
+            type: Type.STRING,
+            description: 'Optional short caption in the user language.'
+          }
+        },
+        required: []
+      }
     }
   ];
 
@@ -9909,7 +9936,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       trigger_bot_command: 'admins',
       triggerBotCommand: 'admins',
       manage_project_file: 'admins',
-      manage_user_bot: 'admins'
+      manage_user_bot: 'admins',
+      send_workspace_file: 'admins'
     };
 
     const requiredToolPerm = TOOL_PERMISSION_MAP[name];
@@ -11966,6 +11994,140 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       });
     }
 
+    if (name === 'send_workspace_file') {
+      onActivity?.({ phase: 'working', toolName: name, detail: 'Sending file...' });
+      const homeDir = path.resolve(getTerminalHomeDir());
+      const rootDir = path.resolve(process.cwd());
+      const safeUid = String(args.targetUserId || userId).replace(/[^A-Za-z0-9._-]+/g, '_');
+      const rawFolder = String(args.projectFolder || '').trim().replace(/^[/\\]+/, '');
+      const rawFile = String(args.filePath || '').trim().replace(/^~(?=\/|$)/, '');
+      const userBase = path.resolve(homeDir, 'users', safeUid);
+      const baseCandidates = [
+        rawFolder ? path.resolve(userBase, rawFolder) : '',
+        rawFolder ? path.resolve(homeDir, rawFolder) : '',
+        userBase,
+        homeDir
+      ].filter(Boolean);
+
+      let targetPath = '';
+      if (rawFile) {
+        if (path.isAbsolute(rawFile)) {
+          targetPath = path.resolve(rawFile);
+        } else {
+          for (const base of baseCandidates) {
+            const candidate = path.resolve(base, rawFile);
+            if (fs.existsSync(candidate)) {
+              targetPath = candidate;
+              break;
+            }
+          }
+          if (!targetPath) {
+            // Search up to 3 levels deep inside userBase then homeDir for matching filename
+            const targetBaseName = path.basename(rawFile).toLowerCase();
+            const searchDirs = [userBase, homeDir];
+            for (const sDir of searchDirs) {
+              if (!fs.existsSync(sDir) || targetPath) break;
+              const q: Array<{ dir: string; depth: number }> = [{ dir: sDir, depth: 0 }];
+              while (q.length > 0 && !targetPath) {
+                const { dir, depth } = q.shift()!;
+                if (depth > 3) continue;
+                let entries: fs.Dirent[] = [];
+                try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+                for (const ent of entries) {
+                  if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === '__pycache__' || ent.name === '.uploads') continue;
+                  const full = path.join(dir, ent.name);
+                  if (ent.name.toLowerCase() === targetBaseName) {
+                    targetPath = full;
+                    break;
+                  }
+                  if (ent.isDirectory()) q.push({ dir: full, depth: depth + 1 });
+                }
+              }
+            }
+          }
+        }
+      } else {
+        targetPath = rawFolder && fs.existsSync(path.resolve(userBase, rawFolder))
+          ? path.resolve(userBase, rawFolder)
+          : fs.existsSync(userBase)
+            ? userBase
+            : homeDir;
+      }
+
+      if (!targetPath || !fs.existsSync(targetPath)) {
+        return { ok: false, error: `File or folder not found in your HOME workspace: ${rawFile || rawFolder || '~'}` };
+      }
+      // Strictly keep inside HOME workspace (never allow host bot core source files)
+      const homePrefix = homeDir.endsWith(path.sep) ? homeDir : homeDir + path.sep;
+      const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : rootDir + path.sep;
+      const inHome = targetPath === homeDir || targetPath.startsWith(homePrefix);
+      const inHostRoot = targetPath === rootDir || targetPath.startsWith(rootPrefix);
+      if (!inHome || (inHostRoot && !inHome)) {
+        return { ok: false, error: 'Protected: only files inside your HOME workspace (~) can be sent. Host bot core source files are protected.' };
+      }
+
+      const targetChatId = ctx?.chat?.id || userId;
+      const caption = String(args.caption || '').trim().slice(0, 900);
+      const relDisplay = `~/${path.relative(homeDir, targetPath) || ''}`;
+      const stat = fs.statSync(targetPath);
+
+      if (stat.isFile()) {
+        const fileName = path.basename(targetPath);
+        if (stat.size > 45 * 1024 * 1024) {
+          return { ok: false, error: `File is too large for Telegram (${Math.round(stat.size / (1024 * 1024))}MB > 45MB).` };
+        }
+        try {
+          await ctx.telegram.sendDocument(
+            targetChatId,
+            { source: targetPath, filename: fileName },
+            caption ? { caption } : undefined
+          );
+          return { ok: true, sent: true, path: relDisplay, fileName, bytes: stat.size };
+        } catch (err: any) {
+          return { ok: false, error: `Failed to send file: ${err?.description || err?.message || 'Telegram error'}` };
+        }
+      }
+
+      // Directory -> zip using python3 zipfile (skipping node_modules/.git/__pycache__/.uploads)
+      const folderLabel = path.basename(targetPath) || 'workspace';
+      const zipFileName = `${folderLabel.replace(/[^A-Za-z0-9._-]+/g, '_') || 'project'}.zip`;
+      const tmpZip = path.join('/tmp', `ws_export_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.zip`);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const pyCode = [
+            'import os, sys, zipfile',
+            'src, dst = sys.argv[1], sys.argv[2]',
+            'skip = {"node_modules", ".git", "__pycache__", ".uploads"}',
+            'with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zf:',
+            '  for root, dirs, files in os.walk(src):',
+            '    dirs[:] = [d for d in dirs if d not in skip]',
+            '    for f in files:',
+            '      full = os.path.join(root, f)',
+            '      arc = os.path.relpath(full, src)',
+            '      zf.write(full, arc)'
+          ].join('\n');
+          execFile('python3', ['-c', pyCode, targetPath, tmpZip], { timeout: 25000 }, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+        const zStat = fs.statSync(tmpZip);
+        if (zStat.size > 45 * 1024 * 1024) {
+          return { ok: false, error: `Zipped folder is too large for Telegram (${Math.round(zStat.size / (1024 * 1024))}MB > 45MB).` };
+        }
+        await ctx.telegram.sendDocument(
+          targetChatId,
+          { source: tmpZip, filename: zipFileName },
+          caption ? { caption } : undefined
+        );
+        return { ok: true, sent: true, zipped: true, path: relDisplay, fileName: zipFileName, bytes: zStat.size };
+      } catch (err: any) {
+        return { ok: false, error: `Failed to zip/send folder: ${err?.description || err?.message || 'Error'}` };
+      } finally {
+        try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch {}
+      }
+    }
+
     if (name === 'manage_user_bot') {
       const rawAction = String(args.action || 'list').toLowerCase();
       const action: 'list' | 'start' | 'restart' | 'stop' | 'logs' =
@@ -12250,6 +12412,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (low.includes('extracting')) return '📂 Extracting archive...';
       if (low.includes('reading file') || low.includes('checking file')) return '📄 Reading files...';
       if (low.includes('editing file')) return '✏️ Editing files...';
+      if (low.includes('sending file')) return '📤 Sending file...';
       if (low.includes('restarting bot')) return '🔄 Restarting bot...';
       if (low.includes('starting bot')) return '🚀 Starting bot...';
       if (low.includes('stopping bot')) return '⏹ Stopping bot...';
@@ -12448,7 +12611,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '5. If the admin asks (by text or voice) to exit, cancel, stop, end, or close AI Mode / this chat (e.g., "exit", "cancel", "stop", "chat cancel koro", "বন্ধ করো", "এক্সিট করো"), call exit_ai_agent and confirm briefly.',
       '6. STRICT SAME-LANGUAGE RULE: Always reply in the EXACT SAME language the admin uses in text or voice (if Bengali -> reply ONLY in natural Bengali script; if Banglish -> Banglish; if English -> English). NEVER reply in Korean, Chinese, Japanese, Russian, or any unrelated foreign language. When listening to voice messages, treat Bengali (বাংলা) and English as primary languages.',
       '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
-      '8. You also have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). Main bot core source files are strictly protected. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/logs, and (d) clearly confirm that changes were applied and the bot restarted successfully (or explain any error/missing item step by step). When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
+      '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot file or updated project file from `HOME`, locate it and call `send_workspace_file`, then reply clearly in the user\'s language (Bengali if they wrote in Bengali). When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/logs, and (d) clearly confirm that changes were applied and the bot restarted successfully (or explain any error/missing item step by step). When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
       '',
       '=== SAVED AI INSTRUCTIONS (FOLLOW ALL ACTIVE RULES & MEMORY POINTS) ===',
       combinedInstructions

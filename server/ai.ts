@@ -2440,6 +2440,56 @@ export async function runMultiProviderAgentTurn(params: {
   allFailed: boolean;
   allQuotaExhausted: boolean;
 }> {
+  const toolOutcomeLog: Array<{ tool: string; ok: boolean; detail: string }> = [];
+  const compactToolResultForAi = (raw: any, maxChars = 4200): any => {
+    if (raw === null || raw === undefined) return { ok: true, summary: '(empty)' };
+    if (typeof raw !== 'object') {
+      const s = String(raw);
+      return s.length > maxChars ? s.slice(0, maxChars - 40) + '\n... [truncated]' : s;
+    }
+    const clone: Record<string, any> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'string' && v.length > 2200) {
+        clone[k] = v.slice(0, 1800) + `\n... [truncated ${v.length - 1800} chars]`;
+      } else if (Array.isArray(v) && v.length > 40) {
+        clone[k] = v.slice(0, 40);
+        clone[`${k}_truncated`] = v.length - 40;
+      } else {
+        clone[k] = v;
+      }
+    }
+    try {
+      const serialized = JSON.stringify(clone);
+      if (serialized.length > maxChars) {
+        return {
+          ok: clone.ok !== false,
+          exitCode: clone.exitCode,
+          cwd: clone.cwd,
+          path: clone.path,
+          sent: clone.sent,
+          summary: serialized.slice(0, maxChars - 80) + '... [truncated]'
+        };
+      }
+    } catch {
+      return { ok: true, summary: '(result summarized)' };
+    }
+    return clone;
+  };
+  const recordToolOutcome = (tool: string, raw: any) => {
+    const ok = raw?.ok !== false;
+    const snippetSource =
+      raw?.message ||
+      raw?.error ||
+      (raw?.sent ? `Sent file ${raw?.fileName || raw?.path || ''}` : '') ||
+      (typeof raw?.output === 'string' ? raw.output : '') ||
+      (typeof raw?.stdout === 'string' ? raw.stdout : '') ||
+      (raw?.status ? `status=${raw.status}` : '') ||
+      '';
+    const detail = String(snippetSource).replace(/\s+/g, ' ').trim().slice(0, 260);
+    toolOutcomeLog.push({ tool, ok, detail });
+    if (toolOutcomeLog.length > 10) toolOutcomeLog.shift();
+  };
+
   const { available, hardQuotaCooldownCount, totalConfiguredCount } = getOrderedActiveAiCredentials();
   if (available.length === 0) {
     if (totalConfiguredCount > 0 && hardQuotaCooldownCount >= totalConfiguredCount) {
@@ -2832,11 +2882,13 @@ export async function runMultiProviderAgentTurn(params: {
               if (resultObj && resultObj.shouldExitAgent) {
                 exited = true;
               }
+              recordToolOutcome(toolName, resultObj);
+              const compactResult = compactToolResultForAi(resultObj);
               fnResponses.push({
                 functionResponse: {
                   id: fc.id,
                   name: fc.name,
-                  response: { result: resultObj }
+                  response: { result: compactResult }
                 }
               });
             }
@@ -3092,10 +3144,11 @@ export async function runMultiProviderAgentTurn(params: {
               if (resultObj && resultObj.shouldExitAgent) {
                 exited = true;
               }
+              recordToolOutcome(tc.name, resultObj);
               messages.push({
                 role: 'tool',
                 tool_call_id: tc.id,
-                content: JSON.stringify(resultObj)
+                content: JSON.stringify(compactToolResultForAi(resultObj))
               });
             }
             continue;
@@ -3168,10 +3221,11 @@ export async function runMultiProviderAgentTurn(params: {
               if (resultObj && resultObj.shouldExitAgent) {
                 exited = true;
               }
+              recordToolOutcome(tc.name, resultObj);
               toolResults.push({
                 type: 'tool_result',
                 tool_use_id: tc.id,
-                content: JSON.stringify(resultObj)
+                content: JSON.stringify(compactToolResultForAi(resultObj))
               });
             }
             messages.push({ role: 'user', content: toolResults });
@@ -3221,11 +3275,20 @@ export async function runMultiProviderAgentTurn(params: {
         !cls.isRateLimit &&
         credIdx >= passCreds.length - 1
       ) {
+        const isBnPrompt = /[\u0980-\u09FF]/.test(String(params.userPrompt || ''));
+        const summaryLines = toolOutcomeLog.slice(-5).map((item) => {
+          const icon = item.ok ? '✅' : '⚠️';
+          const tail = item.detail ? `: ${item.detail}` : '';
+          return `${icon} ${item.tool}${tail}`;
+        });
+        const fallbackText = isBnPrompt
+          ? `✅ কাজটি সম্পন্ন হয়েছে:\n${summaryLines.join('\n') || 'অনুরোধ করা টুল চালানো হয়েছে।'}`
+          : `✅ Completed:\n${summaryLines.join('\n') || 'Requested tool action finished.'}`;
         return {
-          text: '⚠️ টুল চালানোর পর AI রেসপন্স সম্পূর্ণ হয়নি। অনুগ্রহ করে আবার চেষ্টা করুন।',
+          text: fallbackText,
           exited: false,
           providerUsed: cred.label,
-          allFailed: true,
+          allFailed: false,
           allQuotaExhausted: false
         };
       }

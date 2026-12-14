@@ -2001,8 +2001,14 @@ export default function App() {
           termLastSeqRef.current = incoming.length ? incoming[incoming.length - 1].seq : 0;
           if (incoming.length) scrollTerminalToBottom();
         } else if (incoming.length > 0) {
-          setTermLines((prev) => [...prev, ...incoming].slice(-1000));
-          termLastSeqRef.current = incoming[incoming.length - 1].seq;
+          setTermLines((prev) => {
+            const seen = new Set(prev.map((l) => l.seq));
+            const uniqueNew = incoming.filter((l: any) => l && !seen.has(l.seq));
+            if (uniqueNew.length === 0) return prev;
+            return [...prev, ...uniqueNew].sort((a, b) => a.seq - b.seq).slice(-1000);
+          });
+          const maxSeq = Math.max(...incoming.map((l: any) => Number(l?.seq) || 0));
+          if (maxSeq > termLastSeqRef.current) termLastSeqRef.current = maxSeq;
           scrollTerminalToBottom();
         }
         setTermSessions((prev) => {
@@ -2124,9 +2130,26 @@ export default function App() {
           });
           return;
         }
+        if (!resp.ok) {
+          const errMsg = String(data?.error || data?.immediateOutput || `Request failed (HTTP ${resp.status})`);
+          setTermLines((prev) => [
+            ...prev,
+            { seq: termLastSeqRef.current + 0.5, type: 'stderr', text: errMsg, ts: new Date().toISOString() }
+          ]);
+          scrollTerminalToBottom();
+          return;
+        }
         await pollActiveTerminalSession(sid, false);
-      } catch {
-        // Ignore
+        // Fast follow-up poll so short commands display output without waiting for the slow idle interval
+        window.setTimeout(() => {
+          pollActiveTerminalSession(sid, false);
+        }, 250);
+      } catch (err: any) {
+        const errMsg = String(err?.message || 'Terminal request failed (network error).');
+        setTermLines((prev) => [
+          ...prev,
+          { seq: termLastSeqRef.current + 0.5, type: 'stderr', text: errMsg, ts: new Date().toISOString() }
+        ]);
       }
       scrollTerminalToBottom();
     },

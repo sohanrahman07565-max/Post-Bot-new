@@ -1193,18 +1193,21 @@ export function startCommandInSession(
   const cmdLower = parts[0].toLowerCase();
   const args = parts.slice(1);
 
-  if (cmdLower === 'clear' || cmdLower === 'cls') {
+  const hasShellChain = /[;&|]/.test(cmd);
+
+  if ((cmdLower === 'clear' || cmdLower === 'cls') && !hasShellChain) {
     session.lines = [];
     session.updatedAt = new Date().toISOString();
     return { ok: true, session: toSummary(session), cleared: true, exitCode: 0 };
   }
 
-  if (cmdLower === 'exit') {
-    appendLine(session, 'sys', 'Session idle. Use × in header to close this tab.');
-    return { ok: true, session: toSummary(session), exitCode: 0 };
+  if (cmdLower === 'exit' && !hasShellChain) {
+    const msg = 'Session idle. Use × in header to close this tab.';
+    appendLine(session, 'sys', msg);
+    return { ok: true, session: toSummary(session), immediateOutput: msg, exitCode: 0 };
   }
 
-  if (cmdLower === 'cd') {
+  if (cmdLower === 'cd' && !hasShellChain) {
     const target = args[0] || '~';
     const expanded = target === '~' ? TERM_HOME : target.replace(/^~(?=\/|$)/, TERM_HOME);
     let resolved = path.resolve(session.cwd, expanded);
@@ -1252,7 +1255,6 @@ export function startCommandInSession(
   // Termux-style `pkg` compatibility guidance & safe mapping to Linux `apt` / `python3` / built-in `nano`
   // Only intercept single unchained `pkg` commands here; chained commands (`pkg update && pkg upgrade -y`, pipes, etc.)
   // fall through to bash where our real `pkg()` shell function executes every step in full.
-  const hasShellChain = /[;&|]/.test(cmd);
   if (cmdLower === 'pkg' && !hasShellChain) {
     const sub = (args[0] || '').toLowerCase();
     const rest = args.slice(1);
@@ -1528,6 +1530,9 @@ function runShellCommand(
       PATH: mergedPath,
       DEBIAN_FRONTEND: 'noninteractive',
       PYTHONUNBUFFERED: '1',
+      NPM_CONFIG_LOGLEVEL: 'notice',
+      NPM_CONFIG_AUDIT: 'false',
+      NPM_CONFIG_FUND: 'false',
       TERM: 'xterm-256color',
       FORCE_COLOR: '0',
       CI: 'true'
@@ -1601,6 +1606,8 @@ function runShellCommand(
       appendLine(session, 'sys', `[process terminated: ${signal}]`);
     } else if (exitCode !== 0) {
       appendLine(session, 'sys', `[exit ${exitCode}]`);
+    } else if (captured.length === 0) {
+      appendLine(session, 'sys', '[exit 0]');
     }
     if (session.child === child) {
       session.child = null;
