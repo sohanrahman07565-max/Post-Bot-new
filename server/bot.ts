@@ -2179,11 +2179,22 @@ async function deleteMsgNow(ctx: any, chatId: any, messageId: any) {
   await ctx.telegram.deleteMessage(chatId, Number(messageId)).catch(() => {});
 }
 
+function preserveForwardSource(btnDraft: any = {}) {
+  if (!btnDraft || typeof btnDraft !== 'object') return {};
+  const keep: Record<string, any> = {};
+  if (btnDraft.forward_source_chat_id != null) keep.forward_source_chat_id = Number(btnDraft.forward_source_chat_id);
+  if (btnDraft.forward_source_message_id != null) keep.forward_source_message_id = Number(btnDraft.forward_source_message_id);
+  if (btnDraft.forward_source_has_custom_emoji) keep.forward_source_has_custom_emoji = true;
+  return keep;
+}
+
 function snapshotAndResetDraft(ctx: any, userId: number, fallbackChatId: any = null) {
   const draft = getOrCreateDraft(userId);
   const chatId = resolveChatIdFromCtx(ctx, draft, fallbackChatId);
   const previewId = draft.preview_message_id || null;
   const panelId = draft.panel_message_id || null;
+  const forwardSourceChatId = draft.btn_draft?.forward_source_chat_id || chatId;
+  const forwardSourceMsgId = draft.btn_draft?.forward_source_message_id || null;
 
   saveDraft(userId, {
     step: 'idle',
@@ -2205,12 +2216,19 @@ function snapshotAndResetDraft(ctx: any, userId: number, fallbackChatId: any = n
     posted_target_title: null
   });
 
-  return { chatId, previewId, panelId };
+  return { chatId, previewId, panelId, forwardSourceChatId, forwardSourceMsgId };
 }
 
 async function clearDraftAndMessagesNow(ctx: any, userId: number, fallbackChatId: any = null) {
   const snap = snapshotAndResetDraft(ctx, userId, fallbackChatId);
-  deleteMessagesBackground(ctx, snap.chatId, [snap.previewId, snap.panelId]);
+  const ids = [snap.previewId, snap.panelId];
+  if (snap.forwardSourceMsgId && Number(snap.forwardSourceChatId) === Number(snap.chatId)) {
+    ids.push(snap.forwardSourceMsgId);
+  }
+  deleteMessagesBackground(ctx, snap.chatId, ids);
+  if (snap.forwardSourceMsgId && Number(snap.forwardSourceChatId) !== Number(snap.chatId)) {
+    deleteMsgBackground(ctx, snap.forwardSourceChatId, snap.forwardSourceMsgId);
+  }
   return snap;
 }
 
@@ -4732,8 +4750,32 @@ async function forwardBotPostToTarget(ctx: any, userId: number, target: any) {
   }
 
   let sentToTarget: any = null;
+  const forwardSourceChatId = draft.btn_draft?.forward_source_chat_id;
+  const forwardSourceMsgId = draft.btn_draft?.forward_source_message_id;
+  const hasCustomButtons = Array.isArray(draft.custom_buttons) && draft.custom_buttons.length > 0;
+  const hasCustomEmoji =
+    Boolean(draft.btn_draft?.forward_source_has_custom_emoji) ||
+    (Array.isArray(draft.raw_entities) && draft.raw_entities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id)) ||
+    (Array.isArray(draft.rendered_entities) && draft.rendered_entities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id));
+
   try {
-    sentToTarget = await createBotSourcePostMessage(ctx, target.chat_id, draft);
+    // Keep Create Post on Telegram's forward system so premium/custom emojis stay intact
+    if (forwardSourceChatId && forwardSourceMsgId && !hasCustomButtons && (hasCustomEmoji || draft.rendered_text === draft.raw_text)) {
+      try {
+        sentToTarget = await ctx.telegram.forwardMessage(
+          target.chat_id,
+          forwardSourceChatId,
+          Number(forwardSourceMsgId)
+        );
+        // Clean up the deferred user source message after forwarding succeeded
+        deleteMsgBackground(ctx, forwardSourceChatId, forwardSourceMsgId);
+      } catch (_fwdErr) {
+        sentToTarget = null;
+      }
+    }
+    if (!sentToTarget) {
+      sentToTarget = await createBotSourcePostMessage(ctx, target.chat_id, draft);
+    }
   } catch (err: any) {
     return sendPanelMessage(
       ctx,
@@ -5119,7 +5161,8 @@ async function openArrangeButtonsMenu(ctx: any, userId: number) {
 }
 
 async function openPostNowMenu(ctx: any, userId: number) {
-  saveDraft(userId, { step: 'post_now_menu', btn_draft: {} });
+  const curDraft = getOrCreateDraft(userId);
+  saveDraft(userId, { step: 'post_now_menu', btn_draft: preserveForwardSource(curDraft.btn_draft) });
   const text = formatMessageTemplate('post_now_menu', getCtxUserVars(ctx));
 
   return sendPanelMessage(ctx, userId, text, {
@@ -5142,7 +5185,8 @@ async function openChannelSelectionStep(ctx: any, userId: number) {
     );
   }
 
-  saveDraft(userId, { step: 'select_channel', btn_draft: {} });
+  const curDraft = getOrCreateDraft(userId);
+  saveDraft(userId, { step: 'select_channel', btn_draft: preserveForwardSource(curDraft.btn_draft) });
 
   const rows = targets.map((t: any) => [
     applyMappedEmojiToButton({
@@ -17192,6 +17236,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       (mediaType !== draft.media_type || mediaFileId !== draft.media_file_id);
 
     const transformed = transformPostEmojis(rawText, rawEntities, { isRefresh: false });
+    const hasCustomEmoji =
+      Array.isArray(rawEntities) &&
+      rawEntities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id);
     incrementUserUses(userId);
 
     saveDraft(userId, {
@@ -17204,7 +17251,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       rendered_entities: transformed.entities,
       used_combinations: [transformed.combinationKey],
       custom_buttons: draft.custom_buttons || [],
-      btn_draft: {}
+      btn_draft: {
+        forward_source_chat_id: Number(chatId),
+        forward_source_message_id: Number(msg.message_id),
+        forward_source_has_custom_emoji: hasCustomEmoji
+      }
     });
 
     logActivityEvent({
@@ -17216,7 +17267,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       details: `Created post draft (${mediaType}) manually: "${rawText.slice(0, 80)}"`
     });
 
-    deleteMsgBackground(ctx, chatId, msg.message_id);
+    // Keep original message intact when it contains custom_emoji so Create Post can forward it faithfully
+    if (!hasCustomEmoji) {
+      deleteMsgBackground(ctx, chatId, msg.message_id);
+    }
     return upsertPostEditorMessage(ctx, userId, {
       mediaChanged,
       previousPanelId: draft.preview_message_id ? null : draft.panel_message_id
