@@ -1991,9 +1991,15 @@ function renderEntitiesToTelegramHtml(text: string, entities: any[] = []): strin
 
 function buildFinalPostContent(draft: any) {
   const rawText = draft.rendered_text || draft.raw_text || '';
-  const rawEntities = Array.isArray(draft.rendered_text ? draft.rendered_entities : draft.raw_entities)
-    ? [...(draft.rendered_text ? draft.rendered_entities : draft.raw_entities)]
-    : [];
+  const renderedEnts = Array.isArray(draft.rendered_entities) ? draft.rendered_entities : [];
+  const origEnts = Array.isArray(draft.raw_entities) ? draft.raw_entities : [];
+  const rawEntities = draft.rendered_text
+    ? renderedEnts.length > 0
+      ? [...renderedEnts]
+      : draft.rendered_text === draft.raw_text
+        ? [...origEnts]
+        : []
+    : [...origEnts];
 
   const converted = rawText
     ? applyPremiumEmojis(rawText, rawEntities, { darkBold: false, normalizeBullets: false })
@@ -4508,18 +4514,7 @@ async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: an
   const hasMedia = draft.media_type !== 'none' && Boolean(draft.media_file_id);
   const useHtml = Boolean(built.html && built.html.includes('<tg-emoji'));
 
-  if (hasMedia) {
-    const opts = useHtml
-      ? {
-          caption: built.html || undefined,
-          parse_mode: 'HTML' as const,
-          reply_markup: built.replyMarkup
-        }
-      : {
-          caption: built.text || undefined,
-          caption_entities: built.text && built.entities.length ? built.entities : undefined,
-          reply_markup: built.replyMarkup
-        };
+  const sendMedia = (opts: any) => {
     if (draft.media_type === 'photo')
       return sendWithStyleFallback((o) => ctx.telegram.sendPhoto(sourceChatId, draft.media_file_id, o), opts);
     if (draft.media_type === 'video')
@@ -4532,19 +4527,57 @@ async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: an
       return sendWithStyleFallback((o) => ctx.telegram.sendVoice(sourceChatId, draft.media_file_id, o), opts);
     if (draft.media_type === 'animation')
       return sendWithStyleFallback((o) => ctx.telegram.sendAnimation(sourceChatId, draft.media_file_id, o), opts);
+    return null;
+  };
+
+  if (hasMedia) {
+    const htmlOpts = {
+      caption: built.html || undefined,
+      parse_mode: 'HTML' as const,
+      reply_markup: built.replyMarkup
+    };
+    const entOpts = {
+      caption: built.text || undefined,
+      caption_entities: built.text && built.entities.length ? built.entities : undefined,
+      reply_markup: built.replyMarkup
+    };
+    if (useHtml) {
+      try {
+        const res = await sendMedia(htmlOpts);
+        if (res) return res;
+      } catch (err: any) {
+        if (!/can't parse entities|unsupported start tag|entity/i.test(String(err?.description || err?.message || ''))) {
+          throw err;
+        }
+      }
+    }
+    const res = await sendMedia(entOpts);
+    if (res) return res;
   }
 
+  const textHtmlOpts = {
+    parse_mode: 'HTML' as const,
+    reply_markup: built.replyMarkup
+  };
+  const textEntOpts = {
+    entities: built.text && built.entities.length ? built.entities : undefined,
+    reply_markup: built.replyMarkup
+  };
+  if (useHtml) {
+    try {
+      return await sendWithStyleFallback(
+        (o) => ctx.telegram.sendMessage(sourceChatId, built.html || '(Empty)', o),
+        textHtmlOpts
+      );
+    } catch (err: any) {
+      if (!/can't parse entities|unsupported start tag|entity/i.test(String(err?.description || err?.message || ''))) {
+        throw err;
+      }
+    }
+  }
   return sendWithStyleFallback(
-    (o) => ctx.telegram.sendMessage(sourceChatId, (useHtml ? built.html : built.text) || '(Empty)', o),
-    useHtml
-      ? {
-          parse_mode: 'HTML' as const,
-          reply_markup: built.replyMarkup
-        }
-      : {
-          entities: built.text && built.entities.length ? built.entities : undefined,
-          reply_markup: built.replyMarkup
-        }
+    (o) => ctx.telegram.sendMessage(sourceChatId, built.text || '(Empty)', o),
+    textEntOpts
   );
 }
 
