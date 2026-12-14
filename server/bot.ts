@@ -4509,6 +4509,168 @@ async function editPanelMessage(ctx: any, chatId: any, messageId: any, rawText: 
   }
 }
 
+/**
+ * Convert a JS string index (code point / char index) to UTF-16 code unit index,
+ * required by Telegram Bot API MessageEntity offset & length.
+ */
+function toUtf16Offset(str: string, charIndex: number): number {
+  let utf16 = 0;
+  let i = 0;
+  for (const ch of String(str || '')) {
+    if (i >= charIndex) break;
+    utf16 += ch.length; // surrogate pair has length 2 in UTF-16
+    i += 1;
+  }
+  return utf16;
+}
+
+/**
+ * Extract custom_emoji entities from a Telegram message (text or caption),
+ * or parse <tg-emoji emoji-id="12345">EMOJI</tg-emoji> into plain text + custom_emoji entities.
+ */
+function extractCustomEmojiPayload(msgOrText: any, existingEntities: any[] = []) {
+  // Case 1: HTML-like <tg-emoji emoji-id="...">...</tg-emoji> string passed
+  if (typeof msgOrText === 'string' && msgOrText.includes('<tg-emoji')) {
+    let cleanText = '';
+    const entities: any[] = [];
+    const regex = /<tg-emoji\s+emoji-id=["']?(\d+)["']?\s*>([\s\S]*?)<\/tg-emoji>/gi;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = regex.exec(msgOrText)) !== null) {
+      cleanText += msgOrText.slice(lastIndex, match.index);
+      const customEmojiId = match[1];
+      const fallbackEmoji = match[2];
+      const offset = cleanText.length; // UTF-16 offset
+      cleanText += fallbackEmoji;
+      const length = fallbackEmoji.length; // UTF-16 length
+
+      if (customEmojiId && length > 0) {
+        entities.push({
+          type: 'custom_emoji',
+          offset,
+          length,
+          custom_emoji_id: String(customEmojiId)
+        });
+      }
+      lastIndex = regex.lastIndex;
+    }
+
+    cleanText += msgOrText.slice(lastIndex);
+    return { text: cleanText, entities };
+  }
+
+  // Case 2: Telegram message object ({ text, entities } or { caption, caption_entities })
+  if (msgOrText && typeof msgOrText === 'object') {
+    const isCaption = typeof msgOrText.caption === 'string' && typeof msgOrText.text !== 'string';
+    const text = isCaption ? msgOrText.caption : String(msgOrText.text ?? msgOrText.caption ?? '');
+    const rawEntities = Array.isArray(isCaption ? msgOrText.caption_entities : msgOrText.entities)
+      ? (isCaption ? msgOrText.caption_entities : msgOrText.entities)
+      : Array.isArray(existingEntities)
+        ? existingEntities
+        : [];
+    const entities = rawEntities
+      .filter((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id && Number.isFinite(e.offset) && e.length > 0)
+      .map((e: any) => ({
+        type: 'custom_emoji',
+        offset: Number(e.offset),
+        length: Number(e.length),
+        custom_emoji_id: String(e.custom_emoji_id)
+      }));
+    return { text, entities };
+  }
+
+  // Case 3: Plain text + existing entities array
+  const text = typeof msgOrText === 'string' ? msgOrText : '';
+  const rawEntities = Array.isArray(existingEntities) ? existingEntities : [];
+  const entities = rawEntities
+    .filter((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id && Number.isFinite(e.offset) && e.length > 0)
+    .map((e: any) => ({
+      type: 'custom_emoji',
+      offset: Number(e.offset),
+      length: Number(e.length),
+      custom_emoji_id: String(e.custom_emoji_id)
+    }));
+  return { text, entities };
+}
+
+/**
+ * Publish a post directly to a Telegram channel/chat with preserved custom_emoji
+ * entities (UTF-16 offsets) and reply_markup — never passing parse_mode alongside
+ * raw entities / caption_entities so Telegram does not override/alter entity offsets.
+ */
+async function sendChannelPostWithCustomEmojis(botOrApi: any, chatId: any, postData: any = {}) {
+  const api = botOrApi?.telegram || botOrApi;
+  const mediaType = postData.media_type || (postData.photo ? 'photo' : postData.video ? 'video' : 'none');
+  const mediaFileId = postData.media_file_id || postData.photo || postData.video || null;
+  const hasMedia = mediaType && mediaType !== 'none' && Boolean(mediaFileId);
+
+  const sourceEntities = Array.isArray(postData.caption_entities)
+    ? postData.caption_entities
+    : Array.isArray(postData.entities)
+      ? postData.entities
+      : [];
+
+  let payload: { text: string; entities: any[] };
+  if (sourceEntities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id)) {
+    const rawText = typeof postData.text === 'string'
+      ? postData.text
+      : typeof postData.caption === 'string'
+        ? postData.caption
+        : '';
+    const extracted = extractCustomEmojiPayload(rawText, sourceEntities);
+    // Preserve non-custom formatting entities (bold, italic, code, text_link, etc.) alongside custom_emoji
+    const mergedEntities = sourceEntities
+      .filter((e: any) => e && e.type && Number.isFinite(e.offset) && e.length > 0)
+      .map((e: any) => (e.type === 'custom_emoji' ? { ...e, custom_emoji_id: String(e.custom_emoji_id) } : { ...e }));
+    payload = {
+      text: extracted.text,
+      entities: mergedEntities.length ? mergedEntities : extracted.entities
+    };
+  } else if (typeof postData.html === 'string' && postData.html.includes('<tg-emoji')) {
+    payload = extractCustomEmojiPayload(postData.html);
+  } else if (postData.message && typeof postData.message === 'object') {
+    payload = extractCustomEmojiPayload(postData.message, sourceEntities);
+  } else {
+    const rawText = typeof postData.text === 'string'
+      ? postData.text
+      : typeof postData.caption === 'string'
+        ? postData.caption
+        : '';
+    payload = {
+      text: rawText,
+      entities: sourceEntities.filter((e: any) => e && e.type && Number.isFinite(e.offset) && e.length > 0)
+    };
+  }
+
+  const finalText = payload.text || '';
+  const finalEntities = finalText && Array.isArray(payload.entities) && payload.entities.length > 0
+    ? payload.entities
+    : undefined;
+
+  if (hasMedia) {
+    // Do NOT set parse_mode when sending caption_entities
+    const mediaOpts: any = {
+      caption: finalText || undefined,
+      caption_entities: finalEntities,
+      reply_markup: postData.reply_markup
+    };
+    if (mediaType === 'photo') return sendWithStyleFallback((o) => api.sendPhoto(chatId, mediaFileId, o), mediaOpts);
+    if (mediaType === 'video') return sendWithStyleFallback((o) => api.sendVideo(chatId, mediaFileId, o), mediaOpts);
+    if (mediaType === 'document') return sendWithStyleFallback((o) => api.sendDocument(chatId, mediaFileId, o), mediaOpts);
+    if (mediaType === 'audio') return sendWithStyleFallback((o) => api.sendAudio(chatId, mediaFileId, o), mediaOpts);
+    if (mediaType === 'voice') return sendWithStyleFallback((o) => api.sendVoice(chatId, mediaFileId, o), mediaOpts);
+    if (mediaType === 'animation') return sendWithStyleFallback((o) => api.sendAnimation(chatId, mediaFileId, o), mediaOpts);
+  }
+
+  // Do NOT set parse_mode when sending entities
+  const textOpts: any = {
+    entities: finalEntities,
+    reply_markup: postData.reply_markup
+  };
+  return sendWithStyleFallback((o) => api.sendMessage(chatId, finalText || '(Empty)', o), textOpts);
+}
+
 async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: any) {
   const built = buildFinalPostContent(draft);
   const hasMedia = draft.media_type !== 'none' && Boolean(draft.media_file_id);
@@ -4517,95 +4679,53 @@ async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: an
     built.entities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id);
   const useHtml = Boolean(built.html && built.html.includes('<tg-emoji'));
 
-  const sendMedia = (opts: any) => {
-    if (draft.media_type === 'photo')
-      return sendWithStyleFallback((o) => ctx.telegram.sendPhoto(sourceChatId, draft.media_file_id, o), opts);
-    if (draft.media_type === 'video')
-      return sendWithStyleFallback((o) => ctx.telegram.sendVideo(sourceChatId, draft.media_file_id, o), opts);
-    if (draft.media_type === 'document')
-      return sendWithStyleFallback((o) => ctx.telegram.sendDocument(sourceChatId, draft.media_file_id, o), opts);
-    if (draft.media_type === 'audio')
-      return sendWithStyleFallback((o) => ctx.telegram.sendAudio(sourceChatId, draft.media_file_id, o), opts);
-    if (draft.media_type === 'voice')
-      return sendWithStyleFallback((o) => ctx.telegram.sendVoice(sourceChatId, draft.media_file_id, o), opts);
-    if (draft.media_type === 'animation')
-      return sendWithStyleFallback((o) => ctx.telegram.sendAnimation(sourceChatId, draft.media_file_id, o), opts);
-    return null;
-  };
-
-  if (hasMedia) {
-    const entOpts = {
-      caption: built.text || undefined,
-      caption_entities: built.text && built.entities.length ? built.entities : undefined,
-      reply_markup: built.replyMarkup
-    };
-    const htmlOpts = {
-      caption: built.html || undefined,
-      parse_mode: 'HTML' as const,
-      reply_markup: built.replyMarkup
-    };
-    // Prefer exact native UTF-16 caption_entities whenever custom_emoji entities are already present
-    if (hasCustomEmojiEntities) {
-      try {
-        const res = await sendMedia(entOpts);
-        if (res) return res;
-      } catch (err: any) {
-        if (!useHtml || !/entity|offset|custom_emoji/i.test(String(err?.description || err?.message || ''))) {
-          throw err;
-        }
-      }
-    }
-    if (useHtml) {
-      try {
-        const res = await sendMedia(htmlOpts);
-        if (res) return res;
-      } catch (err: any) {
-        if (!/can't parse entities|unsupported start tag|entity/i.test(String(err?.description || err?.message || ''))) {
-          throw err;
-        }
-      }
-    }
-    const res = await sendMedia(entOpts);
-    if (res) return res;
-  }
-
-  const textEntOpts = {
-    entities: built.text && built.entities.length ? built.entities : undefined,
+  const postPayload = {
+    media_type: hasMedia ? draft.media_type : 'none',
+    media_file_id: hasMedia ? draft.media_file_id : null,
+    text: built.text,
+    caption: built.text,
+    entities: built.entities,
+    caption_entities: built.entities,
+    html: built.html,
     reply_markup: built.replyMarkup
   };
-  const textHtmlOpts = {
-    parse_mode: 'HTML' as const,
-    reply_markup: built.replyMarkup
-  };
-  // Prefer exact native UTF-16 entities whenever custom_emoji entities are already present
-  if (hasCustomEmojiEntities) {
+
+  // Prefer exact native UTF-16 entities / caption_entities whenever custom_emoji entities or <tg-emoji> tags are present
+  if (hasCustomEmojiEntities || useHtml) {
     try {
-      return await sendWithStyleFallback(
-        (o) => ctx.telegram.sendMessage(sourceChatId, built.text || '(Empty)', o),
-        textEntOpts
-      );
+      return await sendChannelPostWithCustomEmojis(ctx, sourceChatId, postPayload);
     } catch (err: any) {
       if (!useHtml || !/entity|offset|custom_emoji/i.test(String(err?.description || err?.message || ''))) {
         throw err;
       }
-    }
-  }
-  if (useHtml) {
-    try {
-      return await sendWithStyleFallback(
-        (o) => ctx.telegram.sendMessage(sourceChatId, built.html || '(Empty)', o),
-        textHtmlOpts
-      );
-    } catch (err: any) {
-      if (!/can't parse entities|unsupported start tag|entity/i.test(String(err?.description || err?.message || ''))) {
-        throw err;
+      // Last-resort HTML fallback only if Telegram explicitly rejected raw entity offsets
+      if (hasMedia) {
+        const htmlOpts = {
+          caption: built.html || undefined,
+          parse_mode: 'HTML' as const,
+          reply_markup: built.replyMarkup
+        };
+        if (draft.media_type === 'photo')
+          return sendWithStyleFallback((o) => ctx.telegram.sendPhoto(sourceChatId, draft.media_file_id, o), htmlOpts);
+        if (draft.media_type === 'video')
+          return sendWithStyleFallback((o) => ctx.telegram.sendVideo(sourceChatId, draft.media_file_id, o), htmlOpts);
+        if (draft.media_type === 'document')
+          return sendWithStyleFallback((o) => ctx.telegram.sendDocument(sourceChatId, draft.media_file_id, o), htmlOpts);
+        if (draft.media_type === 'audio')
+          return sendWithStyleFallback((o) => ctx.telegram.sendAudio(sourceChatId, draft.media_file_id, o), htmlOpts);
+        if (draft.media_type === 'voice')
+          return sendWithStyleFallback((o) => ctx.telegram.sendVoice(sourceChatId, draft.media_file_id, o), htmlOpts);
+        if (draft.media_type === 'animation')
+          return sendWithStyleFallback((o) => ctx.telegram.sendAnimation(sourceChatId, draft.media_file_id, o), htmlOpts);
       }
+      return sendWithStyleFallback(
+        (o) => ctx.telegram.sendMessage(sourceChatId, built.html || '(Empty)', o),
+        { parse_mode: 'HTML' as const, reply_markup: built.replyMarkup }
+      );
     }
   }
-  return sendWithStyleFallback(
-    (o) => ctx.telegram.sendMessage(sourceChatId, built.text || '(Empty)', o),
-    textEntOpts
-  );
+
+  return sendChannelPostWithCustomEmojis(ctx, sourceChatId, postPayload);
 }
 
 async function forwardBotPostToTarget(ctx: any, userId: number, target: any) {
