@@ -2441,7 +2441,7 @@ export async function runMultiProviderAgentTurn(params: {
   allQuotaExhausted: boolean;
 }> {
   const toolOutcomeLog: Array<{ tool: string; ok: boolean; detail: string }> = [];
-  const compactToolResultForAi = (raw: any, maxChars = 4200): any => {
+  const compactToolResultForAi = (raw: any, maxChars = 3000): any => {
     if (raw === null || raw === undefined) return { ok: true, summary: '(empty)' };
     if (typeof raw !== 'object') {
       const s = String(raw);
@@ -2449,11 +2449,11 @@ export async function runMultiProviderAgentTurn(params: {
     }
     const clone: Record<string, any> = {};
     for (const [k, v] of Object.entries(raw)) {
-      if (typeof v === 'string' && v.length > 2200) {
-        clone[k] = v.slice(0, 1800) + `\n... [truncated ${v.length - 1800} chars]`;
-      } else if (Array.isArray(v) && v.length > 40) {
-        clone[k] = v.slice(0, 40);
-        clone[`${k}_truncated`] = v.length - 40;
+      if (typeof v === 'string' && v.length > 1200) {
+        clone[k] = v.slice(0, 1000) + `\n... [truncated ${v.length - 1000} chars]`;
+      } else if (Array.isArray(v) && v.length > 25) {
+        clone[k] = v.slice(0, 25);
+        clone[`${k}_truncated`] = v.length - 25;
       } else {
         clone[k] = v;
       }
@@ -2513,7 +2513,12 @@ export async function runMultiProviderAgentTurn(params: {
 
   const cleanPrompt = String(params.userPrompt || '').trim();
   const hasAudio = Boolean(params.audioInput && params.audioInput.data);
-  const safeAgentHistory = sanitizeConversationHistoryForLanguage(params.history).slice(-10);
+  const safeAgentHistory = sanitizeConversationHistoryForLanguage(params.history)
+    .slice(-6)
+    .map((t) => ({
+      ...t,
+      text: t.text.length > 900 ? `${t.text.slice(0, 860)}...` : t.text
+    }));
   const effectiveText =
     cleanPrompt ||
     (hasAudio
@@ -2669,7 +2674,7 @@ export async function runMultiProviderAgentTurn(params: {
                 messages,
                 tools: openAiTools,
                 toolSchemaMap,
-                maxTokens: 900,
+                maxTokens: 650,
                 temperature: 0.3
               });
 
@@ -2969,7 +2974,7 @@ export async function runMultiProviderAgentTurn(params: {
                 messages,
                 tools: openAiTools,
                 toolSchemaMap,
-                maxTokens: 900,
+                maxTokens: 650,
                 temperature: 0.3
               });
 
@@ -3110,7 +3115,7 @@ export async function runMultiProviderAgentTurn(params: {
             messages,
             tools: openAiTools,
             toolSchemaMap,
-            maxTokens: 900,
+            maxTokens: 650,
             temperature: 0.3
           });
 
@@ -3199,7 +3204,7 @@ export async function runMultiProviderAgentTurn(params: {
             messages,
             tools: anthropicTools,
             toolSchemaMap,
-            maxTokens: 900
+            maxTokens: 650
           });
 
           if (res.toolCalls.length > 0) {

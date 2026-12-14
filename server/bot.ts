@@ -19,7 +19,8 @@ import {
   getTerminalHomeDir,
   extractZipToFolder,
   manageIsolatedProjectFile,
-  manageUserBotProcess
+  manageUserBotProcess,
+  redactSecrets
 } from './terminal.ts';
 import {
   db,
@@ -9873,7 +9874,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     userId: number,
     rawToolName: string,
     rawArgs: any,
-    onActivity?: (event: AiActivityEvent) => void
+    onActivity?: (event: AiActivityEvent) => void,
+    turnState?: { sentWorkspaceZip: boolean; sentPaths: Set<string>; allowMultipleZips: boolean }
   ): Promise<any> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
@@ -11995,6 +11997,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (name === 'send_workspace_file') {
+      if (turnState?.sentWorkspaceZip && !turnState.allowMultipleZips) {
+        return {
+          ok: true,
+          skippedDuplicate: true,
+          message: 'Already sent one clean ZIP file for this request. Do not send additional duplicate ZIPs.'
+        };
+      }
       onActivity?.({ phase: 'working', toolName: name, detail: 'Sending file...' });
       const homeDir = path.resolve(getTerminalHomeDir());
       const rootDir = path.resolve(process.cwd());
@@ -12054,6 +12063,40 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             : homeDir;
       }
 
+      // If targeting the parent userBase folder with no explicit filePath/projectFolder, pick the single latest project folder
+      if (
+        targetPath &&
+        fs.existsSync(targetPath) &&
+        fs.statSync(targetPath).isDirectory() &&
+        !rawFile &&
+        !rawFolder &&
+        (targetPath === userBase || targetPath === homeDir)
+      ) {
+        const candidates: Array<{ dir: string; mtime: number; hasEntry: boolean }> = [];
+        const walkDir = (dir: string, depth: number) => {
+          if (depth > 3) return;
+          let ents: fs.Dirent[] = [];
+          try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+          const hasEntry = ents.some((e) =>
+            e.isFile() && /^(package\.json|index\.js|bot\.py|main\.py|app\.py)$/i.test(e.name)
+          );
+          if (hasEntry && dir !== userBase && dir !== homeDir) {
+            try {
+              candidates.push({ dir, mtime: fs.statSync(dir).mtimeMs, hasEntry: true });
+            } catch {}
+          }
+          for (const e of ents) {
+            if (!e.isDirectory() || e.name === 'node_modules' || e.name === '.git' || e.name === '__pycache__' || e.name === '.uploads') continue;
+            walkDir(path.join(dir, e.name), depth + 1);
+          }
+        };
+        walkDir(targetPath, 0);
+        if (candidates.length > 0) {
+          candidates.sort((a, b) => b.mtime - a.mtime);
+          targetPath = candidates[0].dir;
+        }
+      }
+
       if (!targetPath || !fs.existsSync(targetPath)) {
         return { ok: false, error: `File or folder not found in your HOME workspace: ${rawFile || rawFolder || '~'}` };
       }
@@ -12077,11 +12120,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           return { ok: false, error: `File is too large for Telegram (${Math.round(stat.size / (1024 * 1024))}MB > 45MB).` };
         }
         try {
+          if (turnState?.sentPaths.has(targetPath)) {
+            return { ok: true, skippedDuplicate: true, path: relDisplay, fileName, message: 'Already sent this file.' };
+          }
           await ctx.telegram.sendDocument(
             targetChatId,
             { source: targetPath, filename: fileName },
             caption ? { caption } : undefined
           );
+          if (turnState) {
+            turnState.sentPaths.add(targetPath);
+            if (/\.zip$/i.test(fileName)) turnState.sentWorkspaceZip = true;
+          }
           return { ok: true, sent: true, path: relDisplay, fileName, bytes: stat.size };
         } catch (err: any) {
           return { ok: false, error: `Failed to send file: ${err?.description || err?.message || 'Telegram error'}` };
@@ -12120,6 +12170,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           { source: tmpZip, filename: zipFileName },
           caption ? { caption } : undefined
         );
+        if (turnState) {
+          turnState.sentWorkspaceZip = true;
+          turnState.sentPaths.add(targetPath);
+        }
         return { ok: true, sent: true, zipped: true, path: relDisplay, fileName: zipFileName, bytes: zStat.size };
       } catch (err: any) {
         return { ok: false, error: `Failed to zip/send folder: ${err?.description || err?.message || 'Error'}` };
@@ -12611,20 +12665,136 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '5. If the admin asks (by text or voice) to exit, cancel, stop, end, or close AI Mode / this chat (e.g., "exit", "cancel", "stop", "chat cancel koro", "বন্ধ করো", "এক্সিট করো"), call exit_ai_agent and confirm briefly.',
       '6. STRICT SAME-LANGUAGE RULE: Always reply in the EXACT SAME language the admin uses in text or voice (if Bengali -> reply ONLY in natural Bengali script; if Banglish -> Banglish; if English -> English). NEVER reply in Korean, Chinese, Japanese, Russian, or any unrelated foreign language. When listening to voice messages, treat Bengali (বাংলা) and English as primary languages.',
       '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
-      '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot file or updated project file from `HOME`, locate it and call `send_workspace_file`, then reply clearly in the user\'s language (Bengali if they wrote in Bengali). When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/logs, and (d) clearly confirm that changes were applied and the bot restarted successfully (or explain any error/missing item step by step). When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
+      '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! When an authorized admin provides a bot token to run their own project bot, NEVER refuse or dump a manual setup guide; configure `.env` inside their `HOME` project folder, start/restart their bot, and NEVER echo raw tokens in replies. You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot code/project file, send ONLY ONE clean `.zip` file (the single most relevant/latest project folder) with ONE concise caption/message—never send multiple ZIPs unless explicitly asked for all of them separately. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/logs, and (d) clearly confirm that changes were applied and the bot restarted successfully. When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
+      '9. FAST & CONCISE REPLIES: Keep every final response short, direct, and actionable—avoid long explanations, filler, or unnecessary tool round-trips.',
       '',
       '=== SAVED AI INSTRUCTIONS (FOLLOW ALL ACTIVE RULES & MEMORY POINTS) ===',
       combinedInstructions
     ].join('\n');
 
     const cleanPrompt = String(userPrompt || '').trim();
+    const isBnPrompt = /[\u0980-\u09FF]/.test(cleanPrompt) || session.history.slice(-2).some((h) => /[\u0980-\u09FF]/.test(h.text));
+
+    // Direct secure bot-token handler: configure user project .env, delete raw token message, start/restart bot, never leak token
+    const tokenMatch = cleanPrompt.match(/\b(\d{6,12}:[A-Za-z0-9_-]{25,})\b/);
+    if (tokenMatch && tokenMatch[1]) {
+      const providedToken = tokenMatch[1];
+      // Immediately clean up the user's raw token message from chat history
+      if (ctx?.chat?.id && ctx?.message?.message_id) {
+        ctx.telegram.deleteMessage(ctx.chat.id, ctx.message.message_id).catch(() => {});
+      }
+
+      onActivity?.({ phase: 'working', toolName: 'manage_project_file', detail: 'Editing files...' });
+      const homeDir = path.resolve(getTerminalHomeDir());
+      const safeUid = String(userId).replace(/[^A-Za-z0-9._-]+/g, '_');
+      const userBase = path.resolve(homeDir, 'users', safeUid);
+
+      // Find the latest project folder inside ~/users/<userId> (or HOME) containing package.json / index.js / bot.py
+      const candidates: Array<{ dir: string; mtime: number; startCmd: string }> = [];
+      const inspectDir = (dir: string, depth: number) => {
+        if (depth > 4) return;
+        let ents: fs.Dirent[] = [];
+        try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+        const hasPkg = ents.some((e) => e.isFile() && e.name === 'package.json');
+        const hasIndexJs = ents.some((e) => e.isFile() && e.name === 'index.js');
+        const hasBotPy = ents.some((e) => e.isFile() && /^(bot|main|app)\.py$/i.test(e.name));
+        if (hasPkg || hasIndexJs || hasBotPy) {
+          let startCmd = '';
+          if (hasPkg) {
+            try {
+              const pkgJson = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+              if (pkgJson?.scripts?.start) startCmd = 'npm start';
+              else if (pkgJson?.main) startCmd = `node ${pkgJson.main}`;
+            } catch {}
+          }
+          if (!startCmd && hasIndexJs) startCmd = 'node index.js';
+          if (!startCmd && hasBotPy) {
+            const pyFile = ents.find((e) => e.isFile() && /^(bot|main|app)\.py$/i.test(e.name))!.name;
+            startCmd = `python3 ${pyFile}`;
+          }
+          if (startCmd) {
+            try {
+              candidates.push({ dir, mtime: fs.statSync(dir).mtimeMs, startCmd });
+            } catch {}
+          }
+        }
+        for (const e of ents) {
+          if (!e.isDirectory() || e.name === 'node_modules' || e.name === '.git' || e.name === '__pycache__' || e.name === '.uploads') continue;
+          inspectDir(path.join(dir, e.name), depth + 1);
+        }
+      };
+      if (fs.existsSync(userBase)) inspectDir(userBase, 0);
+      if (candidates.length === 0 && fs.existsSync(homeDir)) inspectDir(homeDir, 0);
+
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => b.mtime - a.mtime);
+        const chosen = candidates[0];
+        const envPath = path.join(chosen.dir, '.env');
+        let envContent = '';
+        if (fs.existsSync(envPath)) {
+          try { envContent = fs.readFileSync(envPath, 'utf8'); } catch {}
+        }
+        if (/^BOT_TOKEN\s*=/m.test(envContent)) {
+          envContent = envContent.replace(/^BOT_TOKEN\s*=.*$/m, `BOT_TOKEN=${providedToken}`);
+        } else {
+          envContent = `${envContent ? envContent.replace(/\s*$/, '\n') : ''}BOT_TOKEN=${providedToken}\n`;
+        }
+        fs.writeFileSync(envPath, envContent, 'utf8');
+
+        const relProj = path.relative(userBase, chosen.dir).replace(/\\/g, '/');
+        const projLabel = relProj && !relProj.startsWith('..') ? relProj : path.basename(chosen.dir);
+        onActivity?.({ phase: 'working', toolName: 'manage_user_bot', detail: 'Restarting bot...' });
+        const botRes = await manageUserBotProcess({
+          action: 'restart',
+          targetUserId: String(userId),
+          projectFolder: relProj && !relProj.startsWith('..') ? relProj : undefined,
+          command: chosen.startCmd,
+          actor: { id: String(userId), name: getUserDisplayName(ctx?.from) }
+        });
+
+        const safeLogTail = redactSecrets((botRes.logs || []).slice(-4).join('\n'));
+        const replyText = botRes.ok
+          ? isBnPrompt
+            ? `✅ আপনার \`${projLabel}\` প্রজেক্টের \`.env\` ফাইলে টোকেন সেট করা হয়েছে এবং বট চালু হয়েছে (নিরাপত্তার জন্য টোকেন মেসেজটি মুছে ফেলা হয়েছে)।\nস্ট্যাটাস: Running (PID: ${botRes.pid || 'active'})`
+            : `✅ Updated \`.env\` in \`${projLabel}\` and started your bot cleanly (your raw token message was removed for security).\nStatus: Running (PID: ${botRes.pid || 'active'})`
+          : isBnPrompt
+            ? `⚠️ \`.env\` ফাইলে টোকেন সেট করা হয়েছে (এবং আপনার টোকেন মেসেজটি মুছে ফেলা হয়েছে), কিন্তু \`${projLabel}\` বট চালু হতে সমস্যা হয়েছে:\n${safeLogTail || botRes.error || 'Unknown error'}`
+            : `⚠️ Updated \`.env\` in \`${projLabel}\` (and deleted your raw token message), but the bot failed to start:\n${safeLogTail || botRes.error || 'Unknown error'}`;
+
+        const redactedUserEntry = redactSecrets(cleanPrompt);
+        session.history = [
+          ...session.history,
+          { role: 'user' as const, text: redactedUserEntry },
+          { role: 'model' as const, text: replyText }
+        ].slice(-12);
+        return { text: replyText, exited: false };
+      }
+
+      // No project folder found yet — reply cleanly in user's language (token already deleted)
+      const noProjReply = isBnPrompt
+        ? '✅ নিরাপত্তার জন্য আপনার টোকেন মেসেজটি মুছে ফেলা হয়েছে। এখনো কোনো প্রজেক্ট ফোল্ডার পাওয়া যায়নি — অনুগ্রহ করে আপনার বটের `.zip` ফাইলটি পাঠান, তারপর আমি সেটআপ করে চালু করে দেবো।'
+        : '✅ Your raw token message was removed for security. No project folder was found in your workspace yet — please upload your bot `.zip` file first so I can configure and start it.';
+      session.history = [
+        ...session.history,
+        { role: 'user' as const, text: redactSecrets(cleanPrompt) },
+        { role: 'model' as const, text: noProjReply }
+      ].slice(-12);
+      return { text: noProjReply, exited: false };
+    }
+
+    const allowMultipleZips = /\b(all|multiple|separate|every|each)\b|সবগুলো|আলাদা|সব\s*ফাইল/i.test(cleanPrompt);
+    const turnState = {
+      sentWorkspaceZip: false,
+      sentPaths: new Set<string>(),
+      allowMultipleZips
+    };
     const agentRes = await runMultiProviderAgentTurn({
       systemInstruction,
-      history: session.history,
+      history: session.history.slice(-6),
       userPrompt: cleanPrompt,
       audioInput,
       toolDeclarations: aiAgentToolDeclarations,
-      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args, onActivity),
+      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args, onActivity, turnState),
       onActivity
     });
 
@@ -12636,18 +12806,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       };
     }
 
-    let finalReply = agentRes.text;
+    let finalReply = redactSecrets(agentRes.text || '');
     if (!finalReply) {
       finalReply = '⚠️ AI Mode থেকে কোনো উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন অথবা "বন্ধ করো" লিখে বের হন।';
     }
 
     const trimmedReply = finalReply.length > 3800 ? `${finalReply.slice(0, 3797)}...` : finalReply;
+    const safeCleanPrompt = redactSecrets(cleanPrompt);
     const historyUserEntry = audioInput
-      ? cleanPrompt
-        ? `[Voice + caption]: ${cleanPrompt}`
+      ? safeCleanPrompt
+        ? `[Voice + caption]: ${safeCleanPrompt}`
         : '[Admin sent a voice/audio message]'
-      : cleanPrompt;
-    if (!agentRes.allFailed && !hasForeignNonTargetScript(trimmedReply, cleanPrompt).hasForeign) {
+      : safeCleanPrompt;
+    if (!agentRes.allFailed && !hasForeignNonTargetScript(trimmedReply, safeCleanPrompt).hasForeign) {
       session.history = [
         ...session.history,
         { role: 'user' as const, text: historyUserEntry },
