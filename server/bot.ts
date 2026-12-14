@@ -20,7 +20,9 @@ import {
   extractZipToFolder,
   manageIsolatedProjectFile,
   manageUserBotProcess,
-  redactSecrets
+  redactSecrets,
+  rememberUserWorkspaceProject,
+  getRememberedUserWorkspaceProject
 } from './terminal.ts';
 import {
   db,
@@ -12775,6 +12777,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
         const relProj = path.relative(userBase, chosen.dir).replace(/\\/g, '/');
         const shortCwd = `~/${path.relative(homeDir, chosen.dir).replace(/\\/g, '/')}`;
+        if (relProj && !relProj.startsWith('..')) {
+          rememberUserWorkspaceProject(userId, relProj);
+        }
         onActivity?.({ phase: 'working', toolName: 'manage_user_bot', detail: 'Starting bot...' });
         const botRes = await manageUserBotProcess({
           action: 'restart',
@@ -16276,6 +16281,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
               );
               deleteMsgBackground(ctx, chatId, msg.message_id);
               return failRes;
+            }
+            if (extractRes.folderName) {
+              rememberUserWorkspaceProject(userId, extractRes.folderName);
             }
             const fileList = (extractRes.files || []).join(', ') || '(empty)';
             const zipContext =

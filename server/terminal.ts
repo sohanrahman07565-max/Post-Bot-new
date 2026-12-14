@@ -1887,6 +1887,62 @@ function sanitizeSegment(raw: string | number | undefined, fallback: string): st
   return s || fallback;
 }
 
+let userWorkspacesTableReady = false;
+function ensureUserWorkspacesTable(): void {
+  if (userWorkspacesTableReady) return;
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS user_workspaces (
+        user_id TEXT PRIMARY KEY,
+        project_folder TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      )
+    `);
+    userWorkspacesTableReady = true;
+  } catch {
+    // Ignore transient DB init errors
+  }
+}
+
+export function rememberUserWorkspaceProject(userId: string | number, projectFolder: string): void {
+  try {
+    ensureUserWorkspacesTable();
+    const safeUid = sanitizeSegment(userId, '');
+    if (!safeUid) return;
+    const clean = String(projectFolder || '').trim().replace(/^~(?=\/|$)/, '').replace(/^\/+/, '');
+    db.prepare(`
+      INSERT INTO user_workspaces (user_id, project_folder, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET
+        project_folder = excluded.project_folder,
+        updated_at = excluded.updated_at
+    `).run(safeUid, clean, new Date().toISOString());
+  } catch {
+    // Ignore
+  }
+}
+
+export function getRememberedUserWorkspaceProject(userId: string | number): string {
+  try {
+    ensureUserWorkspacesTable();
+    const safeUid = sanitizeSegment(userId, '');
+    if (!safeUid) return '';
+    const row = db
+      .prepare('SELECT project_folder FROM user_workspaces WHERE user_id = ?')
+      .get(safeUid) as { project_folder?: string } | undefined;
+    const rel = String(row?.project_folder || '').trim();
+    if (!rel) return '';
+    const base = getUserWorkspaceDir(safeUid);
+    const resolved = path.resolve(base, rel.replace(/^\/+/, ''));
+    if ((resolved === base || resolved.startsWith(base + path.sep)) && fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      return rel;
+    }
+  } catch {
+    // Ignore
+  }
+  return '';
+}
+
 export function getUserWorkspaceDir(userId: string | number): string {
   const safeUid = sanitizeSegment(userId, 'shared');
   const dir = path.join(getTerminalHomeDir(), 'users', safeUid);
@@ -1905,13 +1961,21 @@ function resolveIsolatedProjectDir(opts: {
     base = getUserWorkspaceDir(opts.targetUserId);
   }
   let dir = base;
-  if (opts.projectFolder && String(opts.projectFolder).trim()) {
-    const clean = String(opts.projectFolder).trim().replace(/^~(?=\/|$)/, '');
+  const requestedFolder = String(opts.projectFolder || '').trim() ||
+    (opts.targetUserId ? getRememberedUserWorkspaceProject(opts.targetUserId) : '');
+  if (requestedFolder) {
+    const clean = requestedFolder.replace(/^~(?=\/|$)/, '');
     const resolved = path.resolve(base, clean.replace(/^\/+/, ''));
     if (resolved !== base && !resolved.startsWith(base + path.sep)) {
       return { ok: false, error: 'Project folder must stay inside the user workspace.' };
     }
     dir = resolved;
+    if (opts.targetUserId && opts.projectFolder && String(opts.projectFolder).trim() && fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      const rel = path.relative(base, resolved).replace(/\\/g, '/');
+      if (rel && !rel.startsWith('..')) {
+        rememberUserWorkspaceProject(opts.targetUserId, rel);
+      }
+    }
   }
   if (dir !== home && !dir.startsWith(homePrefix)) {
     return { ok: false, error: 'Workspace path must stay inside HOME (~).' };
