@@ -2081,7 +2081,16 @@ function saveDraft(userId: number, patch: Record<string, any>) {
         ? JSON.stringify(patch.custom_buttons)
         : cur.custom_buttons_json,
     btn_draft_json:
-      patch.btn_draft !== undefined ? JSON.stringify(patch.btn_draft) : cur.btn_draft_json,
+      patch.btn_draft !== undefined
+        ? JSON.stringify(
+            patch.step === 'idle'
+              ? patch.btn_draft
+              : {
+                  ...preserveForwardSource(cur.btn_draft),
+                  ...(patch.btn_draft && typeof patch.btn_draft === 'object' ? patch.btn_draft : {})
+                }
+          )
+        : cur.btn_draft_json,
     pending_bot_emoji:
       patch.pending_bot_emoji !== undefined ? patch.pending_bot_emoji : cur.pending_bot_emoji,
     panel_chat_id: patch.panel_chat_id !== undefined ? patch.panel_chat_id : cur.panel_chat_id,
@@ -4750,37 +4759,55 @@ async function forwardBotPostToTarget(ctx: any, userId: number, target: any) {
   }
 
   let sentToTarget: any = null;
-  const forwardSourceChatId = draft.btn_draft?.forward_source_chat_id;
-  const forwardSourceMsgId = draft.btn_draft?.forward_source_message_id;
-  const hasCustomButtons = Array.isArray(draft.custom_buttons) && draft.custom_buttons.length > 0;
-  const hasCustomEmoji =
-    Boolean(draft.btn_draft?.forward_source_has_custom_emoji) ||
-    (Array.isArray(draft.raw_entities) && draft.raw_entities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id)) ||
-    (Array.isArray(draft.rendered_entities) && draft.rendered_entities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id));
+  const forwardSourceChatId =
+    draft.btn_draft?.forward_source_chat_id ||
+    (draft.preview_message_id ? draft.panel_chat_id || userId : null);
+  const forwardSourceMsgId =
+    draft.btn_draft?.forward_source_message_id || null;
+  const hasOriginalSource = Boolean(
+    draft.btn_draft?.forward_source_chat_id && draft.btn_draft?.forward_source_message_id
+  );
+  const builtForMarkup = Array.isArray(draft.custom_buttons) && draft.custom_buttons.length > 0
+    ? buildFinalPostContent(draft)
+    : null;
 
   try {
-    // Keep Create Post on Telegram's forward system so premium/custom emojis stay intact
-    if (forwardSourceChatId && forwardSourceMsgId && !hasCustomButtons && (hasCustomEmoji || draft.rendered_text === draft.raw_text)) {
-      try {
-        sentToTarget = await ctx.telegram.forwardMessage(
-          target.chat_id,
-          forwardSourceChatId,
-          Number(forwardSourceMsgId)
-        );
-        // Clean up the deferred user source message after forwarding succeeded
-        deleteMsgBackground(ctx, forwardSourceChatId, forwardSourceMsgId);
-      } catch (_fwdErr) {
-        sentToTarget = null;
+    // Force Create Post (Post Now) through Telegram's forwardMessage so original premium/custom emojis stay intact
+    if (hasOriginalSource && forwardSourceChatId && forwardSourceMsgId) {
+      sentToTarget = await ctx.telegram.forwardMessage(
+        target.chat_id,
+        forwardSourceChatId,
+        Number(forwardSourceMsgId)
+      );
+      // Clean up the deferred user source message after forwarding succeeded
+      deleteMsgBackground(ctx, forwardSourceChatId, forwardSourceMsgId);
+
+      // Forwarded messages cannot carry inline reply_markup directly in Telegram Bot API;
+      // attach buttons as a linked reply only if the user explicitly added buttons
+      if (sentToTarget?.message_id && builtForMarkup?.replyMarkup) {
+        await sendWithStyleFallback(
+          (o) =>
+            ctx.telegram.sendMessage(target.chat_id, '👇', {
+              ...o,
+              reply_parameters: { message_id: sentToTarget.message_id }
+            }),
+          { reply_markup: builtForMarkup.replyMarkup }
+        ).catch(() => {});
       }
-    }
-    if (!sentToTarget) {
+    } else if (draft.preview_message_id && (draft.panel_chat_id || userId)) {
+      sentToTarget = await ctx.telegram.forwardMessage(
+        target.chat_id,
+        draft.panel_chat_id || userId,
+        Number(draft.preview_message_id)
+      );
+    } else {
       sentToTarget = await createBotSourcePostMessage(ctx, target.chat_id, draft);
     }
   } catch (err: any) {
     return sendPanelMessage(
       ctx,
       userId,
-      `❌ ${target.title}-এ পাঠানো যায়নি: ${String(err?.message || 'Error')}`,
+      `❌ ${target.title}-এ Forward করা যায়নি: ${String(err?.description || err?.message || 'Error')}`,
       {
         reply_markup: {
           inline_keyboard: attachBackCancelRow([], 'post:direct_choose', 'post:cancel')
