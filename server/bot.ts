@@ -2191,9 +2191,8 @@ async function deleteMsgNow(ctx: any, chatId: any, messageId: any) {
 function preserveForwardSource(btnDraft: any = {}) {
   if (!btnDraft || typeof btnDraft !== 'object') return {};
   const keep: Record<string, any> = {};
-  if (btnDraft.forward_source_chat_id != null) keep.forward_source_chat_id = Number(btnDraft.forward_source_chat_id);
-  if (btnDraft.forward_source_message_id != null) keep.forward_source_message_id = Number(btnDraft.forward_source_message_id);
-  if (btnDraft.forward_source_has_custom_emoji) keep.forward_source_has_custom_emoji = true;
+  if (btnDraft.bot_made_chat_id != null) keep.bot_made_chat_id = Number(btnDraft.bot_made_chat_id);
+  if (btnDraft.bot_made_message_id != null) keep.bot_made_message_id = Number(btnDraft.bot_made_message_id);
   return keep;
 }
 
@@ -4725,7 +4724,31 @@ async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: an
   });
 }
 
+const activePostForwardLocks = new Set<string>();
+const recentPostForwards = new Map<string, number>();
+
 async function forwardBotPostToTarget(ctx: any, userId: number, target: any) {
+  const lockKey = `${userId}:${String(target?.chat_id || '')}`;
+  if (activePostForwardLocks.has(lockKey)) {
+    await ctx.answerCbQuery?.('⏳ Posting in progress...').catch(() => {});
+    return null;
+  }
+  const nowMs = Date.now();
+  const lastSentAt = recentPostForwards.get(lockKey) || 0;
+  if (nowMs - lastSentAt < 2500) {
+    await ctx.answerCbQuery?.('✅ Already forwarded!').catch(() => {});
+    return null;
+  }
+
+  activePostForwardLocks.add(lockKey);
+  try {
+    return await _forwardBotPostToTargetLocked(ctx, userId, target, lockKey);
+  } finally {
+    activePostForwardLocks.delete(lockKey);
+  }
+}
+
+async function _forwardBotPostToTargetLocked(ctx: any, userId: number, target: any, lockKey: string) {
   const draft = getOrCreateDraft(userId);
   const hasContent =
     Boolean((draft.rendered_text || draft.raw_text || '').trim()) ||
@@ -4759,49 +4782,83 @@ async function forwardBotPostToTarget(ctx: any, userId: number, target: any) {
   }
 
   let sentToTarget: any = null;
-  const forwardSourceChatId =
-    draft.btn_draft?.forward_source_chat_id ||
-    (draft.preview_message_id ? draft.panel_chat_id || userId : null);
-  const forwardSourceMsgId =
-    draft.btn_draft?.forward_source_message_id || null;
-  const hasOriginalSource = Boolean(
-    draft.btn_draft?.forward_source_chat_id && draft.btn_draft?.forward_source_message_id
-  );
-  const builtForMarkup = Array.isArray(draft.custom_buttons) && draft.custom_buttons.length > 0
-    ? buildFinalPostContent(draft)
-    : null;
+  let botMadeChatId = Number(draft.btn_draft?.bot_made_chat_id || draft.panel_chat_id || userId);
+  let botMadeMessageId = Number(draft.btn_draft?.bot_made_message_id || draft.preview_message_id || 0);
 
   try {
-    // Force Create Post (Post Now) through Telegram's forwardMessage so original premium/custom emojis stay intact
-    if (hasOriginalSource && forwardSourceChatId && forwardSourceMsgId) {
+    // Ensure we always forward the BOT'S OWN made/formatted message — NEVER the user's raw prompt/input
+    if (!botMadeMessageId) {
+      const builtMsg: any = await createBotSourcePostMessage(ctx, botMadeChatId, draft);
+      if (builtMsg?.message_id) {
+        botMadeMessageId = Number(builtMsg.message_id);
+        saveDraft(userId, {
+          preview_message_id: botMadeMessageId,
+          panel_chat_id: botMadeChatId,
+          btn_draft: {
+            ...(draft.btn_draft || {}),
+            bot_made_chat_id: botMadeChatId,
+            bot_made_message_id: botMadeMessageId
+          }
+        });
+      }
+    }
+
+    if (!botMadeMessageId) {
+      throw new Error('Could not build bot post message to forward');
+    }
+
+    try {
       sentToTarget = await ctx.telegram.forwardMessage(
         target.chat_id,
-        forwardSourceChatId,
-        Number(forwardSourceMsgId)
+        botMadeChatId,
+        botMadeMessageId
       );
-      // Keep the source message alive until the draft is canceled/reset (or replaced)
-      // so posting to another channel or retrying never hits "message to forward not found"
+    } catch (fwdErr: any) {
+      // If the cached preview message was removed, rebuild the bot's own formatted message once and forward it
+      if (/message to forward not found|MESSAGE_ID_INVALID/i.test(String(fwdErr?.description || fwdErr?.message || ''))) {
+        const rebuilt: any = await createBotSourcePostMessage(ctx, botMadeChatId, draft);
+        if (rebuilt?.message_id) {
+          botMadeMessageId = Number(rebuilt.message_id);
+          saveDraft(userId, {
+            preview_message_id: botMadeMessageId,
+            panel_chat_id: botMadeChatId,
+            btn_draft: {
+              ...(draft.btn_draft || {}),
+              bot_made_chat_id: botMadeChatId,
+              bot_made_message_id: botMadeMessageId
+            }
+          });
+          sentToTarget = await ctx.telegram.forwardMessage(
+            target.chat_id,
+            botMadeChatId,
+            botMadeMessageId
+          );
+        } else {
+          throw fwdErr;
+        }
+      } else {
+        throw fwdErr;
+      }
+    }
 
+    if (sentToTarget?.message_id) {
+      recentPostForwards.set(lockKey, Date.now());
       // Forwarded messages cannot carry inline reply_markup directly in Telegram Bot API;
       // attach buttons as a linked reply only if the user explicitly added buttons
-      if (sentToTarget?.message_id && builtForMarkup?.replyMarkup) {
-        await sendWithStyleFallback(
-          (o) =>
-            ctx.telegram.sendMessage(target.chat_id, '👇', {
-              ...o,
-              reply_parameters: { message_id: sentToTarget.message_id }
-            }),
-          { reply_markup: builtForMarkup.replyMarkup }
-        ).catch(() => {});
+      const hasCustomButtons = Array.isArray(draft.custom_buttons) && draft.custom_buttons.length > 0;
+      if (hasCustomButtons) {
+        const builtForMarkup = buildFinalPostContent(draft);
+        if (builtForMarkup?.replyMarkup) {
+          await sendWithStyleFallback(
+            (o) =>
+              ctx.telegram.sendMessage(target.chat_id, '👇', {
+                ...o,
+                reply_parameters: { message_id: sentToTarget.message_id }
+              }),
+            { reply_markup: builtForMarkup.replyMarkup }
+          ).catch(() => {});
+        }
       }
-    } else if (draft.preview_message_id && (draft.panel_chat_id || userId)) {
-      sentToTarget = await ctx.telegram.forwardMessage(
-        target.chat_id,
-        draft.panel_chat_id || userId,
-        Number(draft.preview_message_id)
-      );
-    } else {
-      sentToTarget = await createBotSourcePostMessage(ctx, target.chat_id, draft);
     }
   } catch (err: any) {
     return sendPanelMessage(
@@ -4986,7 +5043,15 @@ async function upsertPostPreviewMessage(
 
   const sentPreview: any = await createBotSourcePostMessage(ctx, chatId, draft);
   if (sentPreview && sentPreview.message_id) {
-    saveDraft(userId, { preview_message_id: sentPreview.message_id });
+    saveDraft(userId, {
+      preview_message_id: sentPreview.message_id,
+      panel_chat_id: Number(chatId),
+      btn_draft: {
+        ...(draft.btn_draft || {}),
+        bot_made_chat_id: Number(chatId),
+        bot_made_message_id: Number(sentPreview.message_id)
+      }
+    });
   }
   return sentPreview;
 }
@@ -17263,13 +17328,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       (mediaType !== draft.media_type || mediaFileId !== draft.media_file_id);
 
     const transformed = transformPostEmojis(rawText, rawEntities, { isRefresh: false });
-    const hasCustomEmoji =
-      Array.isArray(rawEntities) &&
-      rawEntities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id);
     incrementUserUses(userId);
-
-    const prevForwardChatId = draft.btn_draft?.forward_source_chat_id;
-    const prevForwardMsgId = draft.btn_draft?.forward_source_message_id;
 
     saveDraft(userId, {
       step: 'preview',
@@ -17281,11 +17340,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       rendered_entities: transformed.entities,
       used_combinations: [transformed.combinationKey],
       custom_buttons: draft.custom_buttons || [],
-      btn_draft: {
-        forward_source_chat_id: Number(chatId),
-        forward_source_message_id: Number(msg.message_id),
-        forward_source_has_custom_emoji: hasCustomEmoji
-      }
+      btn_draft: {}
     });
 
     logActivityEvent({
@@ -17297,19 +17352,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       details: `Created post draft (${mediaType}) manually: "${rawText.slice(0, 80)}"`
     });
 
-    // If the user replaced an earlier draft source message, clean up only the old one;
-    // NEVER delete the active source message before forwardMessage runs!
-    if (
-      prevForwardChatId &&
-      prevForwardMsgId &&
-      Number(prevForwardMsgId) !== Number(msg.message_id)
-    ) {
-      deleteMsgBackground(ctx, prevForwardChatId, prevForwardMsgId);
-    }
-    return upsertPostEditorMessage(ctx, userId, {
+    // Build & store the bot's own made preview message first, then delete the user's raw input message
+    const editorRes = await upsertPostEditorMessage(ctx, userId, {
       mediaChanged,
       previousPanelId: draft.preview_message_id ? null : draft.panel_message_id
     });
+    deleteMsgBackground(ctx, chatId, msg.message_id);
+    return editorRes;
   });
 
   bot.on('message', async (ctx: any, next) => {
