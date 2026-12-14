@@ -207,8 +207,15 @@ const serverLogBuffer: InternalServerLogEntry[] = [];
 let nextServerLogSeq = 1;
 let consoleHookInstalled = false;
 
+export function stripAnsi(raw: string): string {
+  return String(raw ?? '')
+    .replace(/\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g, '')
+    .replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, '')
+    .replace(/\[(?:\?\d{1,4}[hl]|(?:\d{1,3};)*\d{1,3}m)/g, '');
+}
+
 export function redactSecrets(raw: string): string {
-  let text = String(raw ?? '');
+  let text = stripAnsi(String(raw ?? ''));
   if (!text) return text;
   const secretKeyPattern = /(TOKEN|SECRET|PASSCODE|PASSWORD|API_KEY|PRIVATE_KEY)/i;
   for (const [k, v] of Object.entries(process.env)) {
@@ -1533,7 +1540,9 @@ function runShellCommand(
       NPM_CONFIG_LOGLEVEL: 'notice',
       NPM_CONFIG_AUDIT: 'false',
       NPM_CONFIG_FUND: 'false',
-      TERM: 'xterm-256color',
+      NO_COLOR: '1',
+      PIP_NO_COLOR: '1',
+      TERM: 'dumb',
       FORCE_COLOR: '0',
       CI: 'true'
     }
@@ -2174,6 +2183,7 @@ export async function manageUserBotProcess(opts: {
   const child = spawn('/bin/bash', ['-c', `${shimPrefix}${runCmd}`], {
     cwd: targetCwd,
     detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env,
       HOME: getTerminalHomeDir(),
@@ -2224,6 +2234,23 @@ export async function manageUserBotProcess(opts: {
   // Brief startup verification so immediate crashes/missing deps are reported clearly
   await new Promise((r) => setTimeout(r, 900));
 
+  // Verify the OS process PID is actually alive before reporting success
+  let isAlive = false;
+  if (proc.status === 'running' && proc.pid && proc.pid > 0) {
+    try {
+      process.kill(proc.pid, 0);
+      isAlive = true;
+    } catch {
+      isAlive = false;
+    }
+  }
+  if (!isAlive && proc.status === 'running') {
+    proc.status = 'crashed';
+    proc.child = null;
+    proc.pid = null;
+    pushManagedLog(proc, '[Process failed alive check after startup]');
+  }
+
   logActivityEvent({
     actorRole: 'ai',
     actorId: opts.actor.id,
@@ -2231,17 +2258,17 @@ export async function manageUserBotProcess(opts: {
     actionType: 'terminal_command',
     targetType: 'user_bot_process',
     targetId: key,
-    details: `${opts.action === 'restart' ? 'Restarted' : 'Started'} user bot (${runCmd}, status=${proc.status})`
+    details: `${opts.action === 'restart' ? 'Restarted' : 'Started'} user bot (${runCmd}, status=${proc.status}, verified=${isAlive})`
   });
 
   return {
-    ok: proc.status === 'running',
+    ok: isAlive && proc.status === 'running',
     projectKey: key,
     status: proc.status,
-    pid: proc.pid,
+    pid: isAlive ? proc.pid : null,
     command: proc.command,
     cwd: formatShortCwd(proc.cwd),
     logs: proc.logs.slice(-30),
-    error: proc.status === 'crashed' ? `Process exited immediately (code=${proc.exitCode}). Check logs.` : undefined
+    error: !isAlive ? `Process is not running (status=${proc.status}${proc.exitCode !== null ? `, code=${proc.exitCode}` : ''}). Check logs.` : undefined
   };
 }

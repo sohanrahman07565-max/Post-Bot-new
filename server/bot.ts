@@ -12665,7 +12665,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '5. If the admin asks (by text or voice) to exit, cancel, stop, end, or close AI Mode / this chat (e.g., "exit", "cancel", "stop", "chat cancel koro", "বন্ধ করো", "এক্সিট করো"), call exit_ai_agent and confirm briefly.',
       '6. STRICT SAME-LANGUAGE RULE: Always reply in the EXACT SAME language the admin uses in text or voice (if Bengali -> reply ONLY in natural Bengali script; if Banglish -> Banglish; if English -> English). NEVER reply in Korean, Chinese, Japanese, Russian, or any unrelated foreign language. When listening to voice messages, treat Bengali (বাংলা) and English as primary languages.',
       '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
-      '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! When an authorized admin provides a bot token to run their own project bot, NEVER refuse or dump a manual setup guide; configure `.env` inside their `HOME` project folder, start/restart their bot, and NEVER echo raw tokens in replies. You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot code/project file, send ONLY ONE clean `.zip` file (the single most relevant/latest project folder) with ONE concise caption/message—never send multiple ZIPs unless explicitly asked for all of them separately. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/logs, and (d) clearly confirm that changes were applied and the bot restarted successfully. When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
+      '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! When an authorized admin provides a bot token to run their own project bot, NEVER refuse or dump a manual setup guide; configure `.env` inside their `HOME` project folder, start/restart their bot, and NEVER echo raw tokens in replies. You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot code/project file, send ONLY ONE clean `.zip` file (the single most relevant/latest project folder) with ONE concise caption/message—never send multiple ZIPs unless explicitly asked for all of them separately. NEVER claim a user bot was started or restarted with a PID unless you actually called `manage_user_bot` and it returned `ok: true` with a verified `pid`. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/PID/logs, and (d) clearly confirm the exact verified status. When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
       '9. FAST & CONCISE REPLIES: Keep every final response short, direct, and actionable—avoid long explanations, filler, or unnecessary tool round-trips.',
       '',
       '=== SAVED AI INSTRUCTIONS (FOLLOW ALL ACTIVE RULES & MEMORY POINTS) ===',
@@ -12753,10 +12753,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         });
 
         const safeLogTail = redactSecrets((botRes.logs || []).slice(-4).join('\n'));
-        const replyText = botRes.ok
+        const isVerifiedRunning = Boolean(botRes.ok && botRes.pid && botRes.status === 'running');
+        const replyText = isVerifiedRunning
           ? isBnPrompt
-            ? `✅ আপনার \`${projLabel}\` প্রজেক্টের \`.env\` ফাইলে টোকেন সেট করা হয়েছে এবং বট চালু হয়েছে (নিরাপত্তার জন্য টোকেন মেসেজটি মুছে ফেলা হয়েছে)।\nস্ট্যাটাস: Running (PID: ${botRes.pid || 'active'})`
-            : `✅ Updated \`.env\` in \`${projLabel}\` and started your bot cleanly (your raw token message was removed for security).\nStatus: Running (PID: ${botRes.pid || 'active'})`
+            ? `✅ আপনার \`${projLabel}\` প্রজেক্টের \`.env\` ফাইলে টোকেন সেট করা হয়েছে এবং বট চালু হয়েছে (নিরাপত্তার জন্য টোকেন মেসেজটি মুছে ফেলা হয়েছে)।\nস্ট্যাটাস: Running (PID: ${botRes.pid})`
+            : `✅ Updated \`.env\` in \`${projLabel}\` and started your bot cleanly (your raw token message was removed for security).\nStatus: Running (PID: ${botRes.pid})`
           : isBnPrompt
             ? `⚠️ \`.env\` ফাইলে টোকেন সেট করা হয়েছে (এবং আপনার টোকেন মেসেজটি মুছে ফেলা হয়েছে), কিন্তু \`${projLabel}\` বট চালু হতে সমস্যা হয়েছে:\n${safeLogTail || botRes.error || 'Unknown error'}`
             : `⚠️ Updated \`.env\` in \`${projLabel}\` (and deleted your raw token message), but the bot failed to start:\n${safeLogTail || botRes.error || 'Unknown error'}`;
@@ -12788,14 +12789,33 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       sentPaths: new Set<string>(),
       allowMultipleZips
     };
-    const agentRes = await runMultiProviderAgentTurn({
-      systemInstruction,
-      history: session.history.slice(-6),
-      userPrompt: cleanPrompt,
-      audioInput,
-      toolDeclarations: aiAgentToolDeclarations,
-      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args, onActivity, turnState),
-      onActivity
+    const turnTimeoutMs = 65_000;
+    let turnTimer: NodeJS.Timeout | null = null;
+    const agentRes = await Promise.race([
+      runMultiProviderAgentTurn({
+        systemInstruction,
+        history: session.history.slice(-6),
+        userPrompt: cleanPrompt,
+        audioInput,
+        toolDeclarations: aiAgentToolDeclarations,
+        executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args, onActivity, turnState),
+        onActivity
+      }),
+      new Promise<{ text: string; exited: boolean; providerUsed: string | null; allFailed: boolean; allQuotaExhausted: boolean }>((resolve) => {
+        turnTimer = setTimeout(() => {
+          resolve({
+            text: isBnPrompt
+              ? '⚠️ অনুরোধটি শেষ করতে বেশি সময় লেগেছে (টাইমআউট)। ব্যাকগ্রাউন্ডের কাজ চলমান থাকতে পারে — প্রয়োজনে আবার চেষ্টা করুন।'
+              : '⚠️ This request timed out while waiting for a slow step. Any background process may still be running — please retry or check status.',
+            exited: false,
+            providerUsed: null,
+            allFailed: true,
+            allQuotaExhausted: false
+          });
+        }, turnTimeoutMs);
+      })
+    ]).finally(() => {
+      if (turnTimer) clearTimeout(turnTimer);
     });
 
     if (agentRes.exited) {
@@ -17260,7 +17280,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   });
 
   bot.catch((err: any) => {
-    console.error('[BOT ERROR]', err.message);
+    const safeMsg = redactSecrets(String(err?.message || err || 'Unknown bot error'));
+    console.error('[BOT ERROR]', safeMsg);
   });
 }
 
@@ -17402,7 +17423,17 @@ export async function startTelegramBot(): Promise<Telegraf | null> {
     botRunningFlag = false;
   }
 
-  const bot = new Telegraf(token);
+  if (!(globalThis as any).__postBotProcessGuardsInstalled) {
+    (globalThis as any).__postBotProcessGuardsInstalled = true;
+    process.on('unhandledRejection', (reason: any) => {
+      console.error('[UNHANDLED REJECTION]', redactSecrets(String(reason?.stack || reason?.message || reason)));
+    });
+    process.on('uncaughtException', (err: any) => {
+      console.error('[UNCAUGHT EXCEPTION]', redactSecrets(String(err?.stack || err?.message || err)));
+    });
+  }
+
+  const bot = new Telegraf(token, { handlerTimeout: 180_000 });
   installMandatoryPremiumEmojiHook(bot);
   activeBotInstance = bot;
   configureBotHandlers(bot);
