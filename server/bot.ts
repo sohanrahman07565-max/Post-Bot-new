@@ -13840,7 +13840,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         { text: '🗑 Remove Button', callback_data: 'fb:del_btn_menu' }
       ],
       [
-        { text: '🚀 Broadcast', callback_data: 'fb:broadcast', style: 'success' },
+        { text: '🧪 Test Me', callback_data: 'fb:test_me', style: 'primary' },
+        { text: '🚀 Send All', callback_data: 'fb:broadcast', style: 'success' }
+      ],
+      [
         { text: '❌ Cancel', callback_data: 'fb:cancel', style: 'danger' }
       ]
     ];
@@ -14217,6 +14220,36 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       fd.step = 'menu';
       feedbackDrafts.set(userId, fd);
       return renderFeedbackBuilderPanel(ctx, userId, Number(chatId));
+    }
+
+    if (data === 'fb:test_me') {
+      if (!fd.promptText.trim()) {
+        return ctx.reply('⚠️ Please write a feedback message first.').catch(() => {});
+      }
+      if (fd.buttons.length < 1) {
+        return ctx.reply('⚠️ Please add at least 1 feedback button first.').catch(() => {});
+      }
+      const testCampaignId = `fbtest_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
+      const buttonsCopy = [...fd.buttons];
+      const promptCopy = fd.promptText;
+      const perRowCopy = fd.perRow;
+
+      // Saved with status='test' so test taps/comments never pollute real /feedall or User Feedback stats
+      db.prepare(
+        `INSERT INTO feedback_campaigns (id, creator_id, prompt_text, buttons_json, per_row, status, sent_count, failed_count)
+         VALUES (?, ?, ?, ?, ?, 'test', 1, 0)`
+      ).run(testCampaignId, Number(userId), promptCopy, JSON.stringify(buttonsCopy), perRowCopy);
+
+      const testMarkup = buildFeedbackButtonsMarkup(buttonsCopy, perRowCopy, testCampaignId);
+      try {
+        await sendWithStyleFallback(
+          (o) => ctx.telegram.sendMessage(chatId, promptCopy, o),
+          { reply_markup: testMarkup }
+        );
+      } catch (err: any) {
+        return ctx.reply(`❌ Could not send test message: ${String(err?.description || err?.message || 'Error')}`).catch(() => {});
+      }
+      return ctx.answerCbQuery?.('Test sent! Try tapping a button.').catch(() => {});
     }
 
     if (data === 'fb:broadcast') {

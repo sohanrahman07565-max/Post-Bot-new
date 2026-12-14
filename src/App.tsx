@@ -4495,91 +4495,227 @@ export default function App() {
           {/* Page 13: User Feedback */}
           {cur === 13 && can('admins') ? (
             <section className="page on" style={{ paddingBottom: 100 }}>
-              <div className="g" style={{ padding: 12, marginBottom: 12, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  <b style={{ fontSize: 15 }}>User Feedback</b>
-                  <span style={{ opacity: 0.7, fontSize: 12 }}>
+              <div
+                className="g"
+                style={{
+                  padding: '12px 14px',
+                  marginBottom: 12,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                  boxSizing: 'border-box'
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  <b style={{ fontSize: 15, whiteSpace: 'nowrap' }}>User Feedback</b>
+                  <span
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      padding: '2px 8px',
+                      borderRadius: 999,
+                      background: 'rgba(99,102,241,0.18)',
+                      border: '1px solid rgba(99,102,241,0.32)',
+                      whiteSpace: 'nowrap'
+                    }}
+                  >
                     {fbCampaigns.reduce((sum, c) => sum + c.totalResponses, 0)} total
                   </span>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
                   <button
                     type="button"
-                    className="btn sm"
                     onClick={() => setFbTemplatesOpen((o) => !o)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      height: 36,
+                      padding: '0 12px',
+                      borderRadius: 12,
+                      border: '1px solid rgba(255,255,255,0.16)',
+                      background: fbTemplatesOpen ? 'rgba(99,102,241,0.28)' : 'rgba(255,255,255,0.08)',
+                      color: 'inherit',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      whiteSpace: 'nowrap',
+                      cursor: 'pointer'
+                    }}
                   >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M12 20h9" />
+                      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                    </svg>
                     {fbTemplatesOpen ? 'Hide Templates' : 'Templates'}
                   </button>
                   <button
                     type="button"
-                    className="btn sm"
                     onClick={fetchUserFeedback}
                     disabled={fbLoading}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      height: 36,
+                      padding: '0 12px',
+                      borderRadius: 12,
+                      border: '1px solid rgba(255,255,255,0.16)',
+                      background: 'rgba(255,255,255,0.08)',
+                      color: 'inherit',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      whiteSpace: 'nowrap',
+                      cursor: fbLoading ? 'default' : 'pointer',
+                      opacity: fbLoading ? 0.6 : 1
+                    }}
                   >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
+                      <path d="M21 3v5h-5" />
+                    </svg>
                     {fbLoading ? '...' : 'Refresh'}
                   </button>
                 </div>
               </div>
 
               {fbError ? (
-                <div className="g" style={{ padding: 10, marginBottom: 10, color: '#ef4444', fontSize: 13 }}>
+                <div className="g" style={{ padding: '10px 12px', marginBottom: 12, color: '#ef4444', fontSize: 13 }}>
                   {fbError}
                 </div>
               ) : null}
               {fbNotice ? (
-                <div className="g" style={{ padding: 10, marginBottom: 10, color: '#22c55e', fontSize: 13 }}>
+                <div className="g" style={{ padding: '10px 12px', marginBottom: 12, color: '#22c55e', fontSize: 13 }}>
                   {fbNotice}
                 </div>
               ) : null}
 
               {fbTemplatesOpen ? (
-                <div className="g" style={{ padding: 12, marginBottom: 12, display: 'grid', gap: 10 }}>
-                  <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-                    <span>Comment Prompt</span>
+                <div
+                  className="g"
+                  style={{
+                    padding: 14,
+                    marginBottom: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 12,
+                    boxSizing: 'border-box',
+                    overflow: 'hidden'
+                  }}
+                >
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%', minWidth: 0 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, opacity: 0.85 }}>Comment Prompt</span>
                     <input
-                      className="inp"
                       value={fbPromptTpl}
                       onChange={(e) => setFbPromptTpl(e.target.value)}
+                      style={{
+                        width: '100%',
+                        boxSizing: 'border-box',
+                        padding: '10px 12px',
+                        borderRadius: 12,
+                        border: '1px solid rgba(255,255,255,0.16)',
+                        background: 'rgba(15,23,42,0.55)',
+                        color: 'inherit',
+                        fontSize: 13,
+                        outline: 'none'
+                      }}
                     />
                   </label>
-                  <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-                    <span>Thank You</span>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%', minWidth: 0 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, opacity: 0.85 }}>Thank You</span>
                     <input
-                      className="inp"
                       value={fbThanksTpl}
                       onChange={(e) => setFbThanksTpl(e.target.value)}
+                      style={{
+                        width: '100%',
+                        boxSizing: 'border-box',
+                        padding: '10px 12px',
+                        borderRadius: 12,
+                        border: '1px solid rgba(255,255,255,0.16)',
+                        background: 'rgba(15,23,42,0.55)',
+                        color: 'inherit',
+                        fontSize: 13,
+                        outline: 'none'
+                      }}
                     />
                   </label>
-                  <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-                    <span>/feedall Header</span>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%', minWidth: 0 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, opacity: 0.85 }}>/feedall Header</span>
                     <input
-                      className="inp"
                       value={fbHeaderTpl}
                       onChange={(e) => setFbHeaderTpl(e.target.value)}
+                      style={{
+                        width: '100%',
+                        boxSizing: 'border-box',
+                        padding: '10px 12px',
+                        borderRadius: 12,
+                        border: '1px solid rgba(255,255,255,0.16)',
+                        background: 'rgba(15,23,42,0.55)',
+                        color: 'inherit',
+                        fontSize: 13,
+                        outline: 'none'
+                      }}
                     />
                   </label>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={saveFeedbackTemplatesUi}
-                    disabled={fbSavingTpl}
-                  >
-                    {fbSavingTpl ? 'Saving...' : 'Save Templates'}
-                  </button>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: 2 }}>
+                    <button
+                      type="button"
+                      onClick={saveFeedbackTemplatesUi}
+                      disabled={fbSavingTpl}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 6,
+                        height: 38,
+                        padding: '0 18px',
+                        borderRadius: 12,
+                        border: '1px solid rgba(99,102,241,0.45)',
+                        background: 'linear-gradient(135deg,var(--a,#6366f1),var(--b,#0ea5e9))',
+                        color: '#fff',
+                        fontSize: 13,
+                        fontWeight: 600,
+                        whiteSpace: 'nowrap',
+                        cursor: fbSavingTpl ? 'default' : 'pointer',
+                        opacity: fbSavingTpl ? 0.65 : 1
+                      }}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z" />
+                        <polyline points="17 21 17 13 7 13 7 21" />
+                        <polyline points="7 3 7 8 15 8" />
+                      </svg>
+                      {fbSavingTpl ? 'Saving...' : 'Save Templates'}
+                    </button>
+                  </div>
                 </div>
               ) : null}
 
               {fbCampaigns.length === 0 && !fbLoading ? (
-                <div className="g" style={{ padding: 16, textAlign: 'center', fontSize: 13, opacity: 0.75 }}>
+                <div className="g" style={{ padding: 20, textAlign: 'center', fontSize: 13, opacity: 0.72 }}>
                   No feedback campaigns yet
                 </div>
               ) : null}
 
               {fbCampaigns.map((camp) => (
-                <div key={camp.id} className="g" style={{ padding: 12, marginBottom: 12, display: 'grid', gap: 10 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                    <b style={{ fontSize: 14, lineHeight: 1.35 }}>{camp.promptText}</b>
-                    <span style={{ fontSize: 12, opacity: 0.7, whiteSpace: 'nowrap' }}>
+                <div
+                  key={camp.id}
+                  className="g"
+                  style={{
+                    padding: 14,
+                    marginBottom: 12,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                    boxSizing: 'border-box'
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10 }}>
+                    <b style={{ fontSize: 14, lineHeight: 1.35, minWidth: 0, wordBreak: 'break-word' }}>{camp.promptText}</b>
+                    <span style={{ fontSize: 12, opacity: 0.75, whiteSpace: 'nowrap', flexShrink: 0 }}>
                       {camp.totalResponses} / {camp.sentCount}
                     </span>
                   </div>
@@ -4592,10 +4728,12 @@ export default function App() {
                           padding: '5px 10px',
                           borderRadius: 10,
                           background: 'rgba(255,255,255,0.08)',
+                          border: '1px solid rgba(255,255,255,0.1)',
                           fontSize: 12,
-                          display: 'flex',
+                          display: 'inline-flex',
                           alignItems: 'center',
-                          gap: 6
+                          gap: 6,
+                          whiteSpace: 'nowrap'
                         }}
                       >
                         <span>{b.label}</span>
@@ -4605,28 +4743,29 @@ export default function App() {
                   </div>
 
                   {camp.responses.length > 0 ? (
-                    <div style={{ display: 'grid', gap: 6, borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: 8 }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: 8 }}>
                       {camp.responses.map((r) => (
                         <div
                           key={`${camp.id}-${r.userId}`}
                           style={{
-                            display: 'grid',
-                            gap: 2,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 3,
                             fontSize: 12,
-                            padding: '6px 8px',
-                            borderRadius: 8,
+                            padding: '8px 10px',
+                            borderRadius: 10,
                             background: 'rgba(255,255,255,0.04)'
                           }}
                         >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                             <span>
                               <b>{r.userName}</b>
                               {r.username ? <span style={{ opacity: 0.65 }}> @{r.username}</span> : null}
                             </span>
-                            <span style={{ opacity: 0.85 }}>{r.buttonLabel}</span>
+                            <span style={{ opacity: 0.85, whiteSpace: 'nowrap' }}>{r.buttonLabel}</span>
                           </div>
                           {r.comment ? (
-                            <div style={{ opacity: 0.9, whiteSpace: 'pre-wrap' }}>{r.comment}</div>
+                            <div style={{ opacity: 0.9, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{r.comment}</div>
                           ) : null}
                         </div>
                       ))}
