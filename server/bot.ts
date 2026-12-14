@@ -4779,8 +4779,8 @@ async function forwardBotPostToTarget(ctx: any, userId: number, target: any) {
         forwardSourceChatId,
         Number(forwardSourceMsgId)
       );
-      // Clean up the deferred user source message after forwarding succeeded
-      deleteMsgBackground(ctx, forwardSourceChatId, forwardSourceMsgId);
+      // Keep the source message alive until the draft is canceled/reset (or replaced)
+      // so posting to another channel or retrying never hits "message to forward not found"
 
       // Forwarded messages cannot carry inline reply_markup directly in Telegram Bot API;
       // attach buttons as a linked reply only if the user explicitly added buttons
@@ -17268,6 +17268,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       rawEntities.some((e: any) => e && e.type === 'custom_emoji' && e.custom_emoji_id);
     incrementUserUses(userId);
 
+    const prevForwardChatId = draft.btn_draft?.forward_source_chat_id;
+    const prevForwardMsgId = draft.btn_draft?.forward_source_message_id;
+
     saveDraft(userId, {
       step: 'preview',
       media_type: mediaType !== 'none' ? mediaType : draft.media_type,
@@ -17294,9 +17297,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       details: `Created post draft (${mediaType}) manually: "${rawText.slice(0, 80)}"`
     });
 
-    // Keep original message intact when it contains custom_emoji so Create Post can forward it faithfully
-    if (!hasCustomEmoji) {
-      deleteMsgBackground(ctx, chatId, msg.message_id);
+    // If the user replaced an earlier draft source message, clean up only the old one;
+    // NEVER delete the active source message before forwardMessage runs!
+    if (
+      prevForwardChatId &&
+      prevForwardMsgId &&
+      Number(prevForwardMsgId) !== Number(msg.message_id)
+    ) {
+      deleteMsgBackground(ctx, prevForwardChatId, prevForwardMsgId);
     }
     return upsertPostEditorMessage(ctx, userId, {
       mediaChanged,
