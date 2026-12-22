@@ -566,8 +566,38 @@ export function createDownloader(telegram, chatId) {
     }
     throw new Error('Audio is still too large to upload.');
   }
-  async function downloadMedia({ url, format, mode, dir, signal, onProgress }) {
-    if (format.direct) return fetchDirect(format.direct, dir, mode, signal, onProgress);
+  async function downloadMedia(options) {
+    const { format, mode, dir, signal, onProgress } = options;
+    let direct = format.direct;
+    // A successful format lookup doesn't guarantee that the CDN URL still works.
+    if (format.publicPage) {
+      try {
+        return direct
+          ? await fetchDirect(direct, dir, mode, signal, onProgress)
+          : await downloadWithYtDlp(options);
+      } catch (err) {
+        if (
+          signal?.aborted ||
+          /private video|login required|sign in|drm protected|authentication required/i.test(err.message)
+        )
+          throw err;
+        const mirror = await tikTokMirror(format.publicPage, signal).catch(() => null);
+        if (!mirror) throw err;
+        direct = mirror.direct;
+      }
+    }
+    if (!direct) return downloadWithYtDlp(options);
+    const urls = [direct.url, ...(direct.alternatives || [])];
+    for (const [index, url] of urls.entries()) {
+      signal?.throwIfAborted();
+      try {
+        return await fetchDirect({ ...direct, url }, dir, mode, signal, onProgress);
+      } catch (err) {
+        if (signal?.aborted || index === urls.length - 1 || /login required/i.test(err.message)) throw err;
+      }
+    }
+  }
+  async function downloadWithYtDlp({ url, format, mode, dir, signal, onProgress }) {
     const output = path.join(dir, '%(title).80s.%(ext)s');
     const isTikTok = /(^|\.)tiktok\.com$/i.test(hostOf(url));
     let selectors;
@@ -792,9 +822,11 @@ export function createDownloader(telegram, chatId) {
   }
   function primaryItem(objects, id) {
     for (const obj of objects) {
-      const detail = obj?.__DEFAULT_SCOPE__?.['webapp.video-detail'] || obj?.['webapp.video-detail'] || obj;
-      const item = detail?.itemInfo?.itemStruct || detail?.itemStruct || (id && obj?.ItemModule?.[id]);
-      if (item?.id && /^\d+$/.test(String(item.id)) && (!id || String(item.id) === id)) return item;
+      const scope = obj?.__DEFAULT_SCOPE__ || obj;
+      for (const detail of [scope?.['webapp.video-detail'], scope?.['webapp.reflow.video.detail'], obj]) {
+        const item = detail?.itemInfo?.itemStruct || detail?.itemStruct || (id && obj?.ItemModule?.[id]);
+        if (item?.id && /^\d+$/.test(String(item.id)) && (!id || String(item.id) === id)) return item;
+      }
     }
   }
   async function resolveTikTok(raw) {
@@ -859,16 +891,53 @@ export function createDownloader(telegram, chatId) {
     const assets = post || item ? parsePhotoAssets(html, page, objects, item?.id) : null;
     return { page, assets, photo: Boolean(assets || post?.photo), item, html };
   }
+  // Send only the canonical public post URL, never the original share parameters.
+  async function tikTokMirror(page, signal) {
+    const post = tikPost(page);
+    if (!post || post.photo || process.env.TIKTOK_MIRROR === 'off') return null;
+    const { data } = await axios.get('https://www.tikwm.com/api/', {
+      params: { url: post.url, hd: 1 },
+      timeout: 18000,
+      signal,
+      maxRedirects: 0,
+      maxContentLength: 1000000
+    });
+    const result = data?.data;
+    if (data?.code !== 0 || String(result?.id) !== post.id || result.images?.length) return null;
+    const urls = [];
+    for (const value of [result.play, result.hdplay, result.wmplay]) {
+      if (!value || typeof value !== 'string') continue;
+      try {
+        const url = new URL(value, 'https://www.tikwm.com/');
+        if (url.protocol !== 'https:' || url.username || url.password || url.port) continue;
+        if (!/(^|\.)(tikwm\.com|tiktokcdn(?:-us)?\.com|tiktokv\.(com|us)|tiktok\.com)$/i.test(url.hostname))
+          continue;
+        if (!urls.includes(url.href)) urls.push(url.href);
+      } catch {}
+    }
+    if (!urls.length) return null;
+    return {
+      title: result.title || 'TikTok video',
+      url: post.url,
+      formats: [{ id: 'direct', label: 'Original', ext: 'mp4', size: Number(result.size) || 0 }],
+      direct: { url: urls[0], ext: 'mp4', alternatives: urls.slice(1) }
+    };
+  }
+
   async function discoverTikTok(raw) {
     const { page, assets, photo, item, html } = await resolveTikTok(raw);
+    if (item?.privateItem || item?.secret || item?.forFriend) throw Error('Private video');
     if (photo) return { url: page, photo: true, assets };
+    const publicPage = item?.video && String(item.id) === tikPost(page)?.id ? page : undefined;
     let problem;
     for (const candidate of new Set([page, raw])) {
       try {
-        return { ...(await inspectFormats(candidate)), url: candidate };
+        return { ...(await inspectFormats(candidate)), url: candidate, publicPage };
       } catch (e) {
         if (/private video|login required|sign in|drm protected|authentication required/i.test(e.message)) throw e;
+        closed.signal.throwIfAborted();
         problem = e;
+        if (e.code === 'ENOENT' || /no module named yt_dlp|no such option/i.test(e.message)) break;
       }
     }
     const video = item?.video;
@@ -882,6 +951,7 @@ export function createDownloader(telegram, chatId) {
         if (media.direct && !media.audioOnly)
           return {
             url: media.url,
+            publicPage,
             direct: media,
             title: item?.desc || 'TikTok video',
             formats: [
@@ -889,6 +959,10 @@ export function createDownloader(telegram, chatId) {
             ]
           };
       } catch {}
+    }
+    if (publicPage) {
+      const mirror = await tikTokMirror(publicPage, closed.signal).catch(() => null);
+      if (mirror) return mirror;
     }
     if (/timeout|network|connection|http error 429/i.test(problem?.message)) throw problem;
     throw Error('TikTok unavailable');
@@ -1323,6 +1397,10 @@ export function createDownloader(telegram, chatId) {
   }
   async function fetchDirect(media, dir, mode, signal, onProgress) {
     const { response } = await openMedia(media.url, media.referer, signal);
+    if (/^(text\/|application\/json)/i.test(response.headers['content-type'] || '')) {
+      response.destroy();
+      throw Error('No public video');
+    }
     const total = Number(response.headers['content-length']) || 0;
     const file = path.join(dir, 'original.' + media.ext);
     let received = 0;
@@ -1388,6 +1466,7 @@ export function createDownloader(telegram, chatId) {
     const formats = downloadOptions(info.formats).map((f) => ({
       ...f,
       direct: info.direct,
+      publicPage: info.publicPage,
       referer: info.referer
     }));
     url = info.url || url;

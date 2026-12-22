@@ -105,3 +105,65 @@ test('menu, links, MP3, cancellation and Back use one Telegram bot', async (t) =
   await send('Back to Premium Bot');
   assert.ok(events.filter((e) => e.reply_markup?.keyboard?.length > 1).length >= 2);
 });
+
+test('mobile TikTok fallback sends only the matching public canonical URL and rejects unrelated media', async (t) => {
+  const { createRequire } = await import('node:module');
+  const load = createRequire(import.meta.url);
+  const axios = load('axios');
+  const { createDownloader } = await import('../server/downloader.js');
+  const original = process.env.YTDLP_BIN;
+  const mirror = process.env.TIKTOK_MIRROR;
+  t.after(() => {
+    process.env.YTDLP_BIN = original;
+    if (mirror === undefined) delete process.env.TIKTOK_MIRROR;
+    else process.env.TIKTOK_MIRROR = mirror;
+  });
+  process.env.YTDLP_BIN = join(dir, 'missing-tool');
+  process.env.TIKTOK_MIRROR = 'on';
+  t.mock.method(load('node:dns').promises, 'lookup', async () => [{ address: '93.184.216.34', family: 4 }]);
+  const page = 'https://www.tiktok.com/@example/video/7123456789123456789';
+  const id = page.split('/').at(-1);
+  const lookups: string[] = [];
+  let resultId = id,
+    privateItem = false;
+  let play = 'https://example.tiktokcdn.com/clip.mp4';
+  t.mock.method(axios, 'get', async (url: string, options: any) => {
+    if (url.startsWith('https://vt.tiktok.com/'))
+      return { status: 301, headers: { location: page + '?_t=secret' } };
+    if (url === 'https://www.tikwm.com/api/') {
+      lookups.push(options.params.url);
+      return { data: { code: 0, data: { id: resultId, play } } };
+    }
+    const itemStruct = { id, privateItem, video: { playAddr: 'https://127.0.0.1/not-public' } };
+    const payload = { __DEFAULT_SCOPE__: { 'webapp.reflow.video.detail': { itemInfo: { itemStruct } } } };
+    return { status: 200, data: '<script type="application/json">' + JSON.stringify(payload) + '</script>' };
+  });
+  const edits: any[] = [];
+  const session = createDownloader(
+    {
+      sendMessage: async () => ({ message_id: 2 }),
+      deleteMessage: async () => {},
+      editMessageText: async (_id: number, _msg: number, _inline: unknown, text: string, opts: any) =>
+        edits.push({ text, ...opts })
+    },
+    111
+  );
+  const check = async () => {
+    await session.message({ chat: { id: 111 }, message_id: 1, text: 'https://vt.tiktok.com/Example/' });
+    return edits.at(-1);
+  };
+  assert.match((await check()).reply_markup.inline_keyboard[0][0].text, /Original/);
+  assert.deepEqual(lookups, [page]);
+  resultId = '123';
+  assert.ok(!(await check()).reply_markup);
+  resultId = id;
+  play = 'https://unrelated.example/clip.mp4';
+  assert.ok(!(await check()).reply_markup);
+  privateItem = true;
+  assert.match((await check()).text, /public/);
+  privateItem = false;
+  process.env.TIKTOK_MIRROR = 'off';
+  assert.ok(!(await check()).reply_markup);
+  assert.equal(lookups.length, 3);
+  session.close();
+});
