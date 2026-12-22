@@ -1,3 +1,4 @@
+import { buttonHint, IN_TEXT, inTextButton, locateButton, parseInText, richPost } from './inTextButtons.ts';
 import { createDownloader, downloaderHelp, ytDlpCommand } from './downloader.js';
 import { startBroadcast, type BroadcastReport } from './broadcast.ts';
 import fs from 'node:fs';
@@ -439,7 +440,7 @@ function getSimilarityGroupSet(emoji: string): Set<string> {
 
 function findOrdinaryEmojiSpans(text: string, existingEntities: any[] = []) {
   const covered = existingEntities
-    .filter((e) => e && (e.type === 'custom_emoji' || e.type === 'code' || e.type === 'pre'))
+    .filter((e) => e && (e.type === IN_TEXT || e.type === 'custom_emoji' || e.type === 'code' || e.type === 'pre'))
     .map((e) => ({ start: e.offset, end: e.offset + e.length }));
 
   const isCovered = (start: number, end: number) =>
@@ -949,6 +950,20 @@ function transformPostEmojis(
   const { isRefresh = false, usedCombinations = [] } = options;
   const baseEntities = Array.isArray(rawEntities) ? rawEntities.map((e) => ({ ...e })) : [];
   const enrichedText = injectSmartKeywordEmojis(rawText, baseEntities);
+  // Keyword emojis are appended to lines before UTF-16 emoji replacement.
+  if (enrichedText !== rawText && baseEntities.some(e => e.type === IN_TEXT)) {
+    const lines = enrichedText.split('\n');
+    let end = 0;
+    for (const [i, line] of rawText.split('\n').entries()) {
+      end += lines[i].length;
+      const added = lines[i].length - line.length;
+      if (added) for (const e of baseEntities) {
+        if (e.offset > end - added) e.offset += added;
+        else if (e.offset + e.length > end - added) e.length += added;
+      }
+      end++;
+    }
+  }
   const spans = findOrdinaryEmojiSpans(enrichedText, baseEntities);
 
   if (spans.length === 0) {
@@ -2006,6 +2021,7 @@ function buildFinalPostContent(draft: any) {
   return {
     text: converted.text,
     entities: converted.entities,
+    rich: richPost(converted.text, converted.entities, draft.media_type, draft.media_file_id),
     html,
     replyMarkup
   };
@@ -4170,6 +4186,8 @@ function buildPostManagerInlineKeyboard() {
   };
 }
 
+const inTextPrompt = 'পোস্টের যে শব্দ বা বাক্যাংশটি বাটন হবে, সেটি হুবহু পাঠান। একাধিকবার থাকলে প্রথম অব্যবহৃত অংশটি বেছে নেওয়া হবে।';
+
 function buildButtonTypeSelectionKeyboard(userId: number) {
   const draft = getOrCreateDraft(userId);
   const btnCount = (draft.custom_buttons || []).length;
@@ -4179,6 +4197,10 @@ function buildButtonTypeSelectionKeyboard(userId: number) {
       makeTemplateButton('inl_btn_link', { callback_data: 'btn:pick_type:link' })
     ]
   ];
+  topRows.push([
+    { text: '📋 In-text Copy', callback_data: 'btn:inside:copy' },
+    { text: '🔗 In-text Link', callback_data: 'btn:inside:link' }
+  ]);
   if (btnCount > 1) {
     topRows.push([makeTemplateButton('inl_btn_arrange', { callback_data: 'btn:arrange_menu' })]);
   }
@@ -4321,7 +4343,7 @@ function buildDeletedStatusKeyboard() {
 }
 
 function getCreatePostPromptText(ctx?: any): string {
-  return formatMessageTemplate('create_post_prompt', getCtxUserVars(ctx));
+  return formatMessageTemplate('create_post_prompt', getCtxUserVars(ctx)) + '\n\n' + buttonHint;
 }
 
 async function openCreatePostInputStep(ctx: any, userId: number, keepExistingContent = false) {
@@ -4718,6 +4740,11 @@ async function createBotSourcePostMessage(ctx: any, sourceChatId: any, draft: an
   const built = buildFinalPostContent(draft);
   const hasMedia = draft.media_type !== 'none' && Boolean(draft.media_file_id);
 
+  if (built.rich) {
+    return ctx.telegram.callApi('sendRichMessage', {
+      chat_id: sourceChatId, rich_message: built.rich, reply_markup: built.replyMarkup
+    });
+  }
   return publishRealisticChannelPost(ctx, sourceChatId, {
     media_type: hasMedia ? draft.media_type : 'none',
     media_file_id: hasMedia ? draft.media_file_id : null,
@@ -4990,6 +5017,12 @@ async function upsertPostPreviewMessage(
 
   if (draft.preview_message_id && !options.recreatePreview) {
     try {
+      if (built.rich) {
+        return await ctx.telegram.callApi('editMessageText', {
+          chat_id: chatId, message_id: draft.preview_message_id,
+          rich_message: built.rich, reply_markup: built.replyMarkup || { inline_keyboard: [] }
+        });
+      }
       if (hasMedia) {
         if (options.mediaChanged) {
           return await sendWithStyleFallback(
@@ -5161,7 +5194,8 @@ async function sendCleanPreviewMessage(ctx: any, userId: number, draftArg?: any,
   if (sentPreview && sentPreview.message_id) {
     saveDraft(userId, {
       panel_chat_id: chatId,
-      preview_message_id: sentPreview.message_id
+      preview_message_id: sentPreview.message_id,
+      btn_draft: { ...draft.btn_draft, bot_made_chat_id: chatId, bot_made_message_id: sentPreview.message_id }
     });
     addTrackedBotMessage(chatId, sentPreview.message_id);
     addTrackedBotMessage(chatId, draft.panel_message_id);
@@ -6957,7 +6991,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         properties: {
           text: {
             type: Type.STRING,
-            description: 'Post text content to put into the draft.'
+            description: 'For buttons WITHIN the text, write [[copy|label|value]] or [[link|label|https://example.com]] in place. Use buttons only for separate rows.'
           },
           overwriteExisting: {
             type: Type.BOOLEAN,
@@ -8783,7 +8817,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
       }
 
-      const transformed = transformPostEmojis(postText, [], {
+      const parsed = parseInText(postText);
+      const transformed = transformPostEmojis(parsed.text, parsed.entities, {
         isRefresh: false,
         usedCombinations: []
       });
@@ -8791,8 +8826,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         step: 'preview',
         media_type: 'none',
         media_file_id: null,
-        raw_text: postText,
-        raw_entities: [],
+        raw_text: parsed.text,
+        raw_entities: parsed.entities,
         rendered_text: transformed.text,
         rendered_entities: transformed.entities,
         used_combinations: [transformed.combinationKey],
@@ -8805,7 +8840,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         actorName: getUserDisplayName(ctx.from),
         actorRole: 'ai',
         targetType: 'post_draft',
-        details: `Prepared post draft via /ai Agent (${validButtons.length} button(s)): "${postText.slice(0, 80)}"`
+        details: `Prepared post draft via /ai Agent (${validButtons.length} button(s)): "${parsed.text.slice(0, 80)}"`
       });
       return {
         ok: true,
@@ -14197,6 +14232,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return openArrangeButtonsMenu(ctx, userId);
     }
 
+    if (data === 'btn:inside:copy' || data === 'btn:inside:link') {
+      const draft = getOrCreateDraft(userId);
+      if (!draft.raw_text) return ctx.answerCbQuery('আগে পোস্টে লেখা দিন।').catch(() => {});
+      void ctx.answerCbQuery().catch(() => {});
+      const type = data.endsWith(':copy') ? 'copy' : 'link';
+      saveDraft(userId, { step: 'await_btn_name', btn_draft: {
+        inside: true, type, layout_per_row: draft.btn_draft?.layout_per_row || 1
+      } });
+      return sendPanelMessage(ctx, userId, inTextPrompt, {
+        reply_markup: { inline_keyboard: attachBackCancelRow([], 'btn:add_menu', 'post:cancel') }
+      });
+    }
+
     if (data === 'btn:pick_type:copy') {
       const cur = getOrCreateDraft(userId);
       const keepLayout =
@@ -14248,7 +14296,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return sendPanelMessage(
         ctx,
         userId,
-        formatMessageTemplate(btnType === 'copy' ? 'ask_btn_name_copy' : 'ask_btn_name_link', getCtxUserVars(ctx)),
+        bd.inside ? inTextPrompt : formatMessageTemplate(btnType === 'copy' ? 'ask_btn_name_copy' : 'ask_btn_name_link', getCtxUserVars(ctx)),
         {
           reply_markup: {
             inline_keyboard: attachBackCancelRow([], 'btn:add_menu', 'post:cancel')
@@ -14284,6 +14332,33 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
       if (!bd.text || (!bd.copy_text && !bd.url)) {
         return openAddButtonTypeMenu(ctx, userId);
+      }
+
+      if (bd.inside) {
+        if (draft.step !== 'choose_btn_color') return;
+        void ctx.answerCbQuery().catch(() => {});
+        const offset = locateButton(draft.raw_text, draft.raw_entities, bd.text);
+        if (offset < 0) return openAddButtonTypeMenu(ctx, userId);
+        const button = inTextButton(offset, bd.text, bd.type, bd.copy_text || bd.url, chosenColor);
+        const raw_entities = [...draft.raw_entities, button];
+        const transformed = transformPostEmojis(draft.raw_text, raw_entities);
+        const patch = { raw_entities, rendered_text: transformed.text, rendered_entities: transformed.entities,
+          used_combinations: [transformed.combinationKey] };
+        const chatId = resolveChatIdFromCtx(ctx, draft);
+        // Only replace the draft once Telegram has accepted the rich preview.
+        let sent;
+        try {
+          sent = await createBotSourcePostMessage(ctx, chatId, { ...draft, ...patch });
+        } catch {
+          return ctx.reply('ইন-টেক্সট বাটনের প্রিভিউ তৈরি হয়নি। আগের পোস্টটি রাখা হয়েছে।');
+        }
+        saveDraft(userId, { ...patch, preview_message_id: sent.message_id, step: 'btn_added_menu',
+          btn_draft: { layout_per_row: bd.layout_per_row, bot_made_chat_id: chatId, bot_made_message_id: sent.message_id } });
+        addTrackedBotMessage(chatId, sent.message_id);
+        if (draft.preview_message_id) deleteMsgBackground(ctx, chatId, draft.preview_message_id);
+        return sendPanelMessage(ctx, userId, '✅ পোস্টের লেখায় বাটন যোগ হয়েছে।', {
+          reply_markup: buildAddMoreOrDoneKeyboard(draft.custom_buttons.length > 1)
+        });
       }
 
       const defaultRow = sanitizePerRow(
@@ -15204,6 +15279,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (draft.step === 'await_btn_name') {
       const rawBtnName = (msg.text || '').trim();
+      if (draft.btn_draft?.inside && locateButton(draft.raw_text, draft.raw_entities, rawBtnName) < 0) {
+        return sendPanelMessage(ctx, userId, 'এ অংশটি পাওয়া যায়নি বা আগেই বাটন হয়েছে।\n' + inTextPrompt, {
+          reply_markup: { inline_keyboard: attachBackCancelRow([], 'btn:add_menu', 'post:cancel') }
+        });
+      }
 
       if (!rawBtnName) {
         const res = await sendPanelMessage(ctx, userId, '⚠️ সঠিক বাটনের নাম লিখুন:', {
@@ -15235,6 +15315,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           style: btnStyle,
           per_row: keepLayout,
           layout_per_row: keepLayout,
+          inside: Boolean(draft.btn_draft?.inside),
           text: rawBtnName,
           icon_custom_emoji_id: iconId
         }
@@ -15267,6 +15348,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (draft.step === 'await_btn_copy_text') {
       const copyVal = (msg.text || '').trim();
 
+      if (draft.btn_draft?.inside && [...copyVal].length > 256) return ctx.reply('কপি করার জন্য সর্বোচ্চ ২৫৬ অক্ষর দিন।');
       if (!copyVal) {
         const res = await sendPanelMessage(ctx, userId, '⚠️ কপি টেক্সট লিখুন:', {
           reply_markup: {
@@ -15285,7 +15367,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (draft.step === 'await_btn_url') {
       const urlVal = (msg.text || '').trim();
 
-      if (!/^https?:\/\/\S+$/i.test(urlVal)) {
+      if (draft.btn_draft?.inside) {
+        try { inTextButton(0, draft.btn_draft.text, 'link', urlVal); }
+        catch { return ctx.reply('সঠিক https://, http:// অথবা tg:// লিংক দিন।'); }
+      } else if (!/^https?:\/\/\S+$/i.test(urlVal)) {
         const res = await sendPanelMessage(
           ctx,
           userId,
@@ -15589,8 +15674,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       mediaFileId = msg.voice.file_id;
     }
 
-    const rawText = msg.text || msg.caption || '';
-    const rawEntities = msg.entities || msg.caption_entities || [];
+    let parsed;
+    try {
+      parsed = parseInText(msg.text || msg.caption || '', msg.entities || msg.caption_entities || []);
+    } catch (error: any) {
+      return ctx.reply(error.message);
+    }
+    const { text: rawText, entities: rawEntities } = parsed;
 
     if (!rawText && mediaType !== 'none') {
       saveDraft(userId, {
@@ -15648,7 +15738,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const editorRes = await upsertPostEditorMessage(ctx, userId, {
       mediaChanged,
       previousPanelId: draft.preview_message_id ? null : draft.panel_message_id
+    }).catch((error) => {
+      if (!rawEntities.some(e => e.type === IN_TEXT)) throw error;
+      saveDraft(userId, draft);
+      return null;
     });
+    if (!editorRes && rawEntities.some(e => e.type === IN_TEXT)) {
+      return ctx.reply('ইন-টেক্সট বাটনের প্রিভিউ তৈরি হয়নি। লেখা ঠিক করে আবার পাঠান।');
+    }
     deleteMsgBackground(ctx, chatId, msg.message_id);
     return editorRes;
   });
