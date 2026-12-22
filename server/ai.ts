@@ -1,3 +1,4 @@
+import type { BroadcastJob } from './broadcast.ts';
 import { GoogleGenAI, ThinkingLevel, type FunctionDeclaration } from '@google/genai';
 import {
   getDefaultModelForProvider,
@@ -2434,6 +2435,7 @@ export async function runMultiProviderAgentTurn(params: {
   executeTool: (name: string, args: any) => Promise<any>;
   onActivity?: (event: AiActivityEvent) => void;
 }): Promise<{
+  broadcastJob?: BroadcastJob;
   text: string;
   exited: boolean;
   providerUsed: string | null;
@@ -2597,6 +2599,10 @@ export async function runMultiProviderAgentTurn(params: {
 
   const turnStartedAt = Date.now();
   const turnDeadlineMs = 48_000;
+  // Hand off immediately. No further model calls or tools in this turn.
+  const handoff = (broadcastJob: BroadcastJob, providerUsed: string) => ({
+    broadcastJob, text: '', exited: false, providerUsed, allFailed: false, allQuotaExhausted: false
+  });
   const origExecuteTool = params.executeTool;
   const executeToolBounded = async (name: string, args: any) => {
     let toolTimer: NodeJS.Timeout | null = null;
@@ -2732,6 +2738,7 @@ export async function runMultiProviderAgentTurn(params: {
                   } catch (toolErr: any) {
                     resultObj = { ok: false, error: String(toolErr?.message || toolErr || 'Tool failed') };
                   }
+                  if (resultObj?.broadcastJob) return handoff(resultObj.broadcastJob, cred.label);
                   if (resultObj && resultObj.shouldExitAgent) {
                     exited = true;
                   }
@@ -2825,7 +2832,7 @@ export async function runMultiProviderAgentTurn(params: {
                 thinkingConfig: mName.includes('2.5')
                   ? { thinkingBudget: 512 }
                   : { thinkingLevel: ThinkingLevel.LOW },
-                tools: [{ functionDeclarations: params.toolDeclarations }]
+                tools: params.toolDeclarations.length ? [{ functionDeclarations: params.toolDeclarations }] : undefined
               }
             });
 
@@ -2911,6 +2918,7 @@ export async function runMultiProviderAgentTurn(params: {
               } catch (toolErr: any) {
                 resultObj = { ok: false, error: String(toolErr?.message || toolErr || 'Tool failed') };
               }
+              if (resultObj?.broadcastJob) return handoff(resultObj.broadcastJob, cred.label);
               if (resultObj && resultObj.shouldExitAgent) {
                 exited = true;
               }
@@ -3032,6 +3040,7 @@ export async function runMultiProviderAgentTurn(params: {
                   } catch (toolErr: any) {
                     resultObj = { ok: false, error: String(toolErr?.message || toolErr || 'Tool failed') };
                   }
+                  if (resultObj?.broadcastJob) return handoff(resultObj.broadcastJob, cred.label);
                   if (resultObj && resultObj.shouldExitAgent) {
                     exited = true;
                   }
@@ -3173,6 +3182,7 @@ export async function runMultiProviderAgentTurn(params: {
               } catch (toolErr: any) {
                 resultObj = { ok: false, error: String(toolErr?.message || toolErr || 'Tool failed') };
               }
+              if (resultObj?.broadcastJob) return handoff(resultObj.broadcastJob, cred.label);
               if (resultObj && resultObj.shouldExitAgent) {
                 exited = true;
               }
@@ -3250,6 +3260,7 @@ export async function runMultiProviderAgentTurn(params: {
               } catch (toolErr: any) {
                 resultObj = { ok: false, error: String(toolErr?.message || toolErr || 'Tool failed') };
               }
+              if (resultObj?.broadcastJob) return handoff(resultObj.broadcastJob, cred.label);
               if (resultObj && resultObj.shouldExitAgent) {
                 exited = true;
               }

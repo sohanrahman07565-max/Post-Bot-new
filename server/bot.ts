@@ -1,7 +1,8 @@
+import { startBroadcast, type BroadcastReport } from './broadcast.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Telegraf, Input } from 'telegraf';
-import { Type, FunctionDeclaration } from '@google/genai';
+import { Type, type FunctionDeclaration } from '@google/genai';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fsPromises from 'node:fs/promises';
@@ -9734,7 +9735,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     {
       name: 'broadcast_message',
       description:
-        'Broadcast a message (alias: broadcastMessage) to bot users with flexible target selection ("all" active users excluding banned, or "selected" users filtered by user IDs, usernames, names, recent joins/activity, or excludeUserIds), with optional inline URL or copy button. Returns detailed Sent/Delivered and Not Sent/Failed counts, user lists, and failure reasons so you can report both clearly. STRICTLY restricted to authorized admins. ONLY call when the admin explicitly instructs a broadcast.',
+        'Broadcast a message (alias: broadcastMessage) to bot users with flexible target selection ("all" active users excluding banned, or "selected" users filtered by user IDs, usernames, names, recent joins/activity, or excludeUserIds), with optional inline URL or copy button. Call once only. The bot handles all recipients and reports completion automatically. This ends the turn. STRICTLY restricted to authorized admins. ONLY call when the admin explicitly instructs a broadcast.',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -11890,6 +11891,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const buttonUrl = String((args && args.buttonUrl) || '').trim();
       const buttonCopyText = String((args && args.buttonCopyText) || '').trim().slice(0, 256);
 
+      if (!['all', 'selected'].includes(targetMode) ||
+          (targetMode === 'selected' && !selectedUserIds.length && !queryFilter && !recentHours && !recentDays)) {
+        return { ok: false, error: 'Invalid or empty broadcast selection.' };
+      }
       const whereClauses: string[] = ['COALESCE(u.banned, 0) = 0'];
       const sqlParams: any[] = [];
 
@@ -11980,78 +11985,42 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return raw.slice(0, 120) || 'Send failed';
       };
 
-      let deliveredCount = 0;
-      let failedCount = 0;
-      const deliveredUsers: Array<{ userId: number; name: string; username: string | null }> = [];
-      const failedUsers: Array<{ userId: number; name: string; username: string | null; reason: string }> = [];
-      const failureSummaryByReason: Record<string, number> = {};
-
-      for (let i = 0; i < targetUsers.length; i++) {
-        const u = targetUsers[i];
-        const uId = Number(u.user_id);
-        if (!uId) continue;
-        const uName = String(u.name || 'User');
-        const uUsername = u.username ? String(u.username) : null;
-        try {
-          await sendWithStyleFallback(
-            (opts) => ctx.telegram.sendMessage(uId, rendered.text, opts),
-            extraOpts
-          );
-          deliveredCount++;
-          deliveredUsers.push({ userId: uId, name: uName, username: uUsername });
-          if ((i + 1) % 20 === 0) {
-            onActivity?.({
-              phase: 'working',
-              toolName: 'broadcast_message',
-              detail: `Broadcasting (${i + 1}/${targetUsers.length})`
-            });
-          }
-          // Light pacing to respect Telegram rate limits (approx 25 msgs/sec)
-          await new Promise((r) => setTimeout(r, 40));
-        } catch (err: any) {
-          failedCount++;
-          const reason = formatBroadcastFailureReason(err);
-          failureSummaryByReason[reason] = (failureSummaryByReason[reason] || 0) + 1;
-          failedUsers.push({ userId: uId, name: uName, username: uUsername, reason });
-        }
+      const messageId = ctx.message?.message_id;
+      if (!messageId || !ctx.chat?.id || !ctx.botInfo?.id) {
+        return { ok: false, error: 'Cannot identify original broadcast request.' };
       }
-
-      onActivity?.({ phase: 'writing', detail: 'Summarizing broadcast' });
-
-      const actorName = getUserDisplayName(ctx.from);
-      logActivityEvent({
-        actorRole: 'ai',
-        actorId: String(userId),
-        actorName,
-        actionType: 'broadcast_sent',
-        targetType: 'bot_users',
-        details: `Broadcast sent via /ai Agent (${actorName}, mode=${targetMode}): ${deliveredCount} sent, ${failedCount} failed out of ${targetUsers.length} targeted${buttonText ? ` with button "${buttonText}"` : ''}`,
-        metadata: {
-          targetMode,
-          totalTargeted: targetUsers.length,
-          deliveredCount,
-          failedCount,
-          failureSummaryByReason,
-          excludedCount: rawMatchedUsers.length - targetUsers.length,
-          hasButton: Boolean(extraOpts.reply_markup)
-        }
-      });
-
-      return {
-        ok: true,
-        targetMode,
-        totalTargeted: targetUsers.length,
-        sentCount: deliveredCount,
-        deliveredCount,
-        notSentCount: failedCount,
-        failedCount,
-        excludedCount: rawMatchedUsers.length - targetUsers.length,
-        deliveredUsers: deliveredUsers.slice(0, 50),
-        deliveredListTruncated: deliveredUsers.length > 50,
-        failedUsers: failedUsers.slice(0, 50),
-        failedListTruncated: failedUsers.length > 50,
-        failureSummaryByReason: Object.keys(failureSummaryByReason).length > 0 ? failureSummaryByReason : undefined
-      };
+      const key = [ctx.botInfo.id, ctx.chat.id, messageId].join(':');
+      const broadcastJob = startBroadcast(
+        db, key, targetUsers.map(u => Number(u.user_id)),
+        async id => {
+          let opts = extraOpts;
+          for (let pass = 0; ; pass++) {
+            try {
+              return await withTimeout(ctx.telegram.sendMessage(id, rendered.text, opts), 35_000);
+            } catch (err: any) {
+              if (pass >= 2 || err?.response?.error_code !== 400 ||
+                  !/invalid button style|icon_custom_emoji_id|can't parse/i.test(err.response.description)) throw err;
+              opts = stripUnsupportedButtonFields(extraOpts, pass === 1, true);
+            }
+          }
+        },
+        formatBroadcastFailureReason,
+        (done, total) => onActivity?.({
+          phase: 'working', toolName: 'broadcast_message', detail: `Broadcasting (${done}/${total})`
+        })
+      );
+      if (broadcastJob.completion) {
+        void broadcastJob.completion.then(report => {
+          logActivityEvent({
+            actorRole: 'ai', actorId: String(userId), actorName: getUserDisplayName(ctx.from),
+            actionType: 'broadcast_sent', targetType: 'bot_users',
+            details: `Broadcast: ${report.deliveredCount} sent, ${report.failedCount} failed, ${report.unknownCount} unknown`,
+            metadata: { ...report, targetMode, excludedCount: rawMatchedUsers.length - targetUsers.length,
+              hasButton: Boolean(extraOpts.reply_markup) }
+          });
+        }).catch(() => console.error('Could not log broadcast completion'));
+      }
+      return { ok: true, broadcastJob };
     }
 
     if (name === 'read_bot_config') {
@@ -12761,7 +12730,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (low.includes('stopping bot')) return '⏹ Stopping bot...';
       if (low.includes('live log') || low.includes('bot log')) return '📋 Reading logs...';
       if (low.includes('running command') || low === 'run_terminal_command') return '💻 Running command...';
-      if (low.includes('broadcast')) return '📢 Sending broadcast...';
+      if (low.includes('broadcast')) return '📢 Sending broadcast... ' + (low.match(/\(\d+\/\d+\)/)?.[0] || '');
       if (low.includes('user')) return '👥 Managing users...';
       if (low.includes('voice')) return '🎙 Processing voice...';
       if (low.includes('trigger_bot_command')) return '⚡ Running bot command...';
@@ -12920,6 +12889,34 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     };
   }
 
+  // Release the polling handler before Telegraf's 180s deadline. The job
+  // retains the status tracker until the final admin notification.
+  function finishBroadcast(ctx: any, tracker: ReturnType<typeof createTelegramAiStatusTracker>,
+    deferred: Promise<string> | null) {
+    if (!deferred) return tracker.cleanup();
+    void deferred.then(async text => {
+      await ctx.telegram.sendMessage(ctx.chat.id, text);
+      deleteMsgBackground(ctx, ctx.chat.id, ctx.message?.message_id);
+    }).catch(() => console.error('Broadcast admin notification failed')).finally(tracker.cleanup);
+  }
+
+  async function summarizeBroadcast(report: BroadcastReport, bn: boolean) {
+    const { totalTargeted, deliveredCount, failedCount, unknownCount } = report;
+    const counts = bn
+      ? `মোট ${totalTargeted} জন • পাঠানো হয়েছে ${deliveredCount} • ব্যর্থ ${failedCount} • অনিশ্চিত ${unknownCount}`
+      : `Total ${totalTargeted} • Sent ${deliveredCount} • Failed ${failedCount} • Unconfirmed ${unknownCount}`;
+    const fallback = bn ? '📢 ব্রডকাস্ট শেষ হয়েছে।' : '📢 Broadcast finished.';
+    // The summary has no tools, no recipient data and no ability to resend.
+    const summary = await withTimeout(runMultiProviderAgentTurn({
+      systemInstruction: 'Write a single short broadcast completion heading without numbers. Do not claim everyone received it. Counts will be appended automatically.',
+      userPrompt: (bn ? 'ব্রডকাস্ট পাঠানোর প্রক্রিয়া শেষ হয়েছে। সংক্ষিপ্ত শিরোনাম লিখুন।' : 'Broadcast processing finished. Write a short heading.') + " " + counts,
+      history: [], audioInput: null, toolDeclarations: [],
+      executeTool: async () => ({ ok: false })
+    }), 12_000).catch(() => null);
+    const title = summary?.text.trim() || '';
+    return [!summary?.allFailed && title && title.length < 100 && !/\p{N}/u.test(title) ? title : fallback, counts].join('\n');
+  }
+
   async function runAdminAiAgentTurn(
     ctx: any,
     userId: number,
@@ -12927,7 +12924,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     session: { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> },
     audioInput: { mimeType: string; data: string } | null = null,
     onActivity?: (event: AiActivityEvent) => void
-  ): Promise<{ text: string; exited: boolean }> {
+  ): Promise<{ text: string; exited: boolean; deferred?: Promise<string> | null }> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
       return {
@@ -13119,6 +13116,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       sentPaths: new Set<string>(),
       allowMultipleZips
     };
+    let expired = false;
     const turnTimeoutMs = 55_000;
     let turnTimer: NodeJS.Timeout | null = null;
     const agentRes = await Promise.race([
@@ -13128,11 +13126,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         userPrompt: cleanPrompt,
         audioInput,
         toolDeclarations: aiAgentToolDeclarations,
-        executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args, onActivity, turnState),
+        executeTool: async (name, args) => expired
+          ? { ok: false, error: 'Admin request expired' }
+          : executeAdminAiTool(ctx, userId, name, args, onActivity, turnState),
         onActivity
       }),
       new Promise<{ text: string; exited: boolean; providerUsed: string | null; allFailed: boolean; allQuotaExhausted: boolean }>((resolve) => {
         turnTimer = setTimeout(() => {
+          expired = true;
           resolve({
             text: isBnPrompt
               ? '⚠️ অনুরোধটি শেষ করতে বেশি সময় লেগেছে (টাইমআউট)। ব্যাকগ্রাউন্ডের কাজ চলমান থাকতে পারে — প্রয়োজনে আবার চেষ্টা করুন।'
@@ -13147,6 +13148,24 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     ]).finally(() => {
       if (turnTimer) clearTimeout(turnTimer);
     });
+
+    if ('broadcastJob' in agentRes && agentRes.broadcastJob) {
+      const completion = agentRes.broadcastJob.completion;
+      if (!completion) return { text: '', exited: false, deferred: null };
+      const deferred = completion.then(async report => {
+        onActivity?.({ phase: 'writing', detail: 'Summarizing broadcast' });
+        const text = await summarizeBroadcast(report, isBnPrompt || Boolean(audioInput && !cleanPrompt));
+        session.history = [
+          ...session.history,
+          { role: 'user' as const, text: redactSecrets(cleanPrompt) || '[Voice broadcast]' },
+          { role: 'model' as const, text }
+        ].slice(-12);
+        return text;
+      }).catch(() => isBnPrompt
+        ? '⚠️ ব্রডকাস্টের ফলাফল অনিশ্চিত। পুনরায় পাঠানোর আগে লগ দেখুন।'
+        : '⚠️ Broadcast result uncertain. Check logs before resending.');
+      return { text: '', exited: false, deferred };
+    }
 
     if (agentRes.exited) {
       aiAgentSessions.delete(Number(userId));
@@ -14590,6 +14609,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         null,
         statusTracker.onActivity
       );
+      if (agentRes.deferred !== undefined) return finishBroadcast(ctx, statusTracker, agentRes.deferred);
       const sent = await sendApSetupMessage(
         ctx,
         chatId,
@@ -17378,6 +17398,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             audioInput,
             statusTracker.onActivity
           );
+          if (agentRes.deferred !== undefined) return finishBroadcast(ctx, statusTracker, agentRes.deferred);
           const res = await sendApSetupMessage(
             ctx,
             chatId,
