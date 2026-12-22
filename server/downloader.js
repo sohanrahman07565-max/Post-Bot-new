@@ -67,7 +67,6 @@ export const downloaderHelp =
 
 // Isolate menus and cancel tokens per user and chat, sharing download slots.
 export function createDownloader(telegram, chatId) {
-  const BOT_TOKEN = telegram.token;
   const closed = new AbortController();
   const bot = {
     sendMessage: (id, text) => telegram.sendMessage(id, text),
@@ -215,6 +214,26 @@ export function createDownloader(telegram, chatId) {
       ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
       : `${m}:${String(sec).padStart(2, '0')}`;
   }
+  function failureMessage(error, stage) {
+    // Never log signed CDN URLs, tokens or message content.
+    const code = String(
+      error?.response?.error_code || error?.code || error?.message?.match(/^HTTP (\d{3})$/)?.[1] || 'UNKNOWN'
+    );
+    const safeCode = /^[A-Z0-9_]{1,40}$/.test(code) ? code : 'UNKNOWN';
+    const tool = ['ffmpeg', 'ffprobe', 'yt-dlp', 'python3'].includes(error?.path) ? error.path : '';
+    console.warn('[VIDEO DOWNLOADER]', stage, safeCode, tool);
+    if (missingTool(error) && tool) return 'Server tool unavailable: ' + tool + '. Please contact the bot admin.';
+    if (/Invalid MP4|Incomplete download/i.test(error?.message))
+      return 'The video file was incomplete. Please send the link again.';
+    if (/ffprobe required/i.test(error?.message)) return 'This file requires ffprobe on the bot server.';
+    if (stage === 'upload') return 'Telegram upload failed (' + safeCode + '). Please try again later.';
+    if (['EAI_AGAIN', 'ENOTFOUND', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH'].includes(code))
+      return 'The server could not reach the media source (' + safeCode + '). Please try again later.';
+    const message = friendlyError(error);
+    return message.startsWith('I couldn’t finish that.')
+      ? 'Failed during ' + stage + ' (' + safeCode + '). Please try again.'
+      : message;
+  }
   function friendlyError(error) {
     const s = String(error?.message || error || 'Unknown error');
     const l = s.toLowerCase();
@@ -347,6 +366,55 @@ export function createDownloader(telegram, chatId) {
       duration: Number(info.duration || 0)
     };
   }
+  // Read only ISO BMFF headers when ffprobe isn't installed. Skip media payloads,
+  // and require complete top-level boxes and a matching track before upload.
+  async function mp4Tracks(file) {
+    const fd = await fs.open(file, 'r');
+    const tracks = new Set();
+    let boxes = 0,
+      hasData = false,
+      duration = 0;
+    async function scan(start, end, parent) {
+      for (let pos = start; pos < end;) {
+        if (++boxes > 2048 || end - pos < 8) throw Error('Invalid MP4');
+        const buf = Buffer.alloc(48);
+        const { bytesRead } = await fd.read(buf, 0, Math.min(buf.length, end - pos), pos);
+        const type = buf.toString('ascii', 4, 8);
+        const length = buf.readUInt32BE(0);
+        const header = length === 1 ? 16 : 8;
+        const size = length === 1 ? Number(buf.readBigUInt64BE(8)) : length || end - pos;
+        if (bytesRead < header || size < header || size > end - pos) throw Error('Invalid MP4');
+        if (!pos && type !== 'ftyp') throw Error('ffprobe required');
+        if (!parent && type === 'mdat' && size > header) hasData = true;
+        if (
+          (!parent && type === 'moov') ||
+          (parent === 'moov' && type === 'trak') ||
+          (parent === 'trak' && type === 'mdia')
+        )
+          await scan(pos + header, pos + size, type);
+        if (parent === 'mdia' && type === 'hdlr' && Math.min(size, bytesRead) >= header + 12)
+          tracks.add(buf.toString('ascii', header + 8, header + 12));
+        if (parent === 'moov' && type === 'mvhd') {
+          const wide = buf[header] === 1;
+          const offset = header + (wide ? 20 : 12);
+          if (Math.min(size, bytesRead) >= offset + (wide ? 12 : 8)) {
+            const scale = buf.readUInt32BE(offset);
+            const ticks = wide ? Number(buf.readBigUInt64BE(offset + 4)) : buf.readUInt32BE(offset + 4);
+            if (scale) duration = ticks / scale;
+          }
+        }
+        pos += size;
+      }
+    }
+    try {
+      await scan(0, (await fd.stat()).size, '');
+      if (!hasData || !tracks.size) throw Error('Invalid MP4');
+      return { tracks, duration };
+    } finally {
+      await fd.close();
+    }
+  }
+  const missingTool = (err) => err?.code === 'ENOENT' || err?.code === 'EACCES';
   async function getDuration(file) {
     const { stdout } = await run('ffprobe', [
       '-v',
@@ -356,7 +424,12 @@ export function createDownloader(telegram, chatId) {
       '-of',
       'default=noprint_wrappers=1:nokey=1',
       file
-    ]);
+    ]).catch(async (error) => {
+      if (!missingTool(error)) throw error;
+      const { duration } = await mp4Tracks(file);
+      if (!duration) throw error;
+      return { stdout: String(duration) };
+    });
     const n = Number(stdout.trim());
     if (!Number.isFinite(n)) throw new Error('Unable to read media duration.');
     return n;
@@ -448,79 +521,35 @@ export function createDownloader(telegram, chatId) {
     const title = '③  Uploading ' + (kind === 'document' ? 'as a file' : kind);
     await report(progressText(title, 0, '0 B / ' + bytes(total)), true);
     signal.throwIfAborted();
-    const boundary = 'bot' + crypto.randomBytes(18).toString('hex');
+    // Use the same Telegraf connection, API endpoint and agent as the rest of the bot.
     const method = { video: 'sendVideo', audio: 'sendAudio', document: 'sendDocument' }[kind];
-    const fields = { chat_id: chatId };
-    if (kind === 'video') fields.supports_streaming = 'true';
-    const filename = path.basename(file).replace(/["\r\n\\]/g, '_');
-    const mime =
-      kind === 'audio' ? 'audio/mpeg' : filename.endsWith('.mp4') ? 'video/mp4' : 'application/octet-stream';
-    const pre = Buffer.from(
-      Object.entries(fields)
-        .map(([k, v]) => `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`)
-        .join('') +
-        `--${boundary}\r\nContent-Disposition: form-data; name="${kind}"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`
-    );
-    const end = Buffer.from(`\r\n--${boundary}--\r\n`);
-    const req = require('node:https').request({
-      hostname: 'api.telegram.org',
-      path: '/bot' + BOT_TOKEN + '/' + method,
-      method: 'POST',
-      signal,
-      headers: {
-        'Content-Type': 'multipart/form-data; boundary=' + boundary,
-        'Content-Length': pre.length + total + end.length
-      }
-    });
-    req.setTimeout(120000, () => req.destroy(new Error('Upload timed out')));
-    const response = new Promise((resolve, reject) => {
-      req.once('error', reject);
-      req.once('response', async (res) => {
-        try {
-          let body = '';
-          for await (const chunk of res) body += chunk;
-          const result = JSON.parse(body);
-          if (!result.ok || !result.result?.message_id) {
-            throw Object.assign(new Error(result.description || 'Upload failed'), { code: result.error_code });
-          }
-          resolve(result.result);
-        } catch (e) {
-          reject(e);
-        }
-      });
-    });
-    const write = (chunk) =>
-      new Promise((resolve, reject) => req.write(chunk, (err) => (err ? reject(err) : resolve())));
-    let source;
-    const transfer = async () => {
-      let sent = 0,
-        checkpoint = 0,
-        start = Date.now();
-      await write(pre);
-      source = fsSync.createReadStream(file, { highWaterMark: 128 * 1024, signal });
-      for await (const chunk of source) {
-        await write(chunk);
-        sent += chunk.length;
-        const now = Date.now(),
-          elapsed = now - start;
-        if (sent < total && now - checkpoint >= 250) {
-          checkpoint = now;
-          const rate = elapsed >= 800 ? (sent * 1000) / elapsed : 0;
-          const stats = rate
-            ? '\n' + bytes(rate) + '/s    ·    ' + durationText(Math.ceil((total - sent) / rate)) + ' left'
-            : '';
-          report(progressText(title, (100 * sent) / total, bytes(sent) + ' / ' + bytes(total) + stats));
-        }
-      }
-      req.end(end);
-      report('③  Waiting for Telegram…\n' + bytes(sent) + ' sent');
-    };
+    const stream = fsSync.createReadStream(file, { highWaterMark: 128 * 1024 });
+    const started = Date.now();
+    const progress = setInterval(() => {
+      const sent = stream.bytesRead;
+      const rate = (sent * 1000) / Math.max(1, Date.now() - started);
+      const stats = rate
+        ? '\n' + bytes(rate) + '/s    ·    ' + durationText(Math.ceil((total - sent) / rate)) + ' left'
+        : '';
+      if (sent && sent < total)
+        report(progressText(title, (100 * sent) / total, bytes(sent) + ' / ' + bytes(total) + stats));
+    }, 500);
+    stream.once('end', () => report('③  Waiting for Telegram…\n' + bytes(total) + ' sent'));
     try {
-      const [, message] = await Promise.all([transfer(), response]);
-      return message;
+      const result = await telegram.callApi(
+        method,
+        {
+          chat_id: chatId,
+          [kind]: Input.fromReadableStream(stream, path.basename(file).replace(/["\\\r\n]/g, '_')),
+          ...(kind === 'video' ? { supports_streaming: true } : {})
+        },
+        { signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]) }
+      );
+      if (!result?.message_id) throw Error('Upload failed');
+      return result;
     } finally {
-      source?.destroy();
-      if (!req.writableFinished) req.destroy();
+      clearInterval(progress);
+      stream.destroy();
     }
   }
 
@@ -587,15 +616,33 @@ export function createDownloader(telegram, chatId) {
       }
     }
     if (!direct) return downloadWithYtDlp(options);
-    const urls = [direct.url, ...(direct.alternatives || [])];
-    for (const [index, url] of urls.entries()) {
-      signal?.throwIfAborted();
-      try {
-        return await fetchDirect({ ...direct, url }, dir, mode, signal, onProgress);
-      } catch (err) {
-        if (signal?.aborted || index === urls.length - 1 || /login required/i.test(err.message)) throw err;
+    // A signed URL can expire while the quality menu is open. Refresh once,
+    // before uploading anything to Telegram, and never reuse a failed URL.
+    const tried = new Set();
+    let failure;
+    for (let pass = 0; pass < 2; pass++) {
+      for (const url of [direct.url, ...(direct.alternatives || [])]) {
+        signal?.throwIfAborted();
+        if (tried.has(url)) continue;
+        tried.add(url);
+        try {
+          return await fetchDirect({ ...direct, url }, dir, mode, signal, onProgress);
+        } catch (err) {
+          if (signal?.aborted || missingTool(err) || /login required/i.test(err.message)) throw err;
+          failure = err;
+        }
       }
+      if (
+        pass ||
+        !direct.refreshPage ||
+        !/^HTTP (403|404|410)$|Incomplete download|Invalid MP4/i.test(failure?.message)
+      )
+        break;
+      const refreshed = await tikTokMirror(direct.refreshPage, signal).catch(() => null);
+      if (!refreshed) break;
+      direct = refreshed.direct;
     }
+    throw failure;
   }
   async function downloadWithYtDlp({ url, format, mode, dir, signal, onProgress }) {
     const output = path.join(dir, '%(title).80s.%(ext)s');
@@ -711,6 +758,7 @@ export function createDownloader(telegram, chatId) {
     const report = makeProgressReporter(chatId, statusId, jobToken, controller);
     let dir;
     if (activeDownloads >= MAX_CONCURRENT_DOWNLOADS) void report('Queued · Waiting for a download slot…', true);
+    let stage = 'download';
     let acquired = false;
     try {
       await acquireSlot(controller.signal);
@@ -727,6 +775,7 @@ export function createDownloader(telegram, chatId) {
         onProgress: (text, force = false) => report(text, force)
       });
       if (controller.signal.aborted) throw new Error('Download cancelled');
+      stage = mode === 'audio' ? 'MP3 conversion' : 'video processing';
       if (mode === 'video') await report('②  Checking the video…', true);
       let final = file;
       if (mode === 'audio') {
@@ -773,6 +822,7 @@ export function createDownloader(telegram, chatId) {
       if (controller.signal.aborted) throw new Error('Download cancelled');
       const st = await fs.stat(final);
       if (st.size > MAX_FILE_SIZE) throw new Error(`File exceeds ${MAX_FILE_MB} MB limit.`);
+      stage = 'upload';
       try {
         await uploadWithProgress(chatId, final, mode, report, controller);
       } catch (e) {
@@ -788,7 +838,7 @@ export function createDownloader(telegram, chatId) {
       await report.finish();
       await removeStatus(chatId, statusId);
     } catch (e) {
-      await report.finish(controller.signal.aborted ? 'Cancelled.' : friendlyError(e));
+      await report.finish(controller.signal.aborted ? 'Cancelled.' : failureMessage(e, stage));
     } finally {
       activeJobs.delete(jobToken);
       if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -920,7 +970,7 @@ export function createDownloader(telegram, chatId) {
       title: result.title || 'TikTok video',
       url: post.url,
       formats: [{ id: 'direct', label: 'Original', ext: 'mp4', size: Number(result.size) || 0 }],
-      direct: { url: urls[0], ext: 'mp4', alternatives: urls.slice(1) }
+      direct: { url: urls[0], ext: 'mp4', alternatives: urls.slice(1), refreshPage: post.url }
     };
   }
 
@@ -1422,23 +1472,31 @@ export function createDownloader(telegram, chatId) {
       }
     });
     await pipeline(response, meter, fsSync.createWriteStream(file), { signal });
-    const { stdout } = await run(
-      'ffprobe',
-      [
-        '-v',
-        'error',
-        '-protocol_whitelist',
-        'file,pipe',
-        '-show_entries',
-        'stream=codec_type',
-        '-of',
-        'json',
-        file
-      ],
-      { signal }
-    );
-    if (!JSON.parse(stdout).streams?.some((s) => s.codec_type === mode))
-      throw Error(mode === 'audio' ? 'No audio' : 'No public video');
+    if (!received || (total && total !== received)) throw Error('Incomplete download');
+    try {
+      const { stdout } = await run(
+        'ffprobe',
+        [
+          '-v',
+          'error',
+          '-protocol_whitelist',
+          'file,pipe',
+          '-show_entries',
+          'stream=codec_type',
+          '-of',
+          'json',
+          file
+        ],
+        { signal }
+      );
+      if (!JSON.parse(stdout).streams?.some((s) => s.codec_type === mode))
+        throw Error(mode === 'audio' ? 'No audio' : 'No public video');
+    } catch (err) {
+      if (!missingTool(err)) throw err;
+      const { tracks } = await mp4Tracks(file);
+      if (!tracks.has(mode === 'audio' ? 'soun' : 'vide'))
+        throw Error(mode === 'audio' ? 'No audio' : 'No public video');
+    }
     return file;
   }
   function downloadOptions(formats) {
@@ -1751,7 +1809,7 @@ export function createDownloader(telegram, chatId) {
       if (info.photo) return handleTikTokPhoto(msg, status, info.url, info.assets);
       await showFormats(chatId, status.message_id, url, info);
     } catch (e) {
-      await editSafe(chatId, status.message_id, friendlyError(e));
+      await editSafe(chatId, status.message_id, failureMessage(e, 'link lookup'));
     }
   }
   const pendingMenus = new Set();

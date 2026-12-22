@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { Readable } from 'node:stream';
+import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -138,9 +140,19 @@ test('mobile TikTok fallback sends only the matching public canonical URL and re
     const payload = { __DEFAULT_SCOPE__: { 'webapp.reflow.video.detail': { itemInfo: { itemStruct } } } };
     return { status: 200, data: '<script type="application/json">' + JSON.stringify(payload) + '</script>' };
   });
+  const uploads: Buffer[] = [];
   const edits: any[] = [];
   const session = createDownloader(
     {
+      callApi: async (method: string, payload: any) => {
+        if (method === 'sendVideo') {
+          const chunks = [];
+          for await (const bytes of payload.video.source) chunks.push(bytes);
+          uploads.push(Buffer.concat(chunks));
+          return { message_id: 3 };
+        }
+        edits.push(payload);
+      },
       sendMessage: async () => ({ message_id: 2 }),
       deleteMessage: async () => {},
       editMessageText: async (_id: number, _msg: number, _inline: unknown, text: string, opts: any) =>
@@ -165,5 +177,52 @@ test('mobile TikTok fallback sends only the matching public canonical URL and re
   process.env.TIKTOK_MIRROR = 'off';
   assert.ok(!(await check()).reply_markup);
   assert.equal(lookups.length, 3);
+
+  await t.test('expired CDN link refreshes once and MP4 upload works without ffprobe', async () => {
+    process.env.TIKTOK_MIRROR = 'on';
+    const path = process.env.PATH;
+    process.env.PATH = dir;
+    t.after(() => {
+      process.env.PATH = path;
+    });
+    const box = (type: string, body: Buffer) => {
+      const header = Buffer.alloc(8);
+      header.writeUInt32BE(body.length + 8);
+      header.write(type, 4);
+      return Buffer.concat([header, body]);
+    };
+    const handler = box('hdlr', Buffer.concat([Buffer.alloc(8), Buffer.from('vide')]));
+    const clip = Buffer.concat([
+      box('ftyp', Buffer.from('isom')),
+      box('moov', box('trak', box('mdia', handler))),
+      box('mdat', Buffer.from('sample'))
+    ]);
+    let body = clip;
+    t.mock.method(load('node:https'), 'get', (url: URL, _options: any, resolve: any) => {
+      const expired = url.hostname !== 'example.tiktokcdn.com' || url.pathname === '/expired';
+      const response = Object.assign(Readable.from([body]), {
+        statusCode: expired ? 403 : 200,
+        headers: { 'content-type': 'video/mp4' }
+      });
+      queueMicrotask(() => resolve(response));
+      return Object.assign(new EventEmitter(), { setTimeout() {} });
+    });
+    const choose = async () => {
+      const menu = await check();
+      play = 'https://example.tiktokcdn.com/new';
+      await session.tap({
+        message: { message_id: 2, chat: { id: 111, type: 'private' } },
+        data: menu.reply_markup.inline_keyboard[0][0].callback_data
+      });
+    };
+    play = 'https://example.tiktokcdn.com/expired';
+    await choose();
+    assert.equal(lookups.length, 5);
+    assert.deepEqual(uploads, [clip]);
+    body = clip.subarray(0, clip.length - 2);
+    await choose();
+    assert.match(edits.at(-1).text, /incomplete/);
+    assert.equal(uploads.length, 1);
+  });
   session.close();
 });
