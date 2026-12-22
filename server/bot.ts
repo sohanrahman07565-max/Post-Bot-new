@@ -10289,6 +10289,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     let closed = false;
     let lastTypingAt = 0;
     let lastAction = '';
+    let narration = '';
     let step = 0;
     let keepAliveTimer: NodeJS.Timeout | null = null;
     let queue: Promise<void> = Promise.resolve();
@@ -10326,20 +10327,28 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       queue = queue.then(fn).catch(() => {});
     };
 
-    const setPhase = (phase: AiActivityPhase, detail?: string, toolName?: string, nextStep?: number) => {
+    const setPhase = (phase: AiActivityPhase, detail?: string, toolName?: string,
+      nextStep?: number, progressText?: string) => {
       if (closed) return;
-      if (nextStep) step = nextStep;
+      if (nextStep) {
+        step = nextStep;
+        narration = progressText && redactSecrets(progressText) === progressText ? progressText : '';
+      }
       const resolvedDetail = detail || toolName || 'Analyzing request';
-      // Only controlled labels and tool names go to Telegram, never command arguments.
+      const label = toolName && /^[a-zA-Z_]{1,64}$/.test(toolName) ? ' · ' + toolName : '';
       if (phase === 'working') {
-        const label = toolName && /^[a-zA-Z_]{1,64}$/.test(toolName) ? ' · ' + toolName : '';
-        lastAction = (step ? 'Step ' + step + ' · ' : '') + resolvedDetail + label;
+        // Keep the model's sentence through tool-specific updates. Counts are
+        // supplied by the broadcast worker, never estimated by the model.
+        const count = toolName === 'broadcast_message' ? resolvedDetail.match(/\(\d+\/\d+\)/)?.[0] : '';
+        const action = narration ? narration + (count ? ' ' + count : '') : resolvedDetail;
+        lastAction = (step ? 'Step ' + step + ' · ' : '') + action + label;
       }
       const rawStatusText = phase === 'working' ? '⚙️ ' + lastAction
         : (phase === 'writing' ? '✍️ ' : '🧠 ') + resolvedDetail + '…' +
           (lastAction ? '\n↳ ' + lastAction : '');
+      // Keep request-specific generated text in this chat, off the shared dashboard.
       setLiveAiActivity({
-        active: true, phase, label: rawStatusText, detail: resolvedDetail, source: 'telegram_ai'
+        active: true, phase, label: resolvedDetail + label, detail: resolvedDetail, source: 'telegram_ai'
       });
 
       triggerTyping();
@@ -10409,7 +10418,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return {
       setPhase,
       onActivity: (ev: AiActivityEvent) => {
-        setPhase(ev.phase, ev.detail, ev.toolName, ev.step);
+        setPhase(ev.phase, ev.detail, ev.toolName, ev.step, ev.progressText);
       },
       cleanup
     };

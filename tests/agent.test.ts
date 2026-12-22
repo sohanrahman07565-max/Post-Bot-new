@@ -62,6 +62,48 @@ test('waits for actual results and continues beyond six rounds', async t => {
   assert.deepEqual(requests.slice(1).map(r => JSON.parse(r.messages.at(-1).content).id), [1,2,3,4,5,6,7,8]);
 });
 
+test('progress is generated in the same request and is never an action argument or cache key', async t => {
+  const requests: any[] = [];
+  const steps: any[] = [];
+  const sends: any[] = [];
+  const sentences = ['আপনার ঘোষণাটি পাঠাচ্ছি।', 'একই ঘোষণাটি পাঠাচ্ছি।'];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: any) => {
+    requests.push(JSON.parse(init.body));
+    return requests.length <= 2
+      ? reply('send_bot_message', { text: 'hello', progress_text: sentences[requests.length - 1] })
+      : reply();
+  });
+  await runMultiProviderAgentTurn({
+    ...input, onActivity: ev => { if (ev.step) steps.push(ev); },
+    executeTool: async (_name, args) => { sends.push(args); return { ok: true }; }
+  });
+  assert.equal(requests.length, 3);
+  for (const tool of requests[0].tools) {
+    assert.ok(tool.function.parameters.required.includes('progress_text'));
+    assert.equal(tool.function.parameters.properties.progress_text.type, 'string');
+  }
+  assert.deepEqual(sends, [{ text: 'hello' }]);
+  assert.deepEqual(steps.map(e => e.progressText), [sentences[0]]);
+});
+
+test('missing and unsafe progress fall back without an extra model call', async t => {
+  let calls = 0;
+  const steps: any[] = [];
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    if (calls === 1) return reply('get_user_details', { id: 1 });
+    if (calls === 2) return reply('get_user_details', { id: 2, progress_text: 'Looking up token=abc123' });
+    return reply();
+  });
+  await runMultiProviderAgentTurn({
+    ...input, onActivity: ev => { if (ev.step) steps.push(ev); },
+    executeTool: async () => ({ ok: true })
+  });
+  assert.equal(calls, 3);
+  assert.equal(steps.length, 2);
+  assert.ok(steps.every(e => !e.progressText && e.detail === 'Reading user details'));
+});
+
 test('repeated writes stop without a false success message', async t => {
   let sends = 0;
   t.mock.method(globalThis, 'fetch', async () => reply('send_bot_message', { text: 'hello' }));
@@ -120,7 +162,7 @@ test('Telegram shows the specific tool while awaiting the next model request and
     return { message_id: 5 };
   });
   t.mock.method(globalThis, 'fetch', async () => {
-    if (++calls === 1) return reply('get_bot_status');
+    if (++calls === 1) return reply('get_bot_status', { progress_text: 'I am checking how many users can receive your broadcast.' });
     evaluating.resolve();
     await gate.promise;
     return reply();
@@ -136,7 +178,7 @@ test('Telegram shows the specific tool while awaiting the next model request and
     await Promise.race([evaluating.promise, timeout]);
     await send(2);
     assert.equal(calls, 2);
-    assert.ok(messages.some(text => text.includes('get_bot_status') && text.includes('Checking bot status')), messages.join('\n'));
+    assert.ok(messages.some(text => text.includes('get_bot_status') && text.includes('how many users can receive your broadcast')), messages.join('\n'));
     assert.ok(messages.some(text => text.includes('আগের কাজটি')));
   } finally { gate.resolve(); }
   await Promise.race([done.promise, timeout]);

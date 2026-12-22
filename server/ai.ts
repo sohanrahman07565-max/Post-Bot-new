@@ -1,5 +1,5 @@
 import type { BroadcastJob } from './broadcast.ts';
-import { GoogleGenAI, ThinkingLevel, type FunctionDeclaration } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
 import {
   getDefaultModelForProvider,
   getOrderedActiveAiCredentials,
@@ -53,6 +53,7 @@ export interface AiActivityEvent {
   detail?: string;
   toolName?: string;
   step?: number;
+  progressText?: string;
 }
 
 export interface LiveAiActivitySnapshot {
@@ -2434,6 +2435,30 @@ export async function runMultiProviderInboxReply(params: {
   };
 }
 
+// This field is part of the model protocol only, never an executable argument.
+function withProgressText(tool: FunctionDeclaration): FunctionDeclaration {
+  const parameters = tool.parameters || { type: Type.OBJECT };
+  return {
+    ...tool,
+    parameters: {
+      ...parameters,
+      properties: {
+        ...parameters.properties,
+        progress_text: { type: Type.STRING, description: 'Short live status in the admin’s language.' }
+      },
+      required: [...(parameters.required || []), 'progress_text']
+    }
+  };
+}
+
+function safeProgressText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return;
+  const text = value.trim();
+  if (!text || text.length > 160 || /[\p{Cc}\p{Cf}<>@`|$]/u.test(text)) return;
+  if (/https?:|www\.|tg:|\d{6}|[A-Za-z0-9_-]{24,}|\b(?:password|secret|bearer|api[_ -]?key|token)\s*[:=]/i.test(text)) return;
+  return text;
+}
+
 export async function runMultiProviderAgentTurn(params: {
   systemInstruction: string;
   history: Array<{ role: 'user' | 'model'; text: string }>;
@@ -2535,6 +2560,7 @@ export async function runMultiProviderAgentTurn(params: {
       : '');
   const agentSystemInstruction = [
     params.systemInstruction,
+    params.toolDeclarations.length ? 'For every tool call write progress_text yourself. In one short first-person sentence in the admin’s language, say what you are doing right now for their specific request. Use the actual action and verified prior results. Example for a Bengali request: “বটের কোন ফাইলে ডাউনলোডের সমস্যা হচ্ছে তা খুঁজছি।” Do not copy this example. No plans, reasoning, commands, private data, IDs, URLs, credentials, message contents or claims of success. Never put progress_text in the final reply.' : '',
     'Use one tool at a time. Wait for its result before deciding the next action. Never repeat a completed action. A stillRunning, timedOut or uncertain result does not confirm completion.',
     hasBengaliScript(cleanPrompt)
       ? 'CRITICAL LANGUAGE LOCK: The admin wrote in Bengali (বাংলা). You MUST respond ONLY in natural Bengali (বাংলা) script. Never reply in Korean, Chinese, Japanese, or unrelated foreign languages.'
@@ -2543,8 +2569,9 @@ export async function runMultiProviderAgentTurn(params: {
         : 'CRITICAL LANGUAGE LOCK: Reply strictly in the EXACT SAME language the admin used (Bengali script for Bengali, Banglish for Banglish, English for English). Never reply in Korean, Chinese, Japanese, Russian, or unrelated foreign languages.'
   ].join('\n');
 
+  const agentTools = params.toolDeclarations.map(withProgressText);
   const toolSchemaMap = new Map<string, any>();
-  for (const fd of params.toolDeclarations) {
+  for (const fd of agentTools) {
     if (fd?.name) {
       toolSchemaMap.set(fd.name, convertSchemaToJsonSchema(fd.parameters));
     }
@@ -2557,7 +2584,7 @@ export async function runMultiProviderAgentTurn(params: {
     toolSchemaMap.set('list_user', toolSchemaMap.get('list_users'));
   }
 
-  const openAiTools = params.toolDeclarations.map((fd) => ({
+  const openAiTools = agentTools.map((fd) => ({
     type: 'function',
     function: {
       name: fd.name,
@@ -2566,7 +2593,7 @@ export async function runMultiProviderAgentTurn(params: {
     }
   }));
 
-  const anthropicTools = params.toolDeclarations.map((fd) => ({
+  const anthropicTools = agentTools.map((fd) => ({
     name: fd.name,
     description: fd.description || '',
     input_schema: convertSchemaToJsonSchema(fd.parameters)
@@ -2623,7 +2650,8 @@ export async function runMultiProviderAgentTurn(params: {
   let stopped = false;
   let revision = 0;
   const maxTools = 32;
-  const runTool = async (rawName: string, args: any) => {
+  const runTool = async (rawName: string, modelArgs: any) => {
+    const { progress_text, ...args } = modelArgs;
     if (params.isCancelled?.() || toolOutcomeLog.length >= maxTools || stopped) {
       stopped = true;
       throw new Error('Agent stopped');
@@ -2641,7 +2669,11 @@ export async function runMultiProviderAgentTurn(params: {
       return results.get(key);
     }
     repeats = 0;
-    params.onActivity?.({ phase: 'working', step: toolOutcomeLog.length + 1, toolName: name, detail: describeAiToolAction(name) });
+    params.onActivity?.({
+      phase: 'working', step: toolOutcomeLog.length + 1, toolName: name,
+      detail: describeAiToolAction(name),
+      progressText: toolSchemaMap.has(name) ? safeProgressText(progress_text) : undefined
+    });
     let result;
     try {
       result = toolSchemaMap.has(name)
@@ -2850,7 +2882,7 @@ export async function runMultiProviderAgentTurn(params: {
                 thinkingConfig: mName.includes('2.5')
                   ? { thinkingBudget: 512 }
                   : { thinkingLevel: ThinkingLevel.LOW },
-                tools: params.toolDeclarations.length ? [{ functionDeclarations: params.toolDeclarations }] : undefined
+                tools: agentTools.length ? [{ functionDeclarations: agentTools }] : undefined
               }
             });
 
