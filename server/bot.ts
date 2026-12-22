@@ -4449,7 +4449,9 @@ async function sendPanelMessage(
     return sent;
   }
 
-  if (!options.forceNew && chatId && oldPanelId) {
+  // A replacement post (or an older draft with reversed IDs) needs its controls below it.
+  const panelAbovePost = activePreviewId && oldPanelId && Number(oldPanelId) < activePreviewId;
+  if (!options.forceNew && !panelAbovePost && chatId && oldPanelId) {
     try {
       let edited: any;
       if (draft.panel_is_media) {
@@ -5011,9 +5013,11 @@ async function deleteSentPostFromTarget(ctx: any, userId: number) {
 async function upsertPostPreviewMessage(
   ctx: any,
   userId: number,
-  options: { mediaChanged?: boolean; recreatePreview?: boolean } = {}
+  options: { mediaChanged?: boolean; recreatePreview?: boolean; contentPatch?: {
+    raw_entities: any[]; rendered_text: string; rendered_entities: any[]
+  } } = {}
 ) {
-  const draft = getOrCreateDraft(userId);
+  const draft = { ...getOrCreateDraft(userId), ...options.contentPatch };
   const chatId = resolveChatIdFromCtx(ctx, draft);
   if (!chatId) return null;
 
@@ -5082,6 +5086,11 @@ async function upsertPostPreviewMessage(
       if (isMessageNotModifiedError(err)) {
         return { message_id: draft.preview_message_id };
       }
+      // Reject invalid rich content without creating a second post on a transient error.
+      if (options.contentPatch && !isUneditableMessageError(err) &&
+          !/message_edit_media_invalid|message media invalid/i.test(String(err?.description || err?.message))) {
+        throw err;
+      }
     }
   }
 
@@ -5123,10 +5132,11 @@ async function upsertPostEditorMessage(
     if (edited && edited.message_id) {
       addTrackedBotMessage(chatId, edited.message_id);
     }
-    if (draft.panel_message_id) {
-      addTrackedBotMessage(chatId, draft.panel_message_id);
+    if (draft.panel_message_id && Number(draft.panel_message_id) > Number(edited?.message_id)) {
+      replaceTrackedBotMessages(ctx, chatId, [edited.message_id, draft.panel_message_id]);
       return edited;
     }
+    return sendPanelMessage(ctx, userId, getPostManagerBoxText(ctx), { reply_markup: managerKb });
   }
 
   const oldPreviewId = options.recreatePreview ? draft.preview_message_id || null : null;
@@ -5197,11 +5207,8 @@ async function sendCleanPreviewMessage(ctx: any, userId: number, draftArg?: any,
   }
   const sentPreview: any = await createBotSourcePostMessage(ctx, chatId, draft);
   if (sentPreview && sentPreview.message_id) {
-    saveDraft(userId, {
-      panel_chat_id: chatId,
-      preview_message_id: sentPreview.message_id,
-      btn_draft: { ...draft.btn_draft, bot_made_chat_id: chatId, bot_made_message_id: sentPreview.message_id }
-    });
+    // Preview is a snapshot. Keep editing and forwarding the post above the manager.
+    addTrackedBotMessage(chatId, draft.preview_message_id);
     addTrackedBotMessage(chatId, sentPreview.message_id);
     addTrackedBotMessage(chatId, draft.panel_message_id);
   }
@@ -14337,17 +14344,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         const patch = { raw_entities, rendered_text: transformed.text, rendered_entities: transformed.entities,
           used_combinations: [transformed.combinationKey] };
         const chatId = resolveChatIdFromCtx(ctx, draft);
-        // Only replace the draft once Telegram has accepted the rich preview.
-        let sent;
+        // Stage changes until Telegram accepts the edit on the existing post.
+        let edited;
         try {
-          sent = await createBotSourcePostMessage(ctx, chatId, { ...draft, ...patch });
+          edited = await upsertPostPreviewMessage(ctx, userId, { contentPatch: patch });
+          if (!edited?.message_id) throw new Error('Missing editor message');
         } catch {
-          return ctx.reply('ইন-টেক্সট বাটনের প্রিভিউ তৈরি হয়নি। আগের পোস্টটি রাখা হয়েছে।');
+          return sendPanelMessage(ctx, userId, 'পোস্টে বাটন যোগ করা যায়নি। আগের পোস্টটি রাখা হয়েছে। আবার রং বেছে নিন।', {
+            reply_markup: buildButtonColorSelectionKeyboard()
+          });
         }
-        saveDraft(userId, { ...patch, preview_message_id: sent.message_id, step: 'btn_added_menu',
-          btn_draft: { layout_per_row: bd.layout_per_row, bot_made_chat_id: chatId, bot_made_message_id: sent.message_id } });
-        addTrackedBotMessage(chatId, sent.message_id);
-        if (draft.preview_message_id) deleteMsgBackground(ctx, chatId, draft.preview_message_id);
+        saveDraft(userId, { ...patch, step: 'btn_added_menu',
+          btn_draft: { layout_per_row: bd.layout_per_row, bot_made_chat_id: chatId, bot_made_message_id: edited.message_id } });
+        addTrackedBotMessage(chatId, edited.message_id);
         return sendPanelMessage(ctx, userId, '✅ পোস্টের লেখায় বাটন যোগ হয়েছে।', {
           reply_markup: buildAddMoreOrDoneKeyboard(draft.custom_buttons.length > 1)
         });

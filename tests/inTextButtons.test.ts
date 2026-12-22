@@ -71,8 +71,10 @@ test('Post editor adds a button by phrase, refreshes a rich preview and forwards
   configureBotHandlers(bot);
   const events: any[] = [];
   let n = 0;
+  let editFailure = '';
   t.mock.method(Telegram.prototype, 'callApi', async (method: string, data: any) => {
     events.push({ method, ...data });
+    if (editFailure && method === 'editMessageText' && data.rich_message) throw Error(editFailure);
     if (method === 'getMe') return bot.botInfo;
     if (method === 'getChatMember') return { status: 'creator' };
     return { message_id: data.message_id || ++n };
@@ -94,20 +96,31 @@ test('Post editor adds a button by phrase, refreshes a rich preview and forwards
     } as any);
   await send('Create Post');
   await send('কোড [[copy|কপি করুন|ABC-123]]\nএখানে চাপুন');
-  const rich = () => events.filter((e) => e.method === 'sendRichMessage').at(-1);
+  const rich = () => events.filter((e) => e.rich_message).at(-1);
+  const richCount = () => events.filter((e) => e.method === 'sendRichMessage').length;
+  const editor = () => db.prepare('SELECT preview_message_id, panel_message_id FROM post_drafts WHERE admin_id=111').get();
+  const initial = editor();
+  assert.ok(initial.preview_message_id < initial.panel_message_id);
   assert.equal(rich().rich_message.blocks[0].text.find((p: any) => p.button).button.copy_text.text, 'ABC-123');
   await tap('btn:add_menu');
   await tap('btn:inside:link');
   await send('এখানে চাপুন');
   await send('https://example.com');
   await tap('btn:pick_color:success');
+  assert.equal(richCount(), 1);
+  assert.equal(rich().method, 'editMessageText');
+  assert.equal(rich().message_id, initial.preview_message_id);
+  assert.deepEqual(editor(), initial);
   const buttons = rich().rich_message.blocks[0].text.filter((p: any) => p.button);
   assert.equal(buttons.length, 2);
   assert.equal(buttons[1].button.url, 'https://example.com');
   const saved = db.prepare('SELECT preview_message_id, btn_draft_json FROM post_drafts WHERE admin_id=111').get();
   assert.equal(JSON.parse(saved.btn_draft_json).bot_made_message_id, saved.preview_message_id);
   await tap('btn:done');
+  assert.equal(richCount(), 1);
   await tap('post:preview_chat');
+  assert.equal(richCount(), 2);
+  assert.deepEqual(editor(), initial);
   assert.deepEqual(
     rich().rich_message.blocks[0].text.filter((p: any) => p.button),
     buttons
@@ -120,20 +133,30 @@ test('Post editor adds a button by phrase, refreshes a rich preview and forwards
   assert.ok(!events.some((e) => e.method === 'sendMessage' && e.chat_id === '-100123'));
   await send('Create Post');
   await send('Plain text sample');
-  const richCount = events.filter((e) => e.method === 'sendRichMessage').length;
+  const plain = editor();
+  const beforeCopy = richCount();
   await tap('btn:add_menu');
   await tap('btn:inside:copy');
   await send('sample');
   await send('EXACT-123');
   await tap('btn:pick_color:primary');
-  assert.equal(events.filter((e) => e.method === 'sendRichMessage').length, richCount + 1);
+  assert.equal(richCount(), beforeCopy);
+  assert.equal(rich().message_id, plain.preview_message_id);
+  assert.deepEqual(editor(), plain);
   assert.equal(rich().rich_message.blocks[0].text.find((p: any) => p.button).button.copy_text.text, 'EXACT-123');
-  await tap('btn:add_more');
+  await tap('btn:done');
+  await tap('post:preview_chat');
+  assert.equal(richCount(), beforeCopy + 1);
+  assert.deepEqual(editor(), plain);
+  await tap('btn:add_menu');
   await tap('btn:pick_type:link');
   await send('More');
   await send('https://example.org');
   await tap('btn:pick_color:success');
   const edit = events.filter((e) => e.method === 'editMessageText' && e.rich_message).at(-1);
+  assert.equal(edit.message_id, plain.preview_message_id);
+  assert.equal(richCount(), beforeCopy + 1);
+  assert.deepEqual(editor(), plain);
   assert.equal(edit.reply_markup.inline_keyboard[0][0].url, 'https://example.org');
   assert.equal(edit.rich_message.blocks[0].text.find((p: any) => p.button).button.text, 'sample');
 
@@ -187,4 +210,30 @@ test('Post editor adds a button by phrase, refreshes a rich preview and forwards
   await send('https://example.org');
   await tap('btn:pick_color:success');
   assert.equal(entities()[1].offset, 3);
+
+  await send('Create Post');
+  await send('New post');
+  const beforeFailure = editor();
+  const previousCount = richCount();
+  await tap('btn:add_menu');
+  await tap('btn:inside:copy');
+  await send('post');
+  await send('123');
+  editFailure = 'Bad Request: invalid rich content';
+  await tap('btn:pick_color:primary');
+  assert.equal(richCount(), previousCount);
+  assert.deepEqual(editor(), beforeFailure);
+  assert.equal(entities().length, 0);
+
+  // If the user deleted the editable post, put a new panel underneath its replacement.
+  editFailure = 'Bad Request: message to edit not found';
+  await tap('btn:pick_color:primary');
+  editFailure = '';
+  const repaired = editor();
+  assert.equal(richCount(), previousCount + 1);
+  assert.ok(repaired.preview_message_id > beforeFailure.panel_message_id);
+  assert.ok(repaired.panel_message_id > repaired.preview_message_id);
+  await tap('btn:done');
+  assert.deepEqual(editor(), repaired);
+  assert.equal(richCount(), previousCount + 1);
 });
