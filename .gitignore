@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Optional private downloader session files
+cookies.txt

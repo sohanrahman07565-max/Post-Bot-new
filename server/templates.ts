@@ -209,7 +209,7 @@ export const DEFAULT_MESSAGE_TEMPLATES: MessageTemplateDef[] = [
     key: 'downloader_welcome',
     label: 'Downloader Welcome (/dlstart)',
     category: 'Downloader',
-    text: 'Hello! Send me any video or audio link and I will download it for you.\n\nSupported: YouTube, Facebook, Instagram, TikTok, Twitter/X, Reddit, SoundCloud and many more sites.',
+    text: 'Hi! Send me a video link and I’ll show you the available qualities. Want the audio? Tap MP3.',
     variables: BASE_VARS
   },
   {
@@ -238,7 +238,7 @@ export const DEFAULT_BUTTON_TEMPLATES: ButtonTemplateDef[] = [
   { key: 'kb_help_guide', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Help & Guide', emoji: '📖', style: 'success' },
   { key: 'kb_poll_post', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Poll Post', emoji: '📊', style: 'success' },
   { key: 'kb_create_post', kind: 'keyboard', group_name: 'Main Keyboard', label: 'Create Post', emoji: '✨', style: 'primary' },
-  { key: 'kb_back_to_premium_bot', kind: 'keyboard', group_name: 'Video Downloader', label: 'Back to Premium Bot', emoji: '', style: 'primary' },
+  { key: 'kb_back_to_premium_bot', kind: 'keyboard', group_name: 'Video Downloader', label: 'Back to Post Bot', emoji: '', style: 'primary' },
 
   // Inline buttons
   { key: 'inl_fsub_join', kind: 'inline', group_name: 'Force Sub', label: 'Join Channel', emoji: '📢', style: 'primary' },
@@ -354,6 +354,17 @@ export function ensureTemplateTablesAndSeed(): void {
   for (const b of DEFAULT_BUTTON_TEMPLATES) {
     insBtn.run(b.key, b.kind, b.group_name, b.label, b.emoji, b.style, b.label, b.emoji, b.style);
   }
+
+  // Replace only legacy defaults. Keep admin-edited captions and labels.
+  const welcome = DEFAULT_MESSAGE_TEMPLATES.find(m => m.key === 'downloader_welcome')!.text;
+  db.prepare(`
+    UPDATE bot_message_templates SET text = CASE WHEN text = default_text THEN ? ELSE text END,
+      default_text = ? WHERE template_key = 'downloader_welcome' AND default_text = ?
+  `).run(welcome, welcome, 'Hello! Send me any video or audio link and I will download it for you.\n\nSupported: YouTube, Facebook, Instagram, TikTok, Twitter/X, Reddit, SoundCloud and many more sites.');
+  db.prepare(`
+    UPDATE bot_button_templates SET label = CASE WHEN label = default_label THEN ? ELSE label END,
+      default_label = ? WHERE button_key = 'kb_back_to_premium_bot' AND default_label = 'Back to Premium Bot'
+  `).run('Back to Post Bot', 'Back to Post Bot');
 
   db.prepare(`
     UPDATE bot_message_templates

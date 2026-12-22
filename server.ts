@@ -81,8 +81,7 @@ import {
   startTelegramBot,
   stopTelegramBot,
   getBotInstance,
-  registerForceSubEntry,
-  dlRawCacheDb
+  registerForceSubEntry
 } from './server/bot.ts';
 import {
   invalidateTemplateCache,
@@ -2568,9 +2567,6 @@ async function createServer() {
     server.close(() => {
       try {
         db.close();
-      } catch (_) {}
-      try {
-        dlRawCacheDb.close();
       } catch (_) {}
       process.exit(0);
     });
