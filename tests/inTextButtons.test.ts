@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Telegraf, Telegram } from 'telegraf';
-import { parseInText, richPost, locateButton } from '../server/inTextButtons.ts';
+import { parseInText, richPost, findButtonMatches } from '../server/inTextButtons.ts';
 
 test('inline copy and URL preserve UTF-16 formatting and media', () => {
   const original = '😀 [[copy|কপি|ABC🙂]] বা [[link|খুলুন|https://example.org/a?b=1&c=2]] শেষ';
@@ -23,8 +23,25 @@ test('inline copy and URL preserve UTF-16 formatting and media', () => {
     ' ',
     { type: 'bold', text: 'শেষ' }
   ]);
-  assert.equal(locateButton(text, entities, 'কপি'), -1);
+  assert.deepEqual(findButtonMatches(text, entities, 'কপি'), []);
   assert.equal(richPost('a', []), undefined);
+});
+test('premium emojis inside a button label survive marker removal', () => {
+  const source = '😀 [[copy|  Copy 📋  |ABC]]';
+  const { text, entities } = parseInText(source, [
+    { type: 'custom_emoji', custom_emoji_id: '123', offset: source.indexOf('📋'), length: 2 }
+  ]);
+  assert.deepEqual(richPost(text, entities)!.blocks[0].text[1].button.text, [
+    'Copy ',
+    { type: 'custom_emoji', custom_emoji_id: '123', alternative_text: '📋' }
+  ]);
+});
+test('matches count blank lines, UTF-16 offsets and occupied occurrences', () => {
+  const text = '😀 Go\n\nGo Go';
+  assert.deepEqual(findButtonMatches(text, [{ type: 'post_button', offset: 7, length: 2 }], 'Go'), [
+    { offset: 3, line: 1, occurrence: 1 },
+    { offset: 10, line: 3, occurrence: 2 }
+  ]);
 });
 test('rejects invalid actions without outputting the payload', () => {
   for (const s of [
@@ -119,4 +136,55 @@ test('Post editor adds a button by phrase, refreshes a rich preview and forwards
   const edit = events.filter((e) => e.method === 'editMessageText' && e.rich_message).at(-1);
   assert.equal(edit.reply_markup.inline_keyboard[0][0].url, 'https://example.org');
   assert.equal(edit.rich_message.blocks[0].text.find((p: any) => p.button).button.text, 'sample');
+
+  for (const [emoji, id] of [
+    ['📋', '12345'],
+    ['🔗', '67890']
+  ]) {
+    db.prepare('INSERT OR REPLACE INTO bot_emoji_mappings VALUES (?,?,?,?,CURRENT_TIMESTAMP)').run(
+      emoji,
+      emoji,
+      id,
+      emoji
+    );
+  }
+  const menu = (prefix: string) =>
+    events
+      .map((e) => e.reply_markup?.inline_keyboard?.flat())
+      .filter((rows) => rows?.some((b: any) => b.callback_data?.startsWith(prefix)))
+      .at(-1);
+  await send('Create Post');
+  const body = 'Go Go\n\n' + Array(8).fill('Go').join('\n');
+  await send(body);
+  await tap('btn:add_menu');
+  const types = menu('btn:inside:');
+  for (const [type, style, id] of [
+    ['copy', 'primary', '12345'],
+    ['link', 'success', '67890']
+  ]) {
+    const button = types.find((b: any) => b.callback_data === 'btn:inside:' + type);
+    assert.equal(button.style, style);
+    assert.equal(button.icon_custom_emoji_id, id);
+  }
+  await tap('btn:inside:copy');
+  await send('Go');
+  const first = menu('btn:where:');
+  assert.match(first[1].text, /১.*২/);
+  await tap(first[8].callback_data);
+  const second = menu('btn:where:');
+  assert.match(second[1].text, /১০/);
+  await tap(second[1].callback_data);
+  await tap(first[0].callback_data);
+  await send('last');
+  await tap('btn:pick_color:primary');
+  const entities = () =>
+    JSON.parse(db.prepare('SELECT raw_entities_json FROM post_drafts WHERE admin_id=111').get().raw_entities_json);
+  assert.equal(entities()[0].offset, body.lastIndexOf('Go'));
+  await tap('btn:add_more');
+  await tap('btn:inside:link');
+  await send('Go');
+  await tap(menu('btn:where:')[1].callback_data);
+  await send('https://example.org');
+  await tap('btn:pick_color:success');
+  assert.equal(entities()[1].offset, 3);
 });

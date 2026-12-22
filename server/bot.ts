@@ -1,4 +1,4 @@
-import { buttonHint, IN_TEXT, inTextButton, locateButton, parseInText, richPost } from './inTextButtons.ts';
+import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
 import { createDownloader, downloaderHelp, ytDlpCommand } from './downloader.js';
 import { startBroadcast, type BroadcastReport } from './broadcast.ts';
 import fs from 'node:fs';
@@ -4186,7 +4186,7 @@ function buildPostManagerInlineKeyboard() {
   };
 }
 
-const inTextPrompt = 'পোস্টের যে শব্দ বা বাক্যাংশটি বাটন হবে, সেটি হুবহু পাঠান। একাধিকবার থাকলে প্রথম অব্যবহৃত অংশটি বেছে নেওয়া হবে।';
+const inTextPrompt = 'পোস্টের যে শব্দ বা বাক্যাংশটি বাটন হবে, সেটি হুবহু পাঠান। একাধিক জায়গায় মিললে লাইন ও অবস্থান বেছে নিতে পারবেন।';
 
 function buildButtonTypeSelectionKeyboard(userId: number) {
   const draft = getOrCreateDraft(userId);
@@ -4198,8 +4198,14 @@ function buildButtonTypeSelectionKeyboard(userId: number) {
     ]
   ];
   topRows.push([
-    { text: '📋 In-text Copy', callback_data: 'btn:inside:copy' },
-    { text: '🔗 In-text Link', callback_data: 'btn:inside:link' }
+    makeTemplateButton('inl_btn_copy', {
+      text: toDarkBold(`${getButtonTemplate('inl_btn_copy').emoji} In-text Copy`.trim()),
+      callback_data: 'btn:inside:copy'
+    }),
+    makeTemplateButton('inl_btn_link', {
+      text: toDarkBold(`${getButtonTemplate('inl_btn_link').emoji} In-text Link`.trim()),
+      callback_data: 'btn:inside:link'
+    })
   ]);
   if (btnCount > 1) {
     topRows.push([makeTemplateButton('inl_btn_arrange', { callback_data: 'btn:arrange_menu' })]);
@@ -5213,6 +5219,40 @@ async function openAddButtonTypeMenu(ctx: any, userId: number) {
   return sendPanelMessage(ctx, userId, text, {
     reply_markup: buildButtonTypeSelectionKeyboard(userId)
   });
+}
+
+const matchPageSize = 8;
+
+function showButtonMatches(ctx: any, userId: number, bd: any, matches: ReturnType<typeof findButtonMatches>, page: number) {
+  const start = page * matchPageSize;
+  const style = getButtonTemplate(bd.type === 'copy' ? 'inl_btn_copy' : 'inl_btn_link').style;
+  const bn = (n: number) => n.toLocaleString('bn-BD', { useGrouping: false });
+  const rows: any[][] = [];
+  for (const { line, occurrence, offset } of matches.slice(start, start + matchPageSize)) {
+    rows.push([{
+      text: `লাইন ${bn(line)}  ·  মিল ${bn(occurrence)}`,
+      ...(style === 'default' ? {} : { style }),
+      callback_data: `btn:where:${bd.pickerId}:${offset}`
+    }]);
+  }
+  const nav = [];
+  if (page > 0) nav.push({ text: '‹ আগের', callback_data: `btn:page:${bd.pickerId}:${page - 1}` });
+  if (start + matchPageSize < matches.length)
+    nav.push({ text: 'পরের ›', callback_data: `btn:page:${bd.pickerId}:${page + 1}` });
+  if (nav.length) rows.push(nav);
+  return sendPanelMessage(ctx, userId,
+    `${bn(matches.length)} জায়গায় এই লেখা পাওয়া গেছে। কোথায় বাটন বসাবেন?\nফাঁকা লাইনও গোনা হয়। একই লাইনে বাম থেকে মিল গুনুন।`,
+    { reply_markup: { inline_keyboard: attachBackCancelRow(rows, 'btn:back_to_name', 'post:cancel') } }
+  );
+}
+
+function askButtonValue(ctx: any, userId: number, bd: any) {
+  const copy = bd.type === 'copy';
+  saveDraft(userId, { step: copy ? 'await_btn_copy_text' : 'await_btn_url', btn_draft: bd });
+  return sendPanelMessage(ctx, userId,
+    formatMessageTemplate(copy ? 'ask_btn_copy_text' : 'ask_btn_url', getCtxUserVars(ctx)),
+    { reply_markup: { inline_keyboard: attachBackCancelRow([], 'btn:back_to_name', 'post:cancel') } }
+  );
 }
 
 async function openButtonColorMenu(ctx: any, userId: number, btnDraftPatch: Record<string, any> = {}) {
@@ -14232,6 +14272,25 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return openArrangeButtonsMenu(ctx, userId);
     }
 
+    const selection = /^btn:(where|page):([a-f0-9]{12}):(\d+)$/.exec(data);
+    if (selection) {
+      const [, action, pickerId, value] = selection;
+      const draft = getOrCreateDraft(userId);
+      const bd = draft.btn_draft;
+      const stale = () => ctx.answerCbQuery('এই তালিকাটি আর সক্রিয় নেই।').catch(() => {});
+      if (draft.step !== 'choose_intext_occurrence' || !bd?.inside || bd.pickerId !== pickerId) return stale();
+      const matches = findButtonMatches(draft.raw_text, draft.raw_entities, bd.text);
+      const index = Number(value);
+      if (action === 'page') {
+        if (index * matchPageSize >= matches.length) return stale();
+        void ctx.answerCbQuery().catch(() => {});
+        return showButtonMatches(ctx, userId, bd, matches, index);
+      }
+      if (!matches.some((m) => m.offset === index)) return stale();
+      void ctx.answerCbQuery().catch(() => {});
+      return askButtonValue(ctx, userId, { ...bd, offset: index });
+    }
+
     if (data === 'btn:inside:copy' || data === 'btn:inside:link') {
       const draft = getOrCreateDraft(userId);
       if (!draft.raw_text) return ctx.answerCbQuery('আগে পোস্টে লেখা দিন।').catch(() => {});
@@ -14306,23 +14365,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (data === 'btn:back_to_value') {
-      const cur = getOrCreateDraft(userId);
-      const bd = cur.btn_draft || {};
-      const btnType = bd.type === 'copy' ? 'copy' : 'link';
-      saveDraft(userId, {
-        step: btnType === 'copy' ? 'await_btn_copy_text' : 'await_btn_url',
-        btn_draft: bd
-      });
-      return sendPanelMessage(
-        ctx,
-        userId,
-        formatMessageTemplate(btnType === 'copy' ? 'ask_btn_copy_text' : 'ask_btn_url', getCtxUserVars(ctx)),
-        {
-          reply_markup: {
-            inline_keyboard: attachBackCancelRow([], 'btn:back_to_name', 'post:cancel')
-          }
-        }
-      );
+      return askButtonValue(ctx, userId, getOrCreateDraft(userId).btn_draft || {});
     }
 
     if (data.startsWith('btn:pick_color:')) {
@@ -14337,8 +14380,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (bd.inside) {
         if (draft.step !== 'choose_btn_color') return;
         void ctx.answerCbQuery().catch(() => {});
-        const offset = locateButton(draft.raw_text, draft.raw_entities, bd.text);
-        if (offset < 0) return openAddButtonTypeMenu(ctx, userId);
+        const offset = bd.offset;
+        if (!findButtonMatches(draft.raw_text, draft.raw_entities, bd.text).some((m) => m.offset === offset))
+          return openAddButtonTypeMenu(ctx, userId);
         const button = inTextButton(offset, bd.text, bd.type, bd.copy_text || bd.url, chosenColor);
         const raw_entities = [...draft.raw_entities, button];
         const transformed = transformPostEmojis(draft.raw_text, raw_entities);
@@ -15279,10 +15323,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (draft.step === 'await_btn_name') {
       const rawBtnName = (msg.text || '').trim();
-      if (draft.btn_draft?.inside && locateButton(draft.raw_text, draft.raw_entities, rawBtnName) < 0) {
-        return sendPanelMessage(ctx, userId, 'এ অংশটি পাওয়া যায়নি বা আগেই বাটন হয়েছে।\n' + inTextPrompt, {
-          reply_markup: { inline_keyboard: attachBackCancelRow([], 'btn:add_menu', 'post:cancel') }
-        });
+      if (draft.btn_draft?.inside) {
+        const matches = findButtonMatches(draft.raw_text, draft.raw_entities, rawBtnName);
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        if (!matches.length) {
+          return sendPanelMessage(ctx, userId, 'এ অংশটি পাওয়া যায়নি বা আগেই বাটন হয়েছে।\n' + inTextPrompt, {
+            reply_markup: { inline_keyboard: attachBackCancelRow([], 'btn:add_menu', 'post:cancel') }
+          });
+        }
+        const { type, layout_per_row } = draft.btn_draft;
+        const bd = { inside: true, type, layout_per_row, text: rawBtnName, pickerId: crypto.randomBytes(6).toString('hex') };
+        if (matches.length === 1) return askButtonValue(ctx, userId, { ...bd, offset: matches[0].offset });
+        saveDraft(userId, { step: 'choose_intext_occurrence', btn_draft: bd });
+        return showButtonMatches(ctx, userId, bd, matches, 0);
       }
 
       if (!rawBtnName) {
@@ -15308,38 +15361,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         (draft.btn_draft && draft.btn_draft.style) || (btnType === 'copy' ? 'primary' : 'success');
       const keepLayout = (draft.btn_draft && draft.btn_draft.layout_per_row) || 1;
 
-      saveDraft(userId, {
-        step: btnType === 'copy' ? 'await_btn_copy_text' : 'await_btn_url',
-        btn_draft: {
-          type: btnType,
-          style: btnStyle,
-          per_row: keepLayout,
-          layout_per_row: keepLayout,
-          inside: Boolean(draft.btn_draft?.inside),
-          text: rawBtnName,
-          icon_custom_emoji_id: iconId
-        }
-      });
-
-      if (btnType === 'copy') {
-        const res = await sendPanelMessage(
-          ctx,
-          userId,
-          formatMessageTemplate('ask_btn_copy_text', getCtxUserVars(ctx)),
-          {
-            reply_markup: {
-              inline_keyboard: attachBackCancelRow([], 'btn:back_to_name', 'post:cancel')
-            }
-          }
-        );
-        deleteMsgBackground(ctx, chatId, msg.message_id);
-        return res;
-      }
-
-      const res = await sendPanelMessage(ctx, userId, formatMessageTemplate('ask_btn_url', getCtxUserVars(ctx)), {
-        reply_markup: {
-          inline_keyboard: attachBackCancelRow([], 'btn:back_to_name', 'post:cancel')
-        }
+      const res = await askButtonValue(ctx, userId, {
+        type: btnType,
+        style: btnStyle,
+        per_row: keepLayout,
+        layout_per_row: keepLayout,
+        inside: false,
+        text: rawBtnName,
+        icon_custom_emoji_id: iconId
       });
       deleteMsgBackground(ctx, chatId, msg.message_id);
       return res;

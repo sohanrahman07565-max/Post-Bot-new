@@ -36,7 +36,7 @@ export function inTextButton(offset: number, label: string, kind: string, value:
 
 export function parseInText(source: string, incoming: any[] = []) {
   const markers = /\[\[(copy|link)\|/gi;
-  const buttons: any[] = [];
+  const inserted: any[] = [];
   const edits: { start: number; end: number; offset: number; length: number }[] = [];
   let cursor = 0,
     text = '';
@@ -50,12 +50,17 @@ export function parseInText(source: string, incoming: any[] = []) {
     const value = source.slice(sep + 1, end).trim();
     text += source.slice(cursor, start);
     const kind = match[1].toLowerCase();
-    buttons.push(inTextButton(text.length, label, kind, value, kind === 'copy' ? 'primary' : 'success'));
+    inserted.push(inTextButton(text.length, label, kind, value, kind === 'copy' ? 'primary' : 'success'));
+    const labelStart = source.indexOf(label, markers.lastIndex);
+    for (const e of incoming) {
+      if (e.type === 'custom_emoji' && e.offset >= labelStart && e.offset + e.length <= labelStart + label.length)
+        inserted.push({ ...e, offset: text.length + e.offset - labelStart });
+    }
     edits.push({ start, end: end + 2, offset: text.length, length: label.length });
     text += label;
     cursor = markers.lastIndex = end + 2;
   }
-  if (!buttons.length) return { text: source, entities: incoming };
+  if (!inserted.length) return { text: source, entities: incoming };
   function shift(pos: number, right: boolean) {
     let delta = 0;
     for (const edit of edits) {
@@ -71,30 +76,39 @@ export function parseInText(source: string, incoming: any[] = []) {
       const offset = shift(e.offset, false);
       return { ...e, offset, length: shift(e.offset + e.length, true) - offset };
     });
-  return { text: text + source.slice(cursor), entities: [...entities, ...buttons] };
+  return { text: text + source.slice(cursor), entities: [...entities, ...inserted] };
 }
 
-export function locateButton(text: string, entities: any[], label: string) {
-  if (!label || /[\r\n]/.test(label)) return -1;
-  let start = 0;
-  while (start < text.length) {
-    const i = text.indexOf(label, start);
-    if (i < 0) return -1;
-    if (!entities.some((e) => e.type === IN_TEXT && e.offset < i + label.length && e.offset + e.length > i))
-      return i;
-    start = i + 1;
+export function findButtonMatches(text: string, entities: any[], label: string) {
+  const matches: { offset: number; line: number; occurrence: number }[] = [];
+  if (!label || /[\r\n]/.test(label)) return matches;
+  const occupied = entities.filter((e) => e.type === IN_TEXT);
+  let line = 1;
+  let occurrence = 0;
+  let cursor = 0;
+  for (let i = text.indexOf(label); i !== -1; i = text.indexOf(label, i + 1)) {
+    while (cursor < i) {
+      if (text[cursor++] === '\n') {
+        line++;
+        occurrence = 0;
+      }
+    }
+    occurrence++;
+    if (!occupied.some((e) => e.offset < i + label.length && e.offset + e.length > i))
+      matches.push({ offset: i, line, occurrence });
   }
-  return -1;
+  return matches;
 }
 
 export function richPost(text: string, entities: any[], mediaType?: string, fileId?: string) {
   const buttons = entities.filter((e) => e.type === IN_TEXT).sort((a, b) => a.offset - b.offset);
   if (!buttons.length) return undefined;
   const parts: any[] = [];
-  // Split formatting that crosses a button. Its label must stay plain.
+  // Split formatting across buttons, retaining custom emojis within labels.
   const spans = entities.filter(
     (e) => e.type !== IN_TEXT && e.offset >= 0 && e.length > 0 && e.offset + e.length <= text.length
   );
+  const emojis = spans.filter((e) => e.type === 'custom_emoji').sort((a, b) => a.offset - b.offset);
   const cuts = [...new Set([0, text.length, ...entities.flatMap((e) => [e.offset, e.offset + e.length])])].sort(
     (a, b) => a - b
   );
@@ -103,8 +117,21 @@ export function richPost(text: string, entities: any[], mediaType?: string, file
     if (end <= cursor || end > text.length) continue;
     const btn = buttons.find((b) => b.offset === cursor);
     if (btn) {
-      parts.push({ type: 'button', button: { text: text.slice(cursor, cursor + btn.length), ...btn.action } });
-      cursor += btn.length;
+      const limit = cursor + btn.length;
+      const label: any[] = [];
+      for (const e of emojis) {
+        if (e.offset < cursor || e.offset + e.length > limit) continue;
+        if (cursor < e.offset) label.push(text.slice(cursor, e.offset));
+        cursor = e.offset + e.length;
+        label.push({
+          type: 'custom_emoji',
+          custom_emoji_id: e.custom_emoji_id,
+          alternative_text: text.slice(e.offset, cursor)
+        });
+      }
+      if (cursor < limit) label.push(text.slice(cursor, limit));
+      parts.push({ type: 'button', button: { text: label.length === 1 ? label[0] : label, ...btn.action } });
+      cursor = limit;
       continue;
     }
     let node: any = text.slice(cursor, end);
