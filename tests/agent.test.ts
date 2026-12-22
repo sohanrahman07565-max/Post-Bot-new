@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const dir = mkdtempSync(join(tmpdir(), 'agent-test-'));
+process.env.DB_PATH = join(dir, 'test.db');
+process.env.AI_INBOX_CONFIG_PATH = join(dir, 'ai.json');
+process.env.AP_CONFIG_PATH = join(dir, 'ap.json');
+process.env.ADMIN_IDS = '111';
+const { db, upsertAiProviderConfig } = await import('../server/db.ts');
+const { runMultiProviderAgentTurn } = await import('../server/ai.ts');
+upsertAiProviderConfig({ provider: 'openai', apiKey: 'mock-test-only', enabled: true });
+test.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+
+function signal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+const input = {
+  systemInstruction: 'Test', history: [], userPrompt: 'Check these users', audioInput: null,
+  toolDeclarations: [{ name: 'get_user_details' }, { name: 'send_bot_message' }]
+};
+function reply(name?: string, args: any = {}) {
+  return Response.json({ choices: [{ message: name ? {
+    role: 'assistant', content: null, tool_calls: [{ id: 't', type: 'function',
+      function: { name, arguments: JSON.stringify(args) } }]
+  } : { role: 'assistant', content: 'All checks finished.' } }] });
+}
+
+test('waits for actual results and continues beyond six rounds', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  const events: any[] = [];
+  const gate = signal();
+  const started = signal();
+  const requests: any[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: any) => {
+    requests.push(JSON.parse(init.body));
+    return ++calls <= 8 ? reply('get_user_details', { id: calls }) : reply();
+  });
+  const pending = runMultiProviderAgentTurn({
+    ...input, onActivity: event => events.push(event),
+    executeTool: async (_name, args) => {
+      started.resolve();
+      await gate.promise;
+      return { ok: true, id: args.id };
+    }
+  });
+  await started.promise;
+  t.mock.timers.tick(200_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(events.at(-1).toolName, 'get_user_details');
+  gate.resolve();
+  assert.equal((await pending).text, 'All checks finished.');
+  assert.equal(calls, 9);
+  assert.deepEqual(events.filter(e => e.step).map(e => e.step), [1,2,3,4,5,6,7,8]);
+  assert.deepEqual(requests.slice(1).map(r => JSON.parse(r.messages.at(-1).content).id), [1,2,3,4,5,6,7,8]);
+});
+
+test('repeated writes stop without a false success message', async t => {
+  let sends = 0;
+  t.mock.method(globalThis, 'fetch', async () => reply('send_bot_message', { text: 'hello' }));
+  const result = await runMultiProviderAgentTurn({
+    ...input, executeTool: async () => { sends++; return { ok: false, error: 'private detail' }; }
+  });
+  assert.equal(sends, 1);
+  assert.match(result.text, /Stopped.*\n.*\n❌ send_bot_message/);
+  assert.doesNotMatch(result.text, /private detail/);
+});
+
+test('temporary provider failure resumes with tool results without sending twice', async t => {
+  const requests: any[] = [];
+  let sends = 0;
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: any) => {
+    requests.push(JSON.parse(init.body));
+    if (requests.length === 2) return Response.json({ error: { message: 'Service unavailable' } }, { status: 503 });
+    if (requests.length === 4) return reply();
+    return reply('send_bot_message', requests.length === 1 ? { text: 'hello', id: 1 } : { id: 1, text: 'hello' });
+  });
+  const result = await runMultiProviderAgentTurn({
+    ...input, executeTool: async () => { sends++; return { ok: true, receipt: 'receipt-111' }; }
+  });
+  assert.equal(result.text, 'All checks finished.');
+  assert.equal(sends, 1);
+  assert.match(requests[2].messages.at(-1).content, /receipt-111/);
+});
+
+test('closing the agent during a tool prevents the next inference', async t => {
+  let cancelled = false, calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return reply('get_user_details'); });
+  await runMultiProviderAgentTurn({
+    ...input, isCancelled: () => cancelled,
+    executeTool: async () => { cancelled = true; return { ok: true }; }
+  });
+  assert.equal(calls, 1);
+});
+
+test('Telegram shows the specific tool while awaiting the next model request and blocks overlapping work', async t => {
+  const { Telegraf, Telegram } = await import('telegraf');
+  const { configureBotHandlers } = await import('../server/bot.ts');
+  const bot = new Telegraf<any>('fake');
+  bot.botInfo = { id: 42, username: 'testbot', first_name: 'test', is_bot: true } as any;
+  configureBotHandlers(bot);
+  const messages: string[] = [];
+  const gate = signal();
+  const evaluating = signal();
+  const done = signal();
+  let calls = 0;
+  t.mock.method(Telegram.prototype, 'callApi', async (_method: string, payload: any) => {
+    if (payload.text) {
+      const text = payload.text.normalize('NFKC');
+      messages.push(text);
+      if (text.includes('All checks finished')) done.resolve();
+    }
+    return { message_id: 5 };
+  });
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++calls === 1) return reply('get_bot_status');
+    evaluating.resolve();
+    await gate.promise;
+    return reply();
+  });
+  const send = (n: number) => bot.handleUpdate({ update_id: n, message: {
+    message_id: n, date: Math.floor(Date.now()/1000), chat: { id: 111, type: 'private', first_name: 'Admin' },
+    from: { id: 111, is_bot: false, first_name: 'Admin' }, text: '/ai check status',
+    entities: [{ offset: 0, length: 3, type: 'bot_command' }]
+  } });
+  const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(Error('job timeout')), 3000).unref());
+  try {
+    await Promise.race([send(1), timeout]);
+    await Promise.race([evaluating.promise, timeout]);
+    await send(2);
+    assert.equal(calls, 2);
+    assert.ok(messages.some(text => text.includes('get_bot_status') && text.includes('Checking bot status')), messages.join('\n'));
+    assert.ok(messages.some(text => text.includes('আগের কাজটি')));
+  } finally { gate.resolve(); }
+  await Promise.race([done.promise, timeout]);
+});

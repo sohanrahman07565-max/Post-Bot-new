@@ -1654,7 +1654,8 @@ function runShellCommand(
 export async function runTerminalCommandSafe(
   rawCommand: string,
   actor: { id: string; name: string; source: 'web_terminal' | 'ai_agent' },
-  sessionId?: string
+  sessionId?: string,
+  stopWaiting?: () => boolean
 ): Promise<TerminalExecResult> {
   const startedAt = Date.now();
   const cmd = String(rawCommand || '').trim();
@@ -1750,6 +1751,9 @@ export async function runTerminalCommandSafe(
   const tailSeg = (segments[segments.length - 1] || cmd).toLowerCase();
   const isLongRunningTail = /\b(npm\s+start|yarn\s+start|pnpm\s+start|npm\s+run\s+(start|dev|bot|serve)|node\s+\S+|python3?\s+\S+|uvicorn\b|gunicorn\b|flask\s+run)\b/i.test(tailSeg);
   const isInstallChain = /\b(npm|yarn|pnpm|pip|pip3|pkg|apt|apt-get)\s+(install|i|add|update|upgrade)\b/i.test(cmd);
+  // Ordinary AI tasks may take minutes. Wait for completion as long as they
+  // make progress, but release stalled commands and intentionally persistent servers.
+  const waitForResult = actor.source === 'ai_agent' && !isLongRunningTail;
   const maxWaitMs = isInstallChain ? Math.max(AI_EXEC_TIMEOUT_MS, 45000) : AI_EXEC_TIMEOUT_MS;
 
   // Wait for command completion, or detach cleanly once a long-running bot/server finishes starting up
@@ -1769,6 +1773,12 @@ export async function runTerminalCommandSafe(
       }
       const elapsed = Date.now() - startedAt;
       const idleFor = Date.now() - lastOutputAt;
+      if (stopWaiting?.() || (waitForResult && idleFor >= 300_000)) {
+        clearInterval(check);
+        clearTimeout(timer);
+        resolve();
+        return;
+      }
       // For AI-run long-running processes, detach promptly once startup output settles
       if (
         actor.source === 'ai_agent' &&
@@ -1782,7 +1792,7 @@ export async function runTerminalCommandSafe(
         resolve();
       }
     }, 100);
-    const timer = setTimeout(() => {
+    const timer = waitForResult ? undefined : setTimeout(() => {
       clearInterval(check);
       resolve();
     }, maxWaitMs);

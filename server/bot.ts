@@ -107,7 +107,6 @@ import {
   runMultiProviderInboxReply,
   runMultiProviderAgentTurn,
   buildProviderSafeStatusSummary,
-  formatAiActivityLabel,
   setLiveAiActivity,
   clearLiveAiActivity,
   coerceBooleanArg,
@@ -7728,7 +7727,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     rawToolName: string,
     rawArgs: any,
     onActivity?: (event: AiActivityEvent) => void,
-    turnState?: { sentWorkspaceZip: boolean; sentPaths: Set<string>; allowMultipleZips: boolean }
+    turnState?: { sentWorkspaceZip: boolean; sentPaths: Set<string>; allowMultipleZips: boolean; isCancelled: () => boolean }
   ): Promise<any> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
@@ -9754,7 +9753,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
       const lowerCmd = cmd.toLowerCase();
       let statusLabel = 'Running command...';
-      if (/\b(npm|yarn|pnpm|pip|pip3|pkg|apt|apt-get)\s+(install|i|add)\b/.test(lowerCmd)) {
+      if (/\bgit\s+clone\b/.test(lowerCmd)) {
+        statusLabel = /github\.com/i.test(cmd) ? 'Cloning GitHub repository' : 'Cloning Git repository';
+      } else if (/\bgit\s+pull\b/.test(lowerCmd)) {
+        statusLabel = 'Pulling Git updates';
+      } else if (/\bgit\s+push\b/.test(lowerCmd)) {
+        statusLabel = 'Pushing Git changes';
+      } else if (/\b(npm|yarn|pnpm|pip|pip3|pkg|apt|apt-get)\s+(install|i|add)\b/.test(lowerCmd)) {
         statusLabel = 'Installing package...';
       } else if (/\b(pkg|apt|apt-get)\s+(update|upgrade)\b/.test(lowerCmd)) {
         statusLabel = 'Updating packages...';
@@ -9773,11 +9778,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           name: getUserDisplayName(ctx?.from),
           source: 'ai_agent'
         },
-        targetSessionId
+        targetSessionId,
+        turnState?.isCancelled
       );
-      if (statusLabel === 'Installing package...' || statusLabel === 'Updating packages...') {
-        onActivity?.({ phase: 'working', toolName: name, detail: 'Install complete' });
-      }
       return {
         ok: res.ok,
         sessionId: res.sessionId,
@@ -10279,36 +10282,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return parts;
   }
 
-  function formatDetailedAiStatus(phase: AiActivityPhase, detail?: string): string {
-    const d = String(detail || '').trim();
-    const low = d.toLowerCase();
-    if (phase === 'working' && d) {
-      if (low.includes('installing package')) return '📦 Installing package...';
-      if (low.includes('updating package')) return '🔄 Updating packages...';
-      if (low.includes('extracting')) return '📂 Extracting archive...';
-      if (low.includes('reading file') || low.includes('checking file')) return '📄 Reading files...';
-      if (low.includes('editing file')) return '✏️ Editing files...';
-      if (low.includes('sending file')) return '📤 Sending file...';
-      if (low.includes('restarting bot')) return '🔄 Restarting bot...';
-      if (low.includes('starting bot')) return '🚀 Starting bot...';
-      if (low.includes('stopping bot')) return '⏹ Stopping bot...';
-      if (low.includes('live log') || low.includes('bot log')) return '📋 Reading logs...';
-      if (low.includes('running command') || low === 'run_terminal_command') return '💻 Running command...';
-      if (low.includes('broadcast')) return '📢 Sending broadcast... ' + (low.match(/\(\d+\/\d+\)/)?.[0] || '');
-      if (low.includes('user')) return '👥 Managing users...';
-      if (low.includes('voice')) return '🎙 Processing voice...';
-      if (low.includes('trigger_bot_command')) return '⚡ Running bot command...';
-    }
-    return formatAiActivityLabel(phase);
-  }
-
   function createTelegramAiStatusTracker(ctx: any, chatId: number) {
     let statusMsgId: number | null = null;
     let currentText: string | null = null;
     let desiredText: string | null = null;
     let closed = false;
     let lastTypingAt = 0;
-    let pinnedInstallText: string | null = null;
+    let lastAction = '';
+    let step = 0;
     let keepAliveTimer: NodeJS.Timeout | null = null;
     let queue: Promise<void> = Promise.resolve();
 
@@ -10345,40 +10326,22 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       queue = queue.then(fn).catch(() => {});
     };
 
-    const setPhase = (phase: AiActivityPhase, detail?: string) => {
-      const resolvedDetail =
-        detail ||
-        (phase === 'working'
-          ? 'Executing action'
-          : phase === 'writing'
-            ? 'Drafting reply'
-            : 'Analyzing request');
-      const lowDetail = String(resolvedDetail || '').toLowerCase();
-      const isInstallEvent =
-        phase === 'working' &&
-        (lowDetail.includes('installing package') || lowDetail.includes('updating package'));
-
-      if (isInstallEvent) {
-        pinnedInstallText = formatDetailedAiStatus(phase, resolvedDetail);
-      } else if (phase === 'writing' || lowDetail.includes('install complete') || lowDetail.includes('restarting bot') || lowDetail.includes('starting bot')) {
-        pinnedInstallText = null;
+    const setPhase = (phase: AiActivityPhase, detail?: string, toolName?: string, nextStep?: number) => {
+      if (closed) return;
+      if (nextStep) step = nextStep;
+      const resolvedDetail = detail || toolName || 'Analyzing request';
+      // Only controlled labels and tool names go to Telegram, never command arguments.
+      if (phase === 'working') {
+        const label = toolName && /^[a-zA-Z_]{1,64}$/.test(toolName) ? ' · ' + toolName : '';
+        lastAction = (step ? 'Step ' + step + ' · ' : '') + resolvedDetail + label;
       }
-
-      // Keep "Installing package..." pinned until installation actually completes
-      const rawStatusText =
-        pinnedInstallText && !isInstallEvent && phase !== 'writing'
-          ? pinnedInstallText
-          : formatDetailedAiStatus(phase, resolvedDetail);
-
+      const rawStatusText = phase === 'working' ? '⚙️ ' + lastAction
+        : (phase === 'writing' ? '✍️ ' : '🧠 ') + resolvedDetail + '…' +
+          (lastAction ? '\n↳ ' + lastAction : '');
       setLiveAiActivity({
-        active: true,
-        phase: pinnedInstallText && phase !== 'writing' ? 'working' : phase,
-        label: rawStatusText,
-        detail: pinnedInstallText && phase !== 'writing' ? 'Installing package...' : resolvedDetail,
-        source: 'telegram_ai'
+        active: true, phase, label: rawStatusText, detail: resolvedDetail, source: 'telegram_ai'
       });
 
-      if (closed) return;
       triggerTyping();
       ensureKeepAlive();
       if (desiredText === rawStatusText) return;
@@ -10430,7 +10393,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const cleanup = () => {
       closed = true;
-      pinnedInstallText = null;
       stopKeepAlive();
       clearLiveAiActivity('telegram_ai');
       queue = queue
@@ -10447,21 +10409,42 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return {
       setPhase,
       onActivity: (ev: AiActivityEvent) => {
-        setPhase(ev.phase, ev.detail || ev.toolName);
+        setPhase(ev.phase, ev.detail, ev.toolName, ev.step);
       },
       cleanup
     };
   }
 
-  // Release the polling handler before Telegraf's 180s deadline. The job
-  // retains the status tracker until the final admin notification.
-  function finishBroadcast(ctx: any, tracker: ReturnType<typeof createTelegramAiStatusTracker>,
-    deferred: Promise<string> | null) {
-    if (!deferred) return tracker.cleanup();
-    void deferred.then(async text => {
-      await ctx.telegram.sendMessage(ctx.chat.id, text);
+  // A Telegram update must not remain open for the lifetime of an agent job.
+  const activeTurns = new Set<number>();
+  const busyReply = 'আগের কাজটি এখনো চলছে। শেষ হলে এখানেই উত্তর পাবেন।';
+  function startAgentJob(ctx: any, userId: number, prompt: string,
+    session: Parameters<typeof runAdminAiAgentTurn>[3],
+    audio: Parameters<typeof runAdminAiAgentTurn>[4],
+    tracker: ReturnType<typeof createTelegramAiStatusTracker>) {
+    if (activeTurns.has(userId)) {
+      tracker.cleanup();
+      return ctx.reply(busyReply);
+    }
+    activeTurns.add(userId);
+    tracker.setPhase('thinking', 'Analyzing request');
+    void (async () => {
+      const result = await runAdminAiAgentTurn(ctx, userId, prompt, session, audio, tracker.onActivity);
+      if (result.deferred !== undefined) {
+        if (!result.deferred) return;
+        await ctx.telegram.sendMessage(ctx.chat.id, await result.deferred);
+      } else {
+        if (!result.exited && aiAgentSessions.get(userId) !== session) return;
+        await sendApSetupMessage(ctx, ctx.chat.id, result.text, buildMainKeyboard());
+      }
       deleteMsgBackground(ctx, ctx.chat.id, ctx.message?.message_id);
-    }).catch(() => console.error('Broadcast admin notification failed')).finally(tracker.cleanup);
+    })().catch(async () => {
+      if (aiAgentSessions.get(userId) === session)
+        await ctx.reply('⚠️ শেষ ফল নিশ্চিত করা যায়নি। আবার চালানোর আগে কাজের লগ দেখুন।').catch(() => {});
+    }).finally(() => {
+      activeTurns.delete(userId);
+      tracker.cleanup();
+    });
   }
 
   async function summarizeBroadcast(report: BroadcastReport, bn: boolean) {
@@ -10678,39 +10661,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const turnState = {
       sentWorkspaceZip: false,
       sentPaths: new Set<string>(),
-      allowMultipleZips
+      allowMultipleZips,
+      isCancelled: () => aiAgentSessions.get(userId) !== session
     };
-    let expired = false;
-    const turnTimeoutMs = 55_000;
-    let turnTimer: NodeJS.Timeout | null = null;
-    const agentRes = await Promise.race([
-      runMultiProviderAgentTurn({
-        systemInstruction,
-        history: session.history.slice(-6),
-        userPrompt: cleanPrompt,
-        audioInput,
-        toolDeclarations: aiAgentToolDeclarations,
-        executeTool: async (name, args) => expired
-          ? { ok: false, error: 'Admin request expired' }
-          : executeAdminAiTool(ctx, userId, name, args, onActivity, turnState),
-        onActivity
-      }),
-      new Promise<{ text: string; exited: boolean; providerUsed: string | null; allFailed: boolean; allQuotaExhausted: boolean }>((resolve) => {
-        turnTimer = setTimeout(() => {
-          expired = true;
-          resolve({
-            text: isBnPrompt
-              ? '⚠️ অনুরোধটি শেষ করতে বেশি সময় লেগেছে (টাইমআউট)। ব্যাকগ্রাউন্ডের কাজ চলমান থাকতে পারে — প্রয়োজনে আবার চেষ্টা করুন।'
-              : '⚠️ This request timed out while waiting for a slow step. Any background process may still be running — please retry or check status.',
-            exited: false,
-            providerUsed: null,
-            allFailed: true,
-            allQuotaExhausted: false
-          });
-        }, turnTimeoutMs);
-      })
-    ]).finally(() => {
-      if (turnTimer) clearTimeout(turnTimer);
+    const agentRes = await runMultiProviderAgentTurn({
+      systemInstruction,
+      history: session.history.slice(-6),
+      userPrompt: cleanPrompt,
+      audioInput,
+      toolDeclarations: aiAgentToolDeclarations,
+      isCancelled: turnState.isCancelled,
+      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args, onActivity, turnState),
+      onActivity
     });
 
     if ('broadcastJob' in agentRes && agentRes.broadcastJob) {
@@ -12162,31 +12124,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return sent;
     }
 
-    const statusTracker = createTelegramAiStatusTracker(ctx, chatId);
-    statusTracker.setPhase('thinking', 'Analyzing request');
-    try {
-      const agentRes = await runAdminAiAgentTurn(
-        ctx,
-        userId,
-        rawArgs,
-        session,
-        null,
-        statusTracker.onActivity
-      );
-      if (agentRes.deferred !== undefined) return finishBroadcast(ctx, statusTracker, agentRes.deferred);
-      const sent = await sendApSetupMessage(
-        ctx,
-        chatId,
-        agentRes.text,
-        buildMainKeyboard()
-      );
-      statusTracker.cleanup();
-      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
-      return sent;
-    } catch (err) {
-      statusTracker.cleanup();
-      throw err;
-    }
+    if (activeTurns.has(userId)) return ctx.reply(busyReply);
+    return startAgentJob(ctx, userId, rawArgs, session, null, createTelegramAiStatusTracker(ctx, chatId));
   });
 
   bot.command(['exit', 'stop'], async (ctx: any) => {
@@ -14925,6 +14864,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           deleteMsgBackground(ctx, chatId, msg.message_id);
           return res;
         }
+        if (activeTurns.has(userId)) return ctx.reply(busyReply);
         const statusTracker = createTelegramAiStatusTracker(ctx, chatId);
         try {
           if (isZipDoc && doc) {
@@ -15010,25 +14950,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             audioInput = { mimeType: dl.mimeType, data: dl.data };
           }
 
-          statusTracker.setPhase('thinking', 'Analyzing request');
-          const agentRes = await runAdminAiAgentTurn(
-            ctx,
-            userId,
-            rawAgentText,
-            aiAgentSession,
-            audioInput,
-            statusTracker.onActivity
-          );
-          if (agentRes.deferred !== undefined) return finishBroadcast(ctx, statusTracker, agentRes.deferred);
-          const res = await sendApSetupMessage(
-            ctx,
-            chatId,
-            agentRes.text,
-            buildMainKeyboard()
-          );
-          statusTracker.cleanup();
-          deleteMsgBackground(ctx, chatId, msg.message_id);
-          return res;
+          return startAgentJob(ctx, userId, rawAgentText, aiAgentSession, audioInput, statusTracker);
         } catch (err) {
           statusTracker.cleanup();
           throw err;
