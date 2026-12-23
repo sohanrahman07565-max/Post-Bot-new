@@ -49,7 +49,7 @@ export function sandboxPlan(home: string, cwd: string, command: string, managed:
   const args = ['run', '--rm', '--init', '--pull=never', '--name', name,
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=96',
     '--cpus=0.5', '--memory=384m', '--memory-swap=384m', '--log-driver=none',
-    '--mount', 'type=bind,src=' + cwd + ',dst=/project,bind-nonrecursive',
+    '--mount', 'type=bind,src=' + cwd + ',dst=/project,bind-recursive=disabled',
     '-w', '/project', '-e', 'HOME=/project', '-e', 'PORT=' + port,
     '-e', 'PIP_USER=1', '-e', 'PYTHONUSERBASE=/project/.python'];
   args.push('-i');

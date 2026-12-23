@@ -26,6 +26,7 @@ test('shell and managed bot receive project token and isolated resources', () =>
     assert.ok(args.includes('PORT=' + port) && port !== 3000);
     for (const flag of ['--memory=384m','--pids-limit=96','--cpus=0.5','--cap-drop=ALL','--rm']) assert.ok(args.includes(flag));
     assert.equal(args.filter(a => a === '--mount').length,1);
+    assert.equal(args[args.indexOf('--mount') + 1], 'type=bind,src=' + project + ',dst=/project,bind-recursive=disabled');
     assert.ok(!args.some(a => /^(-p|--publish|--network=host)/.test(a)));
   }
 });
