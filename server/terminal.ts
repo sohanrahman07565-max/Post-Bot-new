@@ -117,6 +117,7 @@ const CORE_PROTECTED_NAMES = new Set([
   'server',
   'src',
   'server.ts',
+  'start.sh',
   'index.js',
   'package.json',
   'package-lock.json',
@@ -1086,7 +1087,7 @@ function triesToModifyCoreBotFiles(rawCmd: string, cwd: string): boolean {
     return true;
   }
   // Guard direct relative/named targets referencing core bot files when combined with destructive verbs
-  const mentionsCore = /(?:^|[\s/"'])(?:server\.ts|index\.js|package\.json|vite\.config\.ts|tsconfig\.json|server\/|src\/)(?:$|[\s/"'])/i.test(s);
+  const mentionsCore = /(?:^|[\s/"'])(?:server\.ts|start\.sh|index\.js|package\.json|vite\.config\.ts|tsconfig\.json|server\/|src\/)(?:$|[\s/"'])/i.test(s);
   if (mentionsCore) {
     // Allow if the user is strictly working inside a subfolder of TERM_HOME (e.g. `rm ~/mybot/index.js`)
     const homeScopedOnly = /(?:~|bot-terminal-home)\/[^/\s]+\/(?:index\.js|package\.json|src\/|server\/)/i.test(s) && !s.includes(WORKSPACE_ROOT);

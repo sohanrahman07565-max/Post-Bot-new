@@ -1,12 +1,11 @@
 import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
-import { createDownloader, downloaderHelp, ytDlpCommand } from './downloader.js';
+import { createDownloader, downloaderHelp } from './downloader.js';
 import { startBroadcast, type BroadcastReport } from './broadcast.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Telegraf } from 'telegraf';
 import { Type, type FunctionDeclaration } from '@google/genai';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import axios from 'axios';
 import {
@@ -125,7 +124,6 @@ import {
   listAllButtonTemplates
 } from './templates.ts';
 
-const execFileAsync = promisify(execFile);
 
 const MATH_BOLD_UPPER_START = 0x1d5d4;
 const MATH_BOLD_LOWER_START = 0x1d5ee;
@@ -15879,12 +15877,6 @@ export async function startTelegramBot(): Promise<Telegraf | null> {
   activeBotInstance = bot;
   configureBotHandlers(bot);
 
-  const checks = [['ffmpeg', '-version'], ['ffprobe', '-version'], [...ytDlpCommand(), '--version']];
-  for (const [binary, ...args] of checks) {
-    void execFileAsync(binary, args, { timeout: 10000 })
-      .catch(() => console.warn('[VIDEO DOWNLOADER] Check installation of', binary, ...args));
-  }
-
   const allowedUpdates = [
     'message',
     'callback_query',
@@ -15915,9 +15907,9 @@ export async function startTelegramBot(): Promise<Telegraf | null> {
           genericFailCount = 0;
           if (!loggedRunningOnce) {
             loggedRunningOnce = true;
-            console.log('[INFO] Post Maker bot running.');
+            console.log('[INFO] DARK TEAM PREMIUM BOT running.');
           } else {
-            console.log('[INFO] Post Maker bot polling resumed.');
+            console.log('[INFO] DARK TEAM PREMIUM BOT polling resumed.');
           }
         });
 
