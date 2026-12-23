@@ -2563,6 +2563,9 @@ export async function runMultiProviderAgentTurn(params: {
       : '');
   const agentSystemInstruction = [
     params.systemInstruction,
+    params.toolDeclarations.some(t => t.name === 'run_terminal_command')
+      ? 'For npm, inspect package.json, the lockfile and project setup scripts first. Follow the declared dependency ranges. Before pinning any other version verify it with npm view. On ETARGET inspect published versions and compatibility before retrying. Never guess a version. With exit 0, npm warn deprecated is a maintenance warning. Do not reinstall or downgrade just to clear warnings. Installation alone does not confirm the bot is running.'
+      : '',
     params.toolDeclarations.length ? 'For every tool call write progress_text yourself. In one short first-person sentence in the admin’s language, say what you are doing right now for their specific request. Use the actual action and verified prior results. Example for a Bengali request: “বটের কোন ফাইলে ডাউনলোডের সমস্যা হচ্ছে তা খুঁজছি।” Do not copy this example. No plans, reasoning, commands, private data, IDs, URLs, credentials, message contents or claims of success. Never put progress_text in the final reply.' : '',
     'Use one tool at a time. Wait for its result before deciding the next action. Never repeat a completed action. A stillRunning, timedOut or uncertain result does not confirm completion.',
     hasBengaliScript(cleanPrompt)
@@ -3385,7 +3388,9 @@ export async function runMultiProviderAgentTurn(params: {
       if (tool === 'run_terminal_command' && result?.ok === false) {
         // Never relay raw commands, stderr, or project secrets into Telegram.
         const detail = [result.stderr, result.output, result.error].join(' ');
-        const cause = /no such file|not a directory|cannot find module/i.test(detail)
+        const cause = /ETARGET|No matching version found/i.test(detail)
+          ? (bn ? 'প্যাকেজের চাওয়া ভার্সন পাওয়া যায়নি' : 'Requested package version unavailable')
+          : /no such file|not a directory|cannot find module/i.test(detail)
           ? (bn ? 'ফাইল বা ফোল্ডার পাওয়া যায়নি' : 'File or folder missing')
           : /permission denied|access denied/i.test(detail)
           ? (bn ? 'অনুমতি নেই' : 'Permission denied')

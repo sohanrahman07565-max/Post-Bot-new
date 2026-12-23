@@ -1634,7 +1634,7 @@ function runShellCommand(
       appendLine(session, 'sys', `[process terminated: ${signal}]`);
     } else if (exitCode !== 0) {
       appendLine(session, 'sys', `[exit ${exitCode}]`);
-    } else if (captured.length === 0) {
+    } else {
       appendLine(session, 'sys', '[exit 0]');
     }
     if (session.child === child) {

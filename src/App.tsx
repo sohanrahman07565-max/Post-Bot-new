@@ -1,3 +1,4 @@
+import { terminalTone } from './terminalTone.ts';
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import AuthGate, { type AuthAdminInfo } from './components/AuthGate.tsx';
 import {
@@ -4262,7 +4263,7 @@ export default function App() {
                           }}
                         >
                           {termLines.map((ln, idx) => (
-                            <div key={`${ln.seq}-${idx}`} className={`term-line ${ln.type}`}>
+                            <div key={`${ln.seq}-${idx}`} className={`term-line ${terminalTone(ln)}`}>
                               {ln.text || '\u00A0'}
                             </div>
                           ))}
