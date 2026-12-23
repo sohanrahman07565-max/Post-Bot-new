@@ -183,3 +183,68 @@ test('Telegram shows the specific tool while awaiting the next model request and
   } finally { gate.resolve(); }
   await Promise.race([done.promise, timeout]);
 });
+
+test('AI waits for one owner answer, resumes the tool chain and cancels stale questions', async t => {
+  const { Telegraf, Telegram } = await import('telegraf');
+  const { configureBotHandlers } = await import('../server/bot.ts');
+  const bot = new Telegraf<any>('fake');
+  bot.botInfo = { id: 42, username: 'testbot', first_name: 'Test', is_bot: true } as any;
+  configureBotHandlers(bot);
+  let n = 100;
+  const menus: any[] = [], requests: any[] = [], edits: any[] = [];
+  const chat = { id: 111, type: 'private', first_name: 'Admin' };
+  const from = { id: 111, is_bot: false, first_name: 'Admin' };
+  const send = (text: string) => bot.handleUpdate({ update_id: ++n, message: {
+    message_id: n, chat, from, date: 1, text,
+    entities: text.startsWith('/ai') ? [{ type: 'bot_command', offset: 0, length: 3 }] : []
+  }} as any);
+  const tap = (menu: any, option: number, user = 111, messageId = menu.message_id) =>
+    bot.handleUpdate({ update_id: ++n, callback_query: {
+      id: String(n), from: {...from, id: user}, data: menu.buttons[option].callback_data, chat_instance: '1',
+      message: { chat, date: 1, message_id: messageId, text: menu.text }
+    }} as any);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  t.mock.method(Telegram.prototype, 'callApi', async (method: string, data: any) => {
+    const message_id = data.message_id || ++n;
+    const buttons = data.reply_markup?.inline_keyboard?.flat();
+    if (method === 'sendMessage' && buttons?.[0]?.callback_data?.startsWith('aiq:'))
+      menus.push({ message_id, buttons, text: data.text });
+    if (method === 'editMessageText') edits.push(data);
+    return { message_id };
+  });
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: any) => {
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    if (body.messages.at(-1).role === 'tool') return reply();
+    return reply('ask_inline_question', { question: 'Which format?', options: ['Video', 'MP3'] });
+  });
+
+  await send('/ai ask me using buttons');
+  await settle();
+  assert.ok(requests[0].tools.some((tool: any) => tool.function.name === 'ask_inline_question'));
+  assert.equal(requests.length, 1);
+  const first = menus[0];
+  assert.equal(first.text, 'Which format?');
+  assert.deepEqual(first.buttons.slice(0, 2).map((b: any) => b.text.normalize('NFKC')), ['Video', 'MP3']);
+  await tap(first, 0, 222);
+  await tap(first, 0, 111, first.message_id + 1);
+  assert.equal(requests.length, 1);
+  await Promise.all([tap(first, 1), tap(first, 0)]);
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.equal(JSON.parse(requests[1].messages.at(-1).content).answer, 'MP3');
+  assert.ok(edits.some(e => e.message_id === first.message_id && e.reply_markup.inline_keyboard.length === 0));
+
+  await send('Ask another question');
+  await settle();
+  await tap(first, 1);
+  assert.equal(requests.length, 3);
+  await tap(menus[1], 2);
+  await settle();
+  assert.equal(requests.length, 3);
+  await send('Ask me again');
+  await settle();
+  await send('Audio only');
+  await settle();
+  assert.equal(JSON.parse(requests[4].messages.at(-1).content).answer, 'Audio only');
+});

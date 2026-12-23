@@ -54,6 +54,7 @@ export interface AiActivityEvent {
   toolName?: string;
   step?: number;
   progressText?: string;
+  waitingForAnswer?: boolean;
 }
 
 export interface LiveAiActivitySnapshot {
@@ -73,6 +74,7 @@ export function formatAiActivityLabel(phase: AiActivityPhase): string {
 
 export function describeAiToolAction(toolName?: string): string {
   switch (String(toolName || '').trim()) {
+    case 'ask_inline_question': return 'Preparing answer choices';
     case 'download_media': return 'Downloading media';
     case 'get_bot_status': return 'Checking bot status';
     case 'list_users': return 'Listing users';
@@ -2651,13 +2653,17 @@ export async function runMultiProviderAgentTurn(params: {
   let stopped = false;
   let revision = 0;
   const maxTools = 32;
+  let askedThisRound = false;
   const runTool = async (rawName: string, modelArgs: any) => {
     const { progress_text, ...args } = modelArgs;
     if (params.isCancelled?.() || toolOutcomeLog.length >= maxTools || stopped) {
       stopped = true;
       throw new Error('Agent stopped');
     }
+    // Calls generated alongside a question cannot have taken the answer into account.
+    if (askedThisRound) return { ok: false, skipped: true, error: 'Decide again using the answer first.' };
     const name = aliases.get(rawName) || rawName;
+    if (name === 'ask_inline_question') askedThisRound = true;
     const read = /^(get_|list_|read_|search_|recall_)/.test(name) ||
       (name === 'manage_project_file' && ['list', 'read'].includes(args.action)) ||
       (name === 'manage_user_bot' && ['list', 'logs'].includes(args.action));
@@ -2691,6 +2697,7 @@ export async function runMultiProviderAgentTurn(params: {
     return compact;
   };
   const beforeInference = () => {
+    askedThisRound = false;
     if (params.isCancelled?.() || stopped) {
       stopped = true;
       throw new Error('Agent stopped');

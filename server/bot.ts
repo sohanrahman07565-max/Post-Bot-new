@@ -6095,10 +6095,73 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return hadInstr || hadSub;
   }
 
-  const aiAgentSessions = new Map<
-    number,
-    { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> }
-  >();
+  type AgentSession = { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> };
+  type Answer = { answer: string; index?: number } | { cancelled: true; expired?: boolean };
+  const pendingQuestions = new Map<number, {
+    id: string; chatId: number; messageId: number; options: string[];
+    finish: (result: Answer) => void;
+  }>();
+  const aiAgentSessions = new class extends Map<number, AgentSession> {
+    override delete(id: number) {
+      pendingQuestions.get(id)?.finish({ cancelled: true });
+      return super.delete(id);
+    }
+  }();
+
+  async function askInlineQuestion(ctx: any, userId: number, args: any, session: AgentSession,
+    onActivity?: (event: AiActivityEvent) => void) {
+    const question = redactSecrets(String(args.question || '').trim());
+    const options: string[] = Array.isArray(args.options)
+      ? args.options.map((item: string) => redactSecrets(String(item).trim())) : [];
+    if (!question || question.length > 1000 || options.length < 2 || options.length > 8 ||
+        options.some(item => !item || item.length > 64 || /[\r\n]/.test(item)) ||
+        new Set(options).size !== options.length) {
+      return { ok: false, error: 'Give a short question and 2 to 8 distinct, single-line labels of up to 64 characters.' };
+    }
+    const id = crypto.randomBytes(10).toString('hex');
+    const chatId = ctx.chat.id;
+    const buttons = options.map((text, index) => ({
+      text, callback_data: `aiq:${id}:${index}`, style: 'primary'
+    }));
+    const rows: any[][] = [];
+    const width = options.every(text => text.length <= 16) ? 2 : 1;
+    for (let i = 0; i < buttons.length; i += width) rows.push(buttons.slice(i, i + width));
+    rows.push([makeTemplateButton('inl_cancel', { callback_data: `aiq:${id}:cancel` })]);
+    const sent: any = await sendWithStyleFallback(
+      opts => ctx.telegram.sendMessage(chatId, question, opts),
+      { reply_markup: { inline_keyboard: rows } }
+    );
+    const messageId = sent.message_id;
+    onActivity?.({ phase: 'working', waitingForAnswer: true });
+    // Only the detached job waits here. Telegram polling and other admins remain free.
+    const result = await new Promise<Answer>(resolve => {
+      const finish = (answer: Answer) => {
+        if (pendingQuestions.get(userId)?.id !== id) return;
+        pendingQuestions.delete(userId);
+        clearTimeout(timer);
+        const visible = 'answer' in answer ? (answer.index ? '✓ ' + answer.answer : '✓ উত্তর পেয়েছি।')
+          : answer.expired ? 'সময় শেষ হয়েছে।' : 'বাতিল করা হয়েছে।';
+        void ctx.telegram.editMessageText(chatId, messageId, undefined, question + '\n\n' + visible,
+          { reply_markup: { inline_keyboard: [] } }).catch(() => {});
+        resolve(answer);
+      };
+      const timer = setTimeout(() => finish({ cancelled: true, expired: true }), 10 * 60_000);
+      timer.unref();
+      pendingQuestions.set(userId, { id, chatId, messageId, options, finish });
+      if (aiAgentSessions.get(userId) !== session) finish({ cancelled: true });
+    });
+    if ('cancelled' in result) return { ok: false, ...result };
+    return { ok: true, question, ...result };
+  }
+
+  function answerByText(ctx: any, userId: number, text: string) {
+    const pending = pendingQuestions.get(userId);
+    if (!pending || !text || pending.chatId !== ctx.chat.id || text.length > 500) return false;
+    if (ctx.chat.type !== 'private' && ctx.message?.reply_to_message?.message_id !== pending.messageId) return false;
+    pending.finish({ answer: redactSecrets(text) });
+    return true;
+  }
+
   const aiInboxHistory = new Map<string, Array<{ role: 'user' | 'assistant'; text: string }>>();
   const businessMsgDedup = new Map<string, string>();
   const businessReplyQueues = new Map<string, Promise<unknown>>();
@@ -6602,6 +6665,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   }
 
   const aiAgentToolDeclarations: FunctionDeclaration[] = [
+    {
+      name: 'ask_inline_question',
+      description: 'Ask this admin one question using Telegram inline answer buttons. Wait for the user’s choice or typed answer before continuing.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          question: { type: Type.STRING, description: 'A concise question in the user’s language.' },
+          options: { type: Type.ARRAY, items: { type: Type.STRING }, description: '2–8 distinct answer labels, 64 characters or fewer each. Cancel is automatic.' }
+        },
+        required: ['question', 'options']
+      }
+    },
     {
       name: 'download_media',
       description: 'Download a public video or extract MP3 and send it to this Telegram chat. Use the supplied link number, starting at 1. Wait for upload confirmation.',
@@ -10458,6 +10533,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return {
       setPhase,
       onActivity: (ev: AiActivityEvent) => {
+        if (ev.waitingForAnswer) {
+          stopKeepAlive();
+          clearLiveAiActivity('telegram_ai');
+          desiredText = currentText = null;
+          lastAction = narration = '';
+          enqueue(async () => {
+            if (statusMsgId) await ctx.telegram.deleteMessage(chatId, statusMsgId).catch(() => {});
+            statusMsgId = null;
+            currentText = null;
+          });
+          return;
+        }
         setPhase(ev.phase, ev.detail, ev.toolName, ev.step, ev.progressText);
       },
       cleanup
@@ -10517,7 +10604,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     ctx: any,
     userId: number,
     userPrompt: string,
-    session: { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> },
+    session: AgentSession,
     audioInput: { mimeType: string; data: string } | null = null,
     onActivity?: (event: AiActivityEvent) => void
   ): Promise<{ text: string; exited: boolean; deferred?: Promise<string> | null }> {
@@ -10548,6 +10635,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '6. STRICT SAME-LANGUAGE RULE: Always reply in the EXACT SAME language the admin uses in text or voice (if Bengali -> reply ONLY in natural Bengali script; if Banglish -> Banglish; if English -> English). NEVER reply in Korean, Chinese, Japanese, Russian, or any unrelated foreign language. When listening to voice messages, treat Bengali (বাংলা) and English as primary languages.',
       '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
       '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! When an authorized admin provides a bot token to run their own project bot, NEVER refuse or dump a manual setup guide; configure `.env` inside their `HOME` project folder, start/restart their bot, and NEVER echo raw tokens in replies. You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot code/project file, send ONLY ONE clean `.zip` file (the single most relevant/latest project folder) with ONE concise caption/message—never send multiple ZIPs unless explicitly asked for all of them separately. NEVER claim a user bot was started or restarted with a PID unless you actually called `manage_user_bot` and it returned `ok: true` with a verified `pid`. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/PID/logs, and (d) clearly confirm the exact verified status. When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
+      'You can ask questions with Telegram inline buttons. Call ask_inline_question whenever the admin requests a button-based question, quiz or vote in this chat, or when a choice or confirmation is needed. Supply the question and useful options in their language. Ask one at a time, wait for the answer and continue from it. Never ask for passwords, tokens or secrets. Do not use this for a public poll.',
       'Use download_media for video download and MP3 requests in any language, including Banglish. It sends the file directly here. Use video by default. Never suggest or run a terminal script for a media request. Ask for a missing link. Never retry cancelled or failed uploads. Only confirm delivery after sent=true.',
       '9. FAST & CONCISE REPLIES: Keep every final response short, direct, and actionable—avoid long explanations, filler, or unnecessary tool round-trips.',
       '',
@@ -10719,13 +10807,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     };
     const currentLinks = suppliedLinks(ctx.message);
     const mediaLinks = currentLinks.length ? currentLinks : suppliedLinks(ctx.message?.reply_to_message);
+    let questionCancelled = false;
+    const answers: string[] = [];
     const turnState = {
       mediaLinks,
       downloads: new Map<string, any>(),
       sentWorkspaceZip: false,
       sentPaths: new Set<string>(),
       allowMultipleZips,
-      isCancelled: () => aiAgentSessions.get(userId) !== session
+      isCancelled: () => questionCancelled || aiAgentSessions.get(userId) !== session
     };
     const agentRes = await runMultiProviderAgentTurn({
       systemInstruction,
@@ -10736,10 +10826,17 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       audioInput,
       toolDeclarations: aiAgentToolDeclarations,
       isCancelled: turnState.isCancelled,
-      executeTool: (name, args) => executeAdminAiTool(ctx, userId, name, args, onActivity, turnState),
+      executeTool: async (name, args) => {
+        if (name !== 'ask_inline_question') return executeAdminAiTool(ctx, userId, name, args, onActivity, turnState);
+        const result = await askInlineQuestion(ctx, userId, args, session, onActivity);
+        if ('cancelled' in result) questionCancelled = true;
+        if ('answer' in result) answers.push(result.question + ' → ' + result.answer);
+        return result;
+      },
       onActivity
     });
 
+    if (questionCancelled) return { text: '', exited: false, deferred: null };
     if ('broadcastJob' in agentRes && agentRes.broadcastJob) {
       const completion = agentRes.broadcastJob.completion;
       if (!completion) return { text: '', exited: false, deferred: null };
@@ -10781,7 +10878,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (!agentRes.allFailed && !hasForeignNonTargetScript(trimmedReply, safeCleanPrompt).hasForeign) {
       session.history = [
         ...session.history,
-        { role: 'user' as const, text: historyUserEntry },
+        { role: 'user' as const, text: [historyUserEntry, ...answers].join('\n') },
         { role: 'model' as const, text: trimmedReply }
       ].slice(-12);
     }
@@ -12158,7 +12255,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       .replace(/^\/\S+(?:\s+|$)/, '')
       .trim();
 
-    if (activeTurns.has(userId) && !isNaturalAiCancelIntent(rawArgs)) return ctx.reply(busyReply);
+    if (activeTurns.has(userId) && !isNaturalAiCancelIntent(rawArgs)) {
+      if (answerByText(ctx, userId, rawArgs)) return;
+      return ctx.reply(busyReply);
+    }
     leaveDownloader(userId);
     if (rawArgs && isNaturalAiCancelIntent(rawArgs)) {
       aiAgentSessions.delete(Number(userId));
@@ -12738,6 +12838,20 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   bot.on('callback_query', async (ctx: any, next) => {
     const userId = ctx.from.id;
     const data = ctx.callbackQuery.data || '';
+    if (data.startsWith('aiq:')) {
+      const match = /^aiq:([a-f0-9]{20}):(cancel|[0-7])$/.exec(data);
+      const pending = pendingQuestions.get(userId);
+      if (!match || !pending || !isAuthorizedAiAdmin(ctx, userId) ||
+          pending.id !== match[1] || pending.chatId !== ctx.chat?.id ||
+          pending.messageId !== ctx.callbackQuery.message?.message_id ||
+          (match[2] !== 'cancel' && !pending.options[Number(match[2])])) {
+        return ctx.answerCbQuery('এই প্রশ্নটি আপনার জন্য সক্রিয় নেই।').catch(() => {});
+      }
+      const index = Number(match[2]);
+      pending.finish(match[2] === 'cancel' ? { cancelled: true }
+        : { answer: pending.options[index], index: index + 1 });
+      return ctx.answerCbQuery().catch(() => {});
+    }
     if (/^(?:songcancel|songpick|canceljob|cancel|fmt):/.test(data)) {
       void ctx.answerCbQuery().catch(() => {});
       const session = currentDownloader(ctx) || (data.startsWith('canceljob:') && agentDownloads.get(userId));
@@ -14931,7 +15045,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           deleteMsgBackground(ctx, chatId, msg.message_id);
           return res;
         }
-        if (activeTurns.has(userId)) return ctx.reply(busyReply);
+        if (activeTurns.has(userId)) {
+          if (answerByText(ctx, userId, rawAgentText)) return;
+          return ctx.reply(busyReply);
+        }
         const statusTracker = createTelegramAiStatusTracker(ctx, chatId);
         try {
           if (isZipDoc && doc) {
