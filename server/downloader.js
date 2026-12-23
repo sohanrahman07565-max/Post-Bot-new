@@ -837,8 +837,12 @@ export function createDownloader(telegram, chatId) {
       }
       await report.finish();
       await removeStatus(chatId, statusId);
+      return { ok: true, sent: true, mode };
     } catch (e) {
-      await report.finish(controller.signal.aborted ? 'Cancelled.' : failureMessage(e, stage));
+      const cancelled = controller.signal.aborted;
+      const error = cancelled ? 'Cancelled.' : failureMessage(e, stage);
+      await report.finish(error);
+      return { ok: false, cancelled, error, stage };
     } finally {
       activeJobs.delete(jobToken);
       if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -1518,15 +1522,40 @@ export function createDownloader(telegram, chatId) {
     return [...unique.values(), { audio: true, button: '🎵 Download audio · MP3' }];
   }
 
-  function showFormats(chatId, messageId, url, info, title = info.title) {
-    if (closed.signal.aborted) return;
-    const id = token();
-    const formats = downloadOptions(info.formats).map((f) => ({
+  function mediaChoices(info) {
+    return downloadOptions(info.formats).map((f) => ({
       ...f,
       direct: info.direct,
       publicPage: info.publicPage,
       referer: info.referer
     }));
+  }
+
+  // The agent uses the same validated sources, queue, conversion and upload as the menu.
+  async function download(url, mode = 'video') {
+    const status = await bot.sendMessage(chatId, 'Checking your link…');
+    try {
+      const info = await discover(url);
+      if (closed.signal.aborted) {
+        await removeStatus(chatId, status.message_id);
+        return { ok: false, cancelled: true };
+      }
+      if (info.photo) throw Error('No public video');
+      const choices = mediaChoices(info);
+      const selected = mode === 'audio' ? choices.find(f => f.audio)
+        : choices.find(f => !f.audio && (!f.size || f.size <= MAX_FILE_SIZE)) || choices[0];
+      return await sendMediaAndClean(chatId, status.message_id, info.url || url, selected, mode, token());
+    } catch (e) {
+      const error = closed.signal.aborted ? 'Cancelled.' : failureMessage(e, 'link lookup');
+      await editSafe(chatId, status.message_id, error);
+      return { ok: false, cancelled: closed.signal.aborted, error };
+    }
+  }
+
+  function showFormats(chatId, messageId, url, info, title = info.title) {
+    if (closed.signal.aborted) return;
+    const id = token();
+    const formats = mediaChoices(info);
     url = info.url || url;
     remember(choices, id, { url, formats, chatId, messageId, createdAt: Date.now() });
     const rows = formats.map((f, i) => [kbButton(f.button, `fmt:${id}:${i}`, f.audio ? 'success' : 'primary')]);
@@ -1931,6 +1960,7 @@ export function createDownloader(telegram, chatId) {
   }
   return {
     chatId,
+    download,
     close() {
       closed.abort();
       for (const { controller } of activeJobs.values()) controller.abort();

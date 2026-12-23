@@ -226,3 +226,68 @@ test('mobile TikTok fallback sends only the matching public canonical URL and re
   });
   session.close();
 });
+
+test('AI uses supplied links, waits for upload, deduplicates and stays in AI mode', async t => {
+  const { upsertAiProviderConfig } = await import('../server/db.ts');
+  upsertAiProviderConfig({ provider: 'openai', apiKey: 'mock-test-only', enabled: true });
+  const original = process.env.YTDLP_BIN, previousPath = process.env.PATH;
+  t.after(() => { process.env.YTDLP_BIN = original; process.env.PATH = previousPath; });
+  process.env.PATH = dir + ':' + previousPath;
+  process.env.YTDLP_BIN = join(dir, 'ai-yt-dlp');
+  writeFileSync(process.env.YTDLP_BIN, `#!/bin/sh
+case "$*" in
+  *93.184.216.34/sample*) ;;
+  *) exit 1 ;;
+esac
+case "$*" in
+  *--dump-single-json*) echo '{"formats":[{"format_id":"18","ext":"mp4","height":360,"vcodec":"h264","acodec":"aac"}]}' ;;
+  *) printf video > sample.mp4 ;;
+esac
+`, { mode: 0o700 });
+  writeFileSync(join(dir, 'ffprobe'), '#!/bin/sh\necho 2\n', {mode: 0o700});
+  writeFileSync(join(dir, 'ffmpeg'), '#!/bin/sh\nfor last do :; done\nprintf audio > "$last"\n', {mode: 0o700});
+  const bot = new Telegraf<any>('fake');
+  bot.botInfo = { id: 42, username: 'testbot', first_name: 'Test', is_bot: true } as any;
+  configureBotHandlers(bot);
+  const uploads: string[] = [], results: any[] = [], replies: string[] = [];
+  let n = 0, mode = 'video', exposed = false;
+  t.mock.method(Telegram.prototype, 'callApi', async (method: string, data: any) => {
+    if (method === 'sendVideo' || method === 'sendAudio') {
+      const chunks = [];
+      for await (const chunk of (data.video || data.audio).source) chunks.push(chunk);
+      uploads.push(data.chat_id + '/' + method + '/' + Buffer.concat(chunks).toString());
+    }
+    if (method === 'sendMessage') replies.push(data.text.normalize('NFKC'));
+    return { message_id: ++n };
+  });
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: any) => {
+    const body = JSON.parse(init.body);
+    exposed = body.tools.some((tool: any) => tool.function.name === 'download_media');
+    const tools = body.messages.filter((m: any) => m.role === 'tool');
+    if (tools.length) results.push({ uploads: uploads.length, ...JSON.parse(tools.at(-1).content) });
+    const message = tools.length >= 2 ? { content: 'Finished request.' } : {
+      content: null, tool_calls: [{ id: String(++n), type: 'function', function: {
+        name: 'download_media', arguments: JSON.stringify({ mode, link: 1, url: 'https://example.org/invented', extra: tools.length })
+      } }]
+    };
+    return Response.json({choices: [{message}]});
+  });
+  const chat = { id: 111, type: 'private', first_name: 'Admin' } as const;
+  const from = { id: 111, is_bot: false, first_name: 'Admin' };
+  const link = 'https://93.184.216.34/sample';
+  for (const text of ['/ai download video ' + link, 'MP3 please']) {
+    const command = text.startsWith('/');
+    mode = command ? 'video' : 'audio';
+    await bot.handleUpdate({update_id: ++n, message: {
+      chat, from, date: 1, text, message_id: n,
+      ...(command ? {entities: [{ type: 'bot_command', offset: 0, length: 3 }]} :
+        {reply_to_message: {chat, from, date: 1, message_id: 100, text: link}})
+    }} as any);
+    for (let i = 0; i < 150 && !replies.includes('Finished request.'); i++) await wait(20);
+    assert.ok(replies.includes('Finished request.'), replies.join('\n'));
+    replies.length = 0;
+  }
+  assert.ok(exposed);
+  assert.deepEqual(uploads, ['111/sendVideo/video', '111/sendAudio/audio']);
+  assert.deepEqual(results.map(r => [r.uploads, r.sent]), [[1,true],[1,true],[2,true],[2,true]]);
+});

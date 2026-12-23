@@ -207,7 +207,7 @@ export function isBotRunning(): boolean {
 }
 
 export function stopTelegramBot(reason = 'shutdown'): void {
-  for (const id of downloaderSessions.keys()) leaveDownloader(id);
+  for (const id of [...downloaderSessions.keys(), ...agentDownloads.keys()]) leaveDownloader(id);
   botShuttingDown = true;
   botLaunchEpoch += 1;
   botRunningFlag = false;
@@ -2247,7 +2247,11 @@ async function clearDraftAndMessagesNow(ctx: any, userId: number, fallbackChatId
 }
 
 const downloaderSessions = new Map<number, ReturnType<typeof createDownloader>>();
+// Keep agent downloads out of the normal message router so AI mode stays active.
+const agentDownloads = new Map<number, ReturnType<typeof createDownloader>>();
 function leaveDownloader(userId: number) {
+  agentDownloads.get(userId)?.close();
+  agentDownloads.delete(userId);
   downloaderSessions.get(userId)?.close();
   downloaderSessions.delete(userId);
 }
@@ -6599,6 +6603,17 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   const aiAgentToolDeclarations: FunctionDeclaration[] = [
     {
+      name: 'download_media',
+      description: 'Download a public video or extract MP3 and send it to this Telegram chat. Use the supplied link number, starting at 1. Wait for upload confirmation.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          link: { type: Type.INTEGER, description: 'Position in the supplied links, default 1.' },
+          mode: { type: Type.STRING, enum: ['video', 'audio'], description: 'Default video. Use audio for MP3.' }
+        }
+      }
+    },
+    {
       name: 'get_bot_status',
       description:
         'Read-only full overview of bot runtime uptime, total/banned/active user counts, total usage count, force-sub channel count, emoji/category counts, AI Inbox ON/OFF state, /ap config status, and connected channels/groups.',
@@ -7732,7 +7747,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     rawToolName: string,
     rawArgs: any,
     onActivity?: (event: AiActivityEvent) => void,
-    turnState?: { sentWorkspaceZip: boolean; sentPaths: Set<string>; allowMultipleZips: boolean; isCancelled: () => boolean }
+    turnState?: { mediaLinks: string[]; downloads: Map<string, any>; sentWorkspaceZip: boolean; sentPaths: Set<string>; allowMultipleZips: boolean; isCancelled: () => boolean }
   ): Promise<any> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
@@ -7811,6 +7826,26 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     try {
+
+    if (name === 'download_media') {
+      const index = Number(args.link ?? 1);
+      const url = turnState?.mediaLinks[index - 1];
+      if (!turnState || !url || !Number.isSafeInteger(index))
+        return { ok: false, error: 'Ask for a public video link in the current message or reply.' };
+      const mode = args.mode === 'audio' ? 'audio' : 'video';
+      const key = mode + ':' + url;
+      if (turnState.downloads.has(key)) return turnState.downloads.get(key);
+      const worker = createDownloader(ctx.telegram, ctx.chat.id);
+      agentDownloads.set(userId, worker);
+      try {
+        const result = await worker.download(url, mode);
+        turnState.downloads.set(key, result);
+        return result;
+      } finally {
+        worker.close();
+        if (agentDownloads.get(userId) === worker) agentDownloads.delete(userId);
+      }
+    }
 
     if (name === 'get_bot_status') {
       const postEmojiCount =
@@ -10513,6 +10548,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '6. STRICT SAME-LANGUAGE RULE: Always reply in the EXACT SAME language the admin uses in text or voice (if Bengali -> reply ONLY in natural Bengali script; if Banglish -> Banglish; if English -> English). NEVER reply in Korean, Chinese, Japanese, Russian, or any unrelated foreign language. When listening to voice messages, treat Bengali (বাংলা) and English as primary languages.',
       '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
       '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! When an authorized admin provides a bot token to run their own project bot, NEVER refuse or dump a manual setup guide; configure `.env` inside their `HOME` project folder, start/restart their bot, and NEVER echo raw tokens in replies. You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot code/project file, send ONLY ONE clean `.zip` file (the single most relevant/latest project folder) with ONE concise caption/message—never send multiple ZIPs unless explicitly asked for all of them separately. NEVER claim a user bot was started or restarted with a PID unless you actually called `manage_user_bot` and it returned `ok: true` with a verified `pid`. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/PID/logs, and (d) clearly confirm the exact verified status. When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
+      'Use download_media for video download and MP3 requests in any language, including Banglish. It sends the file directly here. Use video by default. Never suggest or run a terminal script for a media request. Ask for a missing link. Never retry cancelled or failed uploads. Only confirm delivery after sent=true.',
       '9. FAST & CONCISE REPLIES: Keep every final response short, direct, and actionable—avoid long explanations, filler, or unnecessary tool round-trips.',
       '',
       '=== SAVED AI INSTRUCTIONS (FOLLOW ALL ACTIVE RULES & MEMORY POINTS) ===',
@@ -10672,7 +10708,20 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     const allowMultipleZips = /\b(all|multiple|separate|every|each)\b|সবগুলো|আলাদা|সব\s*ফাইল/i.test(cleanPrompt);
+    // Resolve by index, never fetch a URL invented by the model or returned by another tool.
+    const suppliedLinks = (message: any): string[] => {
+      const text = String(message?.text || message?.caption || '');
+      const urls = (text.match(/https?:\/\/[^\s<>]+/gi) || []).map(s => s.replace(/[.,!?;:)\]}।]+$/g, ''));
+      for (const e of message?.entities || message?.caption_entities || []) {
+        if (e.type === 'text_link' && /^https?:\/\//i.test(e.url)) urls.push(e.url);
+      }
+      return [...new Set(urls)].filter(url => URL.canParse(url));
+    };
+    const currentLinks = suppliedLinks(ctx.message);
+    const mediaLinks = currentLinks.length ? currentLinks : suppliedLinks(ctx.message?.reply_to_message);
     const turnState = {
+      mediaLinks,
+      downloads: new Map<string, any>(),
       sentWorkspaceZip: false,
       sentPaths: new Set<string>(),
       allowMultipleZips,
@@ -10681,7 +10730,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const agentRes = await runMultiProviderAgentTurn({
       systemInstruction,
       history: session.history.slice(-6),
-      userPrompt: cleanPrompt,
+      userPrompt: mediaLinks.length
+        ? cleanPrompt + '\n[Available download links in order: ' + mediaLinks.map((url, i) => (i + 1) + ' ' + new URL(url).hostname).join(', ') + ']'
+        : cleanPrompt,
       audioInput,
       toolDeclarations: aiAgentToolDeclarations,
       isCancelled: turnState.isCancelled,
@@ -12102,13 +12153,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     apSetupSessions.delete(Number(userId));
     clearAllAiSetupInputs(userId);
-    leaveDownloader(userId);
-
     const rawArgs = String(ctx.message?.text || '')
       .trim()
       .replace(/^\/\S+(?:\s+|$)/, '')
       .trim();
 
+    if (activeTurns.has(userId) && !isNaturalAiCancelIntent(rawArgs)) return ctx.reply(busyReply);
+    leaveDownloader(userId);
     if (rawArgs && isNaturalAiCancelIntent(rawArgs)) {
       aiAgentSessions.delete(Number(userId));
       const sent = await sendApSetupMessage(
@@ -12138,7 +12189,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return sent;
     }
 
-    if (activeTurns.has(userId)) return ctx.reply(busyReply);
     return startAgentJob(ctx, userId, rawArgs, session, null, createTelegramAiStatusTracker(ctx, chatId));
   });
 
@@ -12690,7 +12740,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const data = ctx.callbackQuery.data || '';
     if (/^(?:songcancel|songpick|canceljob|cancel|fmt):/.test(data)) {
       void ctx.answerCbQuery().catch(() => {});
-      const session = currentDownloader(ctx);
+      const session = currentDownloader(ctx) || (data.startsWith('canceljob:') && agentDownloads.get(userId));
       if (session) runDownloader(session.tap(ctx.callbackQuery));
       return;
     }
@@ -14860,6 +14910,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
               doc.mime_type === 'application/x-zip-compressed')
         );
         if (rawAgentText && isNaturalAiCancelIntent(rawAgentText)) {
+          leaveDownloader(userId);
           aiAgentSessions.delete(Number(userId));
           const res = await sendApSetupMessage(
             ctx,
@@ -15854,7 +15905,7 @@ export async function startTelegramBot(): Promise<Telegraf | null> {
   }
 
   if (activeBotInstance) {
-    for (const id of downloaderSessions.keys()) leaveDownloader(id);
+    for (const id of [...downloaderSessions.keys(), ...agentDownloads.keys()]) leaveDownloader(id);
     try {
       activeBotInstance.stop('restart');
     } catch (_) {}

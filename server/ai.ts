@@ -73,6 +73,7 @@ export function formatAiActivityLabel(phase: AiActivityPhase): string {
 
 export function describeAiToolAction(toolName?: string): string {
   switch (String(toolName || '').trim()) {
+    case 'download_media': return 'Downloading media';
     case 'get_bot_status': return 'Checking bot status';
     case 'list_users': return 'Listing users';
     case 'get_user_details': return 'Reading user details';
