@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const dir = mkdtempSync(join(tmpdir(), 'agent-test-'));
+process.env.HOME = dir;
 process.env.DB_PATH = join(dir, 'test.db');
 process.env.AI_INBOX_CONFIG_PATH = join(dir, 'ai.json');
 process.env.AP_CONFIG_PATH = join(dir, 'ap.json');
@@ -247,4 +248,57 @@ test('AI waits for one owner answer, resumes the tool chain and cancels stale qu
   await send('Audio only');
   await settle();
   assert.equal(JSON.parse(requests[4].messages.at(-1).content).answer, 'Audio only');
+});
+
+test('ZIP during an active turn is extracted once and resumes the request', async t => {
+  const { Telegraf, Telegram } = await import('telegraf');
+  const { configureBotHandlers } = await import('../server/bot.ts');
+  const { execFileSync } = await import('node:child_process');
+  const { readFileSync } = await import('node:fs');
+  const zip = execFileSync('python3', ['-c', 'import sys,zipfile; z=zipfile.ZipFile(sys.stdout.buffer,"w"); z.writestr("nested/bot.py","print(1)"); z.close()']);
+  const bot = new Telegraf<any>('fake');
+  bot.botInfo = {id:42, username:'testbot', first_name:'test', is_bot:true} as any;
+  configureBotHandlers(bot);
+  const gate = signal(), started = signal(), processed = signal(), asked = signal(), resumed = signal();
+  const messages: string[] = [];
+  let calls = 0, downloads = 0, n = 1;
+  const send = (body: any) => bot.handleUpdate({update_id: ++n, message: {
+    message_id:n,date:1,chat:{id:111,type:'private'},from:{id:111,is_bot:false,first_name:'Admin'}, ...body
+  }} as any);
+  t.mock.method(Telegram.prototype, 'getFileLink', async () => new URL('https://example.test/upload.zip'));
+  t.mock.method(Telegram.prototype, 'callApi', async (_method:string, data:any) => {
+    if (data.text) messages.push(data.text.normalize('NFKC'));
+    if (data.text === 'Upload ZIP?') asked.resolve();
+    return {message_id:++n};
+  });
+  t.mock.method(globalThis, 'fetch', async (url:string, init:any) => {
+    if (url === 'https://example.test/upload.zip') {downloads++; return new Response(zip);}
+    if (++calls === 1) {started.resolve(); await gate.promise; return reply();}
+    if (calls === 3) return reply('ask_inline_question', {question:'Upload ZIP?', options:['Upload ZIP','Skip']});
+    if (init.body.includes('~/users/111/Project') && init.body.includes('nested')) processed.resolve();
+    if (calls === 4 && init.body.includes('review my new project') && init.body.includes('~/users/111/Second')) resumed.resolve();
+    return reply();
+  });
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<never>((_,reject) => { timer = setTimeout(() => reject(Error(messages.join('\n'))),5000); });
+  t.after(() => clearTimeout(timer));
+  await send({text:'/ai run my bot', entities:[{type:'bot_command',offset:0,length:3}]});
+  await Promise.race([started.promise,timeout]);
+  const doc = {document:{file_name:'Project.zip',file_id:'a',file_unique_id:'same',file_size:zip.length}};
+  await send(doc);
+  await send(doc);
+  assert.equal(downloads,0);
+  gate.resolve();
+  await Promise.race([processed.promise,timeout]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(downloads,1);
+  assert.equal(readFileSync(join(dir,'bot-terminal-home/users/111/Project/nested/bot.py'),'utf8'),'print(1)');
+  assert.ok(messages.some(x=>x.includes('ZIP খুলেছি')));
+  await send({text:'review my new project'});
+  await Promise.race([asked.promise,timeout]);
+  await new Promise(resolve => setImmediate(resolve));
+  await send({document:{...doc.document,file_id:'b',file_unique_id:'other',file_name:'Second.zip'}});
+  await Promise.race([resumed.promise,timeout]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(downloads,2);
 });

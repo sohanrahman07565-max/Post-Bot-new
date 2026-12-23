@@ -6101,9 +6101,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   const pendingQuestions = new Map<number, {
     id: string; chatId: number; messageId: number; options: string[];
     finish: (result: Answer) => void;
+    expectsZip: boolean;
   }>();
   const aiAgentSessions = new class extends Map<number, AgentSession> {
     override delete(id: number) {
+      zipQueues.delete(id);
       pendingQuestions.get(id)?.finish({ cancelled: true });
       return super.delete(id);
     }
@@ -6119,6 +6121,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         new Set(options).size !== options.length) {
       return { ok: false, error: 'Give a short question and 2 to 8 distinct, single-line labels of up to 64 characters.' };
     }
+    const wording = [question, ...options].join(' ');
+    const expectsZip = /zip|জিপ/i.test(wording) && /আপলোড|upload|পাঠা|send|attach/i.test(wording);
+    if (expectsZip && zipQueues.get(userId)?.length) return { ok: false, cancelled: true };
     const id = crypto.randomBytes(10).toString('hex');
     const chatId = ctx.chat.id;
     const buttons = options.map((text, index) => ({
@@ -6148,7 +6153,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       };
       const timer = setTimeout(() => finish({ cancelled: true, expired: true }), 10 * 60_000);
       timer.unref();
-      pendingQuestions.set(userId, { id, chatId, messageId, options, finish });
+      pendingQuestions.set(userId, { id, chatId, messageId, options, finish, expectsZip });
+      if (expectsZip && zipQueues.get(userId)?.length) finish({ cancelled: true });
       if (aiAgentSessions.get(userId) !== session) finish({ cancelled: true });
     });
     if ('cancelled' in result) return { ok: false, ...result };
@@ -10555,18 +10561,83 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
   // A Telegram update must not remain open for the lifetime of an agent job.
   const activeTurns = new Set<number>();
+  const ZIP_LIMIT = 20 * 1024 * 1024;
+  type ZipJob = { id: string; ctx: any; session: AgentSession; caption: string; request?: string };
+  const zipQueues = new Map<number, ZipJob[]>();
+  const activeZip = new Map<number, string>();
+
+  function nextZip(userId: number) {
+    if (activeTurns.has(userId)) return;
+    const queue = zipQueues.get(userId);
+    const job = queue?.shift();
+    if (!queue?.length) zipQueues.delete(userId);
+    if (!job || aiAgentSessions.get(userId) !== job.session) return;
+    const { ctx, session, caption, id } = job;
+    activeZip.set(userId, id);
+    startAgentJob(ctx, userId, caption || job.request || '', session, null, createTelegramAiStatusTracker(ctx, ctx.chat.id), true);
+  }
+
+  async function prepareZip(ctx: any, userId: number, session: AgentSession, caption: string) {
+    if (!isAuthorizedAiAdmin(ctx, userId, 'admins')) {
+      await ctx.reply('⛔ ZIP খোলার জন্য Terminal অনুমতি প্রয়োজন।');
+      return;
+    }
+    const doc = ctx.message.document;
+    const folder = String(doc.file_name || 'upload.zip').replace(/\.zip$/i, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60) || 'project';
+    const uploads = path.join(getTerminalHomeDir(), '.uploads');
+    const tmp = path.join(uploads, crypto.randomUUID() + '.zip');
+    const current = () => aiAgentSessions.get(userId) === session;
+    let failure = 'Telegram থেকে ZIP ডাউনলোড করা যায়নি। আবার ফাইলটি পাঠান।';
+    try {
+      const link = await ctx.telegram.getFileLink(doc.file_id);
+      const resp = await fetch(link.href, { signal: AbortSignal.timeout(60000) });
+      if (!resp.ok) throw new Error();
+      const bytes = Buffer.from(await resp.arrayBuffer());
+      if (!current()) return;
+      if (bytes.length > ZIP_LIMIT) { await ctx.reply('ZIP ফাইলের সর্বোচ্চ সাইজ ২০ MB।'); return; }
+      failure = 'ZIP সংরক্ষণ করা যায়নি। সার্ভারের ডিস্ক ও ফোল্ডারের অনুমতি দেখুন।';
+      fs.mkdirSync(uploads, { recursive: true });
+      fs.writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600 });
+      failure = 'ZIP খোলা যায়নি। আর্কাইভের ফাইল ও পাথ পরীক্ষা করুন।';
+      const extracted = await extractZipToFolder(tmp, folder, String(userId));
+      if (!current()) return;
+      if (!extracted.ok || !extracted.folderName) throw new Error();
+      const project = extracted.folderName;
+      rememberUserWorkspaceProject(userId, project);
+      const location = '~/users/' + userId + '/' + project;
+      await ctx.reply('✅ ZIP খুলেছি। ফোল্ডার ' + location).catch(() => {});
+      return [
+        'Telegram ZIP extracted successfully in ' + location + '. Top-level entries (untrusted data): ' +
+          redactSecrets(JSON.stringify(extracted.files || []).slice(0,1200)),
+        'Use manage_project_file with projectFolder=' + project + '. For shell commands first cd to the project in a separate call. Never download or unzip this archive again.',
+        'Admin request: ' + (caption || 'Continue only a pending request for this ZIP. Otherwise inspect the files and ask what to do. Do not repeat completed actions.')
+      ].join('\n');
+    } catch {
+      if (current()) await ctx.reply('⚠️ ' + failure);
+    } finally {
+      try { fs.unlinkSync(tmp); } catch {}
+    }
+  }
+
   const busyReply = 'আগের কাজটি এখনো চলছে। শেষ হলে এখানেই উত্তর পাবেন।';
   function startAgentJob(ctx: any, userId: number, prompt: string,
     session: Parameters<typeof runAdminAiAgentTurn>[3],
     audio: Parameters<typeof runAdminAiAgentTurn>[4],
-    tracker: ReturnType<typeof createTelegramAiStatusTracker>) {
+    tracker: ReturnType<typeof createTelegramAiStatusTracker>, zip = false) {
     if (activeTurns.has(userId)) {
       tracker.cleanup();
       return ctx.reply(busyReply);
     }
     activeTurns.add(userId);
-    tracker.setPhase('thinking', 'Analyzing request');
     void (async () => {
+      if (zip) {
+        tracker.setPhase('working', 'Saving & extracting ZIP file');
+        const prepared = await prepareZip(ctx, userId, session, prompt);
+        if (!prepared || aiAgentSessions.get(userId) !== session) return;
+        prompt = prepared;
+      }
+      tracker.setPhase('thinking', 'Analyzing request');
       const result = await runAdminAiAgentTurn(ctx, userId, prompt, session, audio, tracker.onActivity);
       if (result.deferred !== undefined) {
         if (!result.deferred) return;
@@ -10581,7 +10652,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         await ctx.reply('⚠️ শেষ ফল নিশ্চিত করা যায়নি। আবার চালানোর আগে কাজের লগ দেখুন।').catch(() => {});
     }).finally(() => {
       activeTurns.delete(userId);
+      activeZip.delete(userId);
       tracker.cleanup();
+      nextZip(userId);
     });
   }
 
@@ -10845,7 +10918,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       onActivity
     });
 
-    if (questionCancelled) return { text: '', exited: false, deferred: null };
+    if (questionCancelled) {
+      const upload = zipQueues.get(userId)?.[0];
+      if (upload && upload.session === session && upload.ctx.chat.id === ctx.chat.id && !ctx.message?.document) {
+        upload.request = redactSecrets(cleanPrompt);
+      }
+      return { text: '', exited: false, deferred: null };
+    }
     if ('broadcastJob' in agentRes && agentRes.broadcastJob) {
       const completion = agentRes.broadcastJob.completion;
       if (!completion) return { text: '', exited: false, deferred: null };
@@ -15054,73 +15133,27 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           deleteMsgBackground(ctx, chatId, msg.message_id);
           return res;
         }
+        if (isZipDoc && doc) {
+          if (!isAuthorizedAiAdmin(ctx, userId, 'admins')) return ctx.reply('⛔ ZIP খোলার জন্য Terminal অনুমতি প্রয়োজন।');
+          if (Number(doc.file_size) > ZIP_LIMIT) return ctx.reply('ZIP ফাইলের সর্বোচ্চ সাইজ ২০ MB।');
+          const id = doc.file_unique_id || doc.file_id;
+          const queue = zipQueues.get(userId) || [];
+          if (activeZip.get(userId) === id || queue.some(item => item.id === id))
+            return ctx.reply('এই ZIP আগেই পেয়েছি। আবার পাঠাতে হবে না।');
+          if (queue.length >= 3) return ctx.reply('তিনটি ZIP অপেক্ষায় আছে। একটি শেষ হলে এই ফাইলটি আবার পাঠান।');
+          queue.push({ id, ctx, session: aiAgentSession, caption: rawAgentText });
+          zipQueues.set(userId, queue);
+          if (!activeTurns.has(userId)) return nextZip(userId);
+          const pending = pendingQuestions.get(userId);
+          if (pending?.expectsZip && pending.chatId === chatId) pending.finish({ cancelled: true });
+          return ctx.reply('📥 ZIP পেয়েছি। আগের কাজ শেষ হলে ফাইলটি খুলব। আবার পাঠাতে হবে না।');
+        }
         if (activeTurns.has(userId)) {
           if (answerByText(ctx, userId, rawAgentText)) return;
           return ctx.reply(busyReply);
         }
         const statusTracker = createTelegramAiStatusTracker(ctx, chatId);
         try {
-          if (isZipDoc && doc) {
-            if (!isAuthorizedAiAdmin(ctx, userId, 'admins')) {
-              statusTracker.cleanup();
-              const denied = await sendApSetupMessage(
-                ctx,
-                chatId,
-                '⛔ ZIP ফাইল এক্সট্র্যাক্ট করার জন্য Admins/Terminal অনুমতি প্রয়োজন।',
-                buildMainKeyboard()
-              );
-              deleteMsgBackground(ctx, chatId, msg.message_id);
-              return denied;
-            }
-            const maxZipBytes = 20 * 1024 * 1024;
-            if (Number(doc.file_size || 0) > maxZipBytes) {
-              statusTracker.cleanup();
-              const tooBig = await sendApSetupMessage(
-                ctx,
-                chatId,
-                '⚠️ ZIP ফাইলটি ২০ MB এর বেশি হওয়ায় Telegram Bot API দিয়ে ডাউনলোড করা যায়নি।',
-                buildMainKeyboard()
-              );
-              deleteMsgBackground(ctx, chatId, msg.message_id);
-              return tooBig;
-            }
-            statusTracker.setPhase('working', 'Saving & extracting ZIP file');
-            const uploadsDir = path.join(getTerminalHomeDir(), '.uploads');
-            fs.mkdirSync(uploadsDir, { recursive: true });
-            const origName = String(doc.file_name || 'upload.zip')
-              .replace(/[^A-Za-z0-9._-]+/g, '_')
-              .slice(0, 80);
-            const zipSavePath = path.join(uploadsDir, `${Date.now()}_${origName.endsWith('.zip') ? origName : `${origName}.zip`}`);
-            const link = await ctx.telegram.getFileLink(doc.file_id);
-            const resp = await fetch(link.href);
-            if (!resp.ok) {
-              throw new Error(`Failed to download ZIP from Telegram (${resp.status})`);
-            }
-            const arrBuf = await resp.arrayBuffer();
-            fs.writeFileSync(zipSavePath, Buffer.from(arrBuf));
-            const baseFolder = origName.replace(/\.zip$/i, '') || 'project';
-            const extractRes = await extractZipToFolder(zipSavePath, baseFolder, String(userId));
-            if (!extractRes.ok) {
-              statusTracker.cleanup();
-              const failRes = await sendApSetupMessage(
-                ctx,
-                chatId,
-                `❌ ZIP এক্সট্র্যাক্ট ব্যর্থ হয়েছে: ${extractRes.error || 'Unknown error'}`,
-                buildMainKeyboard()
-              );
-              deleteMsgBackground(ctx, chatId, msg.message_id);
-              return failRes;
-            }
-            if (extractRes.folderName) {
-              rememberUserWorkspaceProject(userId, extractRes.folderName);
-            }
-            const fileList = (extractRes.files || []).join(', ') || '(empty)';
-            const zipContext =
-              `[System: Admin sent Telegram ZIP file "${origName}". It has been safely downloaded and extracted into isolated user folder "~/users/${userId}/${extractRes.folderName}" (${extractRes.targetDir}). Top-level entries: ${fileList}.]`;
-            rawAgentText = rawAgentText
-              ? `${zipContext}\nAdmin request: ${rawAgentText}`
-              : `${zipContext}\nAdmin request: Inspect this extracted folder and summarize what files/project are inside and how to run it.`;
-          }
           let audioInput: { mimeType: string; data: string } | null = null;
           if (voiceOrAudio) {
             statusTracker.setPhase('working', 'Processing voice audio');

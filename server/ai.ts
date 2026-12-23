@@ -3323,6 +3323,20 @@ export async function runMultiProviderAgentTurn(params: {
     const bn = hasBengaliScript(cleanPrompt) || !cleanPrompt;
     const lines = toolOutcomeLog.slice(-5).map(({ tool, result }) => {
       const icon = result?.stillRunning || result?.uncertain || result?.timedOut ? '⏳' : result?.ok === true ? '✅' : result?.ok === false ? '❌' : '•';
+      if (tool === 'run_terminal_command' && result?.ok === false) {
+        // Never relay raw commands, stderr, or project secrets into Telegram.
+        const detail = [result.stderr, result.output, result.error].join(' ');
+        const cause = /no such file|not a directory|cannot find module/i.test(detail)
+          ? (bn ? 'ফাইল বা ফোল্ডার পাওয়া যায়নি' : 'File or folder missing')
+          : /permission denied|access denied/i.test(detail)
+          ? (bn ? 'অনুমতি নেই' : 'Permission denied')
+          : /docker|sandbox/i.test(detail)
+          ? (bn ? 'Docker চালু করা যায়নি' : 'Docker could not start')
+          : /command not found/i.test(detail)
+          ? (bn ? 'কমান্ডটি ইনস্টল নেই' : 'Command not installed')
+          : (bn ? 'টার্মিনাল কমান্ড ব্যর্থ হয়েছে' : 'Terminal command failed');
+        return icon + ' ' + cause + (Number.isInteger(result.exitCode) ? ' (exit ' + result.exitCode + ')' : '');
+      }
       return icon + ' ' + tool;
     });
     const reason = stopped
