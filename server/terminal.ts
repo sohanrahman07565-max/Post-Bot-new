@@ -1968,6 +1968,9 @@ function resolveIsolatedProjectDir(opts: {
     }
     if (!safePath(base, resolved)) return {ok:false,error:'Invalid project path'};
     dir = resolved;
+    if (!fs.statSync(dir, {throwIfNoEntry:false})?.isDirectory()) {
+      return {ok:false, error:'Project directory does not exist. List the workspace to find the actual path.'};
+    }
     if (opts.targetUserId && opts.projectFolder && String(opts.projectFolder).trim() && fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
       const rel = path.relative(base, resolved).replace(/\\/g, '/');
       if (rel && !rel.startsWith('..')) {
@@ -1984,92 +1987,112 @@ function resolveIsolatedProjectDir(opts: {
   return { ok: true, dir, relPath: path.relative(home, dir) || '.' };
 }
 
+// Only infer a repository alias for inspection. Edits require a resolved path.
+function inspectFolder(owner: string, requested: string) {
+  const base = getUserWorkspaceDir(owner);
+  const prefix = '~/users/' + owner + '/';
+  const name = requested.startsWith(prefix) ? requested.slice(prefix.length) : requested;
+  if (!/^[a-z0-9_.-]+$/i.test(name) || name === '.' || name === '..') return requested;
+  const exact = path.join(base, name);
+  const normalize = (value: string) => value.toLowerCase().replace(/-(main|master)$/, '');
+  if (safePath(base,exact) && fs.statSync(exact,{throwIfNoEntry:false})?.isDirectory() &&
+      fs.readdirSync(exact).length) return path.relative(base,projectRoot(exact));
+  const matches = fs.readdirSync(base,{withFileTypes:true}).filter(e =>
+    e.isDirectory() && !e.name.startsWith('.') && normalize(e.name) === normalize(name) &&
+    fs.readdirSync(path.join(base,e.name)).length);
+  return matches.length === 1 ? path.relative(base,projectRoot(path.join(base,matches[0].name))) : requested;
+}
+
 export function manageIsolatedProjectFile(opts: {
-  action: 'list' | 'read' | 'write';
+  action: 'list' | 'read' | 'write' | 'patch';
   targetUserId?: string | number;
   projectFolder?: string;
   filePath?: string;
   content?: string;
+  oldText?: string;
+  offset?: number;
+  search?: string;
   actor: { id: string; name: string };
-}): { ok: boolean; error?: string; base?: string; files?: string[]; path?: string; content?: string; bytes?: number } {
-  const checkDir = resolveIsolatedProjectDir({
-    targetUserId: opts.targetUserId,
-    projectFolder: opts.projectFolder
-  });
+}) {
+  const owner = sanitizeSegment(opts.targetUserId || opts.actor.id,'shared');
+  const base = getUserWorkspaceDir(owner);
+  const requested = opts.projectFolder?.trim() || '';
+  const editing = opts.action === 'patch' || opts.action === 'write';
+  const folder = editing ? requested : inspectFolder(owner,requested);
+  const checkDir = resolveIsolatedProjectDir({targetUserId:owner, projectFolder:folder});
   if (!checkDir.ok || !checkDir.dir) {
-    return { ok: false, error: checkDir.error || 'Invalid workspace directory' };
+    const projects = fs.readdirSync(base,{withFileTypes:true})
+      .filter(e => e.isDirectory() && !e.name.startsWith('.')).map(e => e.name).slice(0,20);
+    return {ok:false, error:checkDir.error, projects, selected:getRememberedUserWorkspaceProject(owner)};
   }
   const baseDir = checkDir.dir;
+  const projectFolder = path.relative(base,baseDir) || '.';
+  const offset = Number.isSafeInteger(opts.offset) && opts.offset! > 0 ? opts.offset! : 0;
   if (opts.action === 'list') {
-    if (!fs.existsSync(baseDir)) {
-      return { ok: true, base: `~/${checkDir.relPath}`, files: [] };
-    }
-    const collected: string[] = [];
-    const walk = (cur: string, depth: number) => {
-      if (depth > 3 || collected.length >= 120) return;
-      let entries: fs.Dirent[] = [];
-      try {
-        entries = fs.readdirSync(cur, { withFileTypes: true });
-      } catch {
-        return;
-      }
+    const files: string[] = [];
+    const dirs = [baseDir];
+    const skip = new Set(['node_modules','.git','__pycache__','.uploads','.npm','.cache','.venv','.python','.node_video_bot_deps']);
+    let seen = 0;
+    let truncated = false;
+    // Visit source files before descending into subfolders or package caches.
+    for (const dir of dirs) {
+      const entries = fs.readdirSync(dir, {withFileTypes:true});
       for (const ent of entries) {
-        if (ent.name === 'node_modules' || ent.name === '.git' || ent.name === '__pycache__' || ent.name === '.uploads') {
-          continue;
-        }
-        const full = path.join(cur, ent.name);
-        const rel = path.relative(baseDir, full);
-        if (ent.isDirectory()) {
-          collected.push(`${rel}/`);
-          walk(full, depth + 1);
-        } else {
-          collected.push(rel);
-        }
-        if (collected.length >= 120) break;
+        if (skip.has(ent.name) || ent.isSymbolicLink()) continue;
+        const full = path.join(dir,ent.name);
+        if (ent.isDirectory()) dirs.push(full);
+        if (seen++ < offset) continue;
+        if (files.length >= 20) { truncated = true; break; }
+        files.push(path.relative(baseDir,full) + (ent.isDirectory() ? '/' : ''));
       }
-    };
-    walk(baseDir, 0);
-    return { ok: true, base: `~/${checkDir.relPath}`, files: collected };
+      if (truncated) break;
+    }
+    return {ok:true,projectFolder,base:'~/' + checkDir.relPath,files,empty:seen===0,
+      nextOffset:truncated ? seen-1 : null};
   }
-
-  const rawFile = String(opts.filePath || '').trim();
-  if (!rawFile) {
-    return { ok: false, error: 'filePath is required for read/write.' };
+  const file = String(opts.filePath || '').trim();
+  if (!file) return {ok:false,error:'filePath is required.'};
+  const prefix = '~/' + checkDir.relPath + '/';
+  const relative = file.startsWith(prefix) ? file.slice(prefix.length) : file.replace(/^\/project\//,'');
+  const target = path.resolve(baseDir,relative);
+  if (!safePath(TERM_HOME,target) || !target.startsWith(baseDir+path.sep) || isCoreBotPath(target) ||
+      relative.startsWith('~/') || /(^|\/)\.env(?:\.|$)/.test(target)) {
+    return {ok:false,error:'Use a project-relative source path. Secret files and outside paths are protected.'};
   }
-  const target = path.resolve(baseDir, rawFile);
-  if (!safePath(TERM_HOME, target) || (target !== baseDir && !target.startsWith(baseDir + path.sep))) {
-    return { ok: false, error: 'Access denied: file path must stay inside the isolated project folder.' };
-  }
-  if (isCoreBotPath(target)) {
-    return { ok: false, error: 'Protected: main bot core source files cannot be edited.' };
-  }
-
-  const displayRel = path.relative(getTerminalHomeDir(), target);
+  const displayRel = path.relative(TERM_HOME,target);
+  const stat = fs.statSync(target,{throwIfNoEntry:false});
+  if (stat && !stat.isFile()) return {ok:false,error:'Expected a regular file.'};
+  if (stat && stat.size > 4*1024*1024) return {ok:false,error:'Source exceeds 4 MiB. Use a scoped terminal command.'};
+  if (!stat && opts.action !== 'write') return {ok:false,error:'File not found: ~/'+displayRel,projectFolder};
+  const original = stat ? fs.readFileSync(target,'utf8') : '';
+  if (original.includes('\0') || original.includes('\uFFFD')) return {ok:false,error:'Expected a UTF-8 source file.'};
   if (opts.action === 'read') {
-    if (!fs.existsSync(target)) {
-      return { ok: false, error: `File not found: ~/${displayRel}` };
-    }
-    const stat = fs.statSync(target);
-    if (stat.isDirectory()) {
-      return { ok: false, error: `~/${displayRel} is a directory.` };
-    }
-    if (stat.size > 512 * 1024) {
-      return { ok: false, error: 'File exceeds 512KB limit.' };
-    }
-    return {
-      ok: true,
-      path: `~/${displayRel}`,
-      content: redactSecrets(fs.readFileSync(target, 'utf8'))
-    };
+    const source = redactSecrets(original);
+    const match = opts.search ? source.indexOf(opts.search,offset) : offset;
+    if (match < 0) return {ok:false,error:'Text not found in file',projectFolder,bytes:stat!.size};
+    const start = opts.search ? Math.max(0,match-180) : offset;
+    const content = source.slice(start,start+1100);
+    const end = start+content.length;
+    return {ok:true,projectFolder,path:'~/'+displayRel,bytes:stat!.size,empty:stat!.size===0,
+      offset:start, nextOffset:end<source.length ? end : null,content};
   }
-
-  const nextContent = typeof opts.content === 'string' ? opts.content : '';
-  const bytes = Buffer.byteLength(nextContent, 'utf8');
-  if (bytes > 512 * 1024) {
-    return { ok: false, error: 'File content exceeds 512KB limit.' };
+  if (typeof opts.content !== 'string' || /\[REDACTED(?:_BOT_TOKEN)?\]/.test(opts.content))
+    return {ok:false,error:'Provide literal replacement content without redaction markers.'};
+  let nextContent = opts.content;
+  if (opts.action === 'patch') {
+    const old = opts.oldText;
+    if (!old || !original.includes(old) || original.indexOf(old) !== original.lastIndexOf(old))
+      return {ok:false,error:'oldText must match exactly once. Read fresh surrounding lines before patching.'};
+    nextContent = original.replace(old,()=>opts.content!);
+  } else if (stat && original.length) {
+    return {ok:false,error:'Existing source file. Use patch with unique oldText to preserve the rest.'};
   }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, nextContent, 'utf8');
+  const bytes = Buffer.byteLength(nextContent,'utf8');
+  if (bytes > 4*1024*1024) return {ok:false,error:'File would exceed 4 MiB.'};
+  fs.mkdirSync(path.dirname(target),{recursive:true});
+  const tmp = target+'.'+crypto.randomUUID()+'.tmp';
+  fs.writeFileSync(tmp,nextContent,{flag:'wx',mode:stat ? stat.mode & 0o777 : 0o600});
+  try { fs.renameSync(tmp,target); } finally { fs.rmSync(tmp,{force:true}); }
   logActivityEvent({
     actorRole: 'ai',
     actorId: opts.actor.id,
@@ -2079,7 +2102,7 @@ export function manageIsolatedProjectFile(opts: {
     targetId: `~/${displayRel}`,
     details: `AI updated isolated project file (${bytes} bytes)`
   });
-  return { ok: true, path: `~/${displayRel}`, bytes };
+  return { ok: true, projectFolder, path: `~/${displayRel}`, bytes };
 }
 
 interface ManagedBotProcess {

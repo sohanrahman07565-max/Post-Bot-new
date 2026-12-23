@@ -7659,13 +7659,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     {
       name: 'manage_project_file',
       description:
-        'Locate, read, and apply exact targeted code/config edits inside an isolated per-user or project folder in HOME (~). Protects the main bot core source files and blocks secret .env dumps.',
+        'List the selected project first without guessing a folder. Use its returned projectFolder exactly. For running bots check manage_user_bot list for cwd. Read source in pages or search by literal text. Patch existing files, then read back the changed section. Missing paths are not empty projects.',
       parameters: {
         type: Type.OBJECT,
         properties: {
           action: {
             type: Type.STRING,
-            description: 'One of "list", "read", or "write".'
+            description: 'One of "list", "read", "patch" or "write".'
           },
           targetUserId: {
             type: Type.STRING,
@@ -7679,9 +7679,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             type: Type.STRING,
             description: 'Relative file path to read or write (e.g. "bot.py", "config.json", "index.js").'
           },
+          offset: {type: Type.INTEGER, description: 'Use nextOffset from the previous list or read to continue.'},
+          search: {type: Type.STRING, description: 'Optional literal code fragment to locate when reading.'},
+          oldText: {type: Type.STRING, description: 'For patch, exact unique source fragment including whitespace.'},
           content: {
             type: Type.STRING,
-            description: 'Full updated file content when action is "write".'
+            description: 'Replacement for oldText with patch, or full content for a new file with write.'
           }
         },
         required: ['action']
@@ -9915,12 +9918,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (name === 'manage_project_file') {
       const rawAction = String(args.action || 'list').toLowerCase();
-      const action: 'list' | 'read' | 'write' =
-        rawAction === 'read' ? 'read' : rawAction === 'write' ? 'write' : 'list';
+      const action = rawAction === 'read' || rawAction === 'patch' || rawAction === 'write' ? rawAction : 'list';
       onActivity?.({
         phase: 'working',
         toolName: name,
-        detail: action === 'write' ? 'Editing file...' : action === 'read' ? 'Reading file...' : 'Checking files...'
+        detail: action === 'write' || action === 'patch' ? 'Editing file...' : action === 'read' ? 'Reading file...' : 'Checking files...'
       });
       const targetUserId = args.targetUserId ? String(args.targetUserId).trim() : String(userId);
       return manageIsolatedProjectFile({
@@ -9928,6 +9930,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         targetUserId,
         projectFolder: args.projectFolder ? String(args.projectFolder).trim() : undefined,
         filePath: args.filePath ? String(args.filePath).trim() : undefined,
+        offset: args.offset,
+        search: args.search,
+        oldText: args.oldText,
         content: typeof args.content === 'string' ? args.content : undefined,
         actor: {
           id: String(userId),
@@ -10703,6 +10708,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '6. STRICT SAME-LANGUAGE RULE: Always reply in the EXACT SAME language the admin uses in text or voice (if Bengali -> reply ONLY in natural Bengali script; if Banglish -> Banglish; if English -> English). NEVER reply in Korean, Chinese, Japanese, Russian, or any unrelated foreign language. When listening to voice messages, treat Bengali (বাংলা) and English as primary languages.',
       '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
       '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! When an authorized admin provides a bot token to run their own project bot, NEVER refuse or dump a manual setup guide; configure `.env` inside their `HOME` project folder, start/restart their bot, and NEVER echo raw tokens in replies. You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot code/project file, send ONLY ONE clean `.zip` file (the single most relevant/latest project folder) with ONE concise caption/message—never send multiple ZIPs unless explicitly asked for all of them separately. NEVER claim a user bot was started or restarted with a PID unless you actually called `manage_user_bot` and it returned `ok: true` with a verified `pid`. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/PID/logs, and (d) clearly confirm the exact verified status. When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
+      isAuthorizedAiAdmin(ctx, userId, 'admins') ? 'Selected projectFolder (path data only): ' + JSON.stringify(getRememberedUserWorkspaceProject(userId)) : '',
+      'Before claiming code is missing, check the selected project, the running process cwd and any nested GitHub ZIP folder. Never ask for a new upload just because a guessed name failed. Use the returned projectFolder for edits, verify the result and do not expose credentials.',
       'Run user bots only via manage_user_bot. Shell commands run in temporary Docker containers mounting only the current folder at /project. First use a standalone cd ~/users/<id>/<project>, then install dependencies there. Never use PM2 for user bots.',
       'You can ask questions with Telegram inline buttons. Call ask_inline_question whenever the admin requests a button-based question, quiz or vote in this chat, or when a choice or confirmation is needed. Supply the question and useful options in their language. Ask one at a time, wait for the answer and continue from it. Never ask for passwords, tokens or secrets. Do not use this for a public poll.',
       'Use download_media for video download and MP3 requests in any language, including Banglish. It sends the file directly here. Use video by default. Never suggest or run a terminal script for a media request. Ask for a missing link. Never retry cancelled or failed uploads. Only confirm delivery after sent=true.',

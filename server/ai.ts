@@ -1149,7 +1149,8 @@ function coerceToolValueBySchema(val: unknown, schema?: any, propKey?: string): 
     const props = resolvedProps || {};
     for (const [k, rawPropVal] of Object.entries(obj)) {
       const propSchema = props[k];
-      const coerced = coerceToolValueBySchema(rawPropVal, propSchema, k);
+      const coerced = ['content','oldText','search'].includes(k) && typeof rawPropVal === 'string' && props.oldText
+        ? rawPropVal : coerceToolValueBySchema(rawPropVal, propSchema, k);
       if (coerced !== undefined) {
         out[k] = coerced;
       }
@@ -2679,7 +2680,8 @@ export async function runMultiProviderAgentTurn(params: {
       (name === 'manage_project_file' && ['list', 'read'].includes(args.action)) ||
       (name === 'manage_user_bot' && ['list', 'logs'].includes(args.action));
     const key = JSON.stringify([name, args, read ? revision : null], sorted);
-    const liveRead = (name === 'manage_user_bot' && ['logs','list'].includes(args.action)) ||
+    const liveRead = (name === 'manage_project_file' && ['read','list'].includes(args.action)) ||
+      (name === 'manage_user_bot' && ['logs','list'].includes(args.action)) ||
       (name === 'run_terminal_command' && /^(?:pwd|ls|cd|cat|tail|head|stat|which)(?:\s|$)/.test(args.command || '') &&
         !/[;&|<>$`]/.test(args.command || ''));
     if (failureRevision.has(key) && failureRevision.get(key) !== revision) {
