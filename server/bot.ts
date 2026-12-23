@@ -6115,7 +6115,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     onActivity?: (event: AiActivityEvent) => void) {
     const question = redactSecrets(String(args.question || '').trim());
     const options: string[] = Array.isArray(args.options)
-      ? args.options.map((item: string) => redactSecrets(String(item).trim())) : [];
+      ? args.options.map((item: string) => redactSecrets(String(item).trim()))
+        .filter((item: string) => !/^(?:নিজে লিখব[ো]?|নিজে টাইপ করব[ো]?|type (?:my |an )?answer|custom answer)$/i.test(item.replace(/^[^\p{L}]+/u, ''))) : [];
     if (!question || question.length > 1000 || options.length < 2 || options.length > 8 ||
         options.some(item => !item || item.length > 64 || /[\r\n]/.test(item)) ||
         new Set(options).size !== options.length) {
@@ -6128,6 +6129,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const wording = [question, ...options].join(' ');
     const expectsZip = /zip|জিপ/i.test(wording) && /আপলোড|upload|পাঠা|send|attach/i.test(wording);
     if (expectsZip && zipQueues.get(userId)?.length) return { ok: false, cancelled: true };
+    // Source availability is a tool lookup, never an answer or consent from the admin.
+    const github = /git\s*hub|গিট\s*(?:হাব|আপ)/i;
+    const upload = /\bzip\b|জিপ|আপলোড|upload/i;
+    const sourceMenu = options.some(item => github.test(item)) && options.some(item => upload.test(item));
+    if (sourceMenu || (github.test(question) && upload.test(question) && /থেকে|নিয়ে|নিয়ে|আনব|fetch|clone|from/i.test(question))) {
+      return {ok:false, skipped:true, error:'Do not offer a source menu. Follow the supplied link or inspect the existing project. If no source is accessible, request the missing input once in text.'};
+    }
     const id = crypto.randomBytes(10).toString('hex');
     const chatId = ctx.chat.id;
     const buttons = options.map((text, index) => ({
@@ -6136,10 +6144,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const rows: any[][] = [];
     const width = options.every(text => text.length <= 16) ? 2 : 1;
     for (let i = 0; i < buttons.length; i += width) rows.push(buttons.slice(i, i + width));
-    rows.push([
-      { text: /[\u0980-\u09ff]/.test(question) ? '✍️ নিজে লিখব' : '✍️ Type answer', callback_data: `aiq:${id}:type` },
-      makeTemplateButton('inl_cancel', { callback_data: `aiq:${id}:cancel` })
-    ]);
+    rows.push([makeTemplateButton('inl_cancel', { callback_data: `aiq:${id}:cancel` })]);
     const sent: any = await sendWithStyleFallback(
       opts => ctx.telegram.sendMessage(chatId, question, opts),
       { reply_markup: { inline_keyboard: rows } }
@@ -6681,12 +6686,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   const aiAgentToolDeclarations: FunctionDeclaration[] = [
     {
       name: 'ask_inline_question',
-      description: 'Only for a question that requires an answer or a requested quiz. Never use for routine steps, progress, reports, acknowledgements or unsolicited follow-ups. Ask one direct question ending in ? and wait for the selection or typed answer.',
+      description: 'Only for a question that requires an answer or a requested quiz. Never ask GitHub vs ZIP, whether to upload a file, or whether to proceed with a requested task. Never use for routine steps, progress, reports, acknowledgements or unsolicited follow-ups. Ask one direct question ending in ? and wait for the selection or typed answer.',
       parameters: {
         type: Type.OBJECT,
         properties: {
           question: { type: Type.STRING, description: 'A concise question in the user’s language.' },
-          options: { type: Type.ARRAY, items: { type: Type.STRING }, description: '2–8 distinct answer labels, 64 characters or fewer each. Type answer and Cancel are automatic.' }
+          options: { type: Type.ARRAY, items: { type: Type.STRING }, description: '2–8 distinct answer labels, 64 characters or fewer each. Only include real choices. Typed replies work automatically. Never add a typing option or Cancel (built in).' }
         },
         required: ['question', 'options']
       }
@@ -10719,6 +10724,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       'Before claiming code is missing, check the selected project, the running process cwd and any nested GitHub ZIP folder. Never ask for a new upload just because a guessed name failed. Use the returned projectFolder for edits, verify the result and do not expose credentials.',
       'Run user bots only via manage_user_bot. Shell commands run in temporary Docker containers mounting only the current folder at /project. First use a standalone cd ~/users/<id>/<project>, then install dependencies there. Never use PM2 for user bots.',
       'Use plain text for normal conversation, explanations, progress, errors and final results. Act on clear instructions directly. Do not ask whether to start, proceed or repeat an already authorized step. Do not end with a menu or optional follow-up.',
+      'Minimize turns. Resolve routine details using the supplied context and tools. Follow the requested source directly. Use an already uploaded project for edits or a supplied GitHub URL for a requested clone. Never ask GitHub versus ZIP or whether the user will upload. If blocked after checking available sources, state the blocker and request the missing file or link once in plain text. Never invent permission for overwrites, publication or other consequential decisions.',
       'When you genuinely need the admin to choose, confirm or clarify, use ask_inline_question instead of asking in plain text. Also use it for a requested interactive question or quiz. End the question with ? and provide useful, distinct answers in the admin’s language. Wait for one answer and continue without asking the same thing again. For a required file, URL or free-form input with no meaningful choices, request it in text. Never ask for secrets, passwords or tokens.',
       'Use download_media for video download and MP3 requests in any language, including Banglish. It sends the file directly here. Use video by default. Never suggest or run a terminal script for a media request. Ask for a missing link. Never retry cancelled or failed uploads. Only confirm delivery after sent=true.',
       '9. FAST & CONCISE REPLIES: Keep every final response short, direct, and actionable—avoid long explanations, filler, or unnecessary tool round-trips.',
@@ -10903,6 +10909,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     };
     const currentLinks = suppliedLinks(ctx.message);
     const mediaLinks = currentLinks.length ? currentLinks : suppliedLinks(ctx.message?.reply_to_message);
+    // Reuse links from Telegram replies and embedded text links in the same inference.
+    const repoLinks = mediaLinks.flatMap(link => {
+      const url = new URL(link);
+      const repo = url.pathname.match(/^\/([\w.-]+)\/([\w.-]+)\/?$/);
+      return url.protocol === 'https:' && url.hostname === 'github.com' && repo &&
+        !cleanPrompt.includes(link) ? ['https://github.com/' + repo[1] + '/' + repo[2]] : [];
+    });
     let questionCancelled = false;
     const answers: string[] = [];
     const turnState = {
@@ -10916,7 +10929,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const agentRes = await runMultiProviderAgentTurn({
       systemInstruction,
       history: session.history.slice(-6),
-      userPrompt: mediaLinks.length
+      userPrompt: repoLinks.length
+        ? cleanPrompt + '\n[GitHub repository links supplied with this message: ' + repoLinks.join(', ') + ']'
+        : mediaLinks.length
         ? cleanPrompt + '\n[Available download links in order: ' + mediaLinks.map((url, i) => (i + 1) + ' ' + new URL(url).hostname).join(', ') + ']'
         : cleanPrompt,
       audioInput,
@@ -12941,19 +12956,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const userId = ctx.from.id;
     const data = ctx.callbackQuery.data || '';
     if (data.startsWith('aiq:')) {
-      const match = /^aiq:([a-f0-9]{20}):(cancel|type|[0-7])$/.exec(data);
+      const match = /^aiq:([a-f0-9]{20}):(cancel|[0-7])$/.exec(data);
       const pending = pendingQuestions.get(userId);
       if (!match || !pending || !isAuthorizedAiAdmin(ctx, userId) ||
           pending.id !== match[1] || pending.chatId !== ctx.chat?.id ||
           pending.messageId !== ctx.callbackQuery.message?.message_id ||
-          (match[2] !== 'cancel' && match[2] !== 'type' && !pending.options[Number(match[2])])) {
+          (match[2] !== 'cancel' && !pending.options[Number(match[2])])) {
         return ctx.answerCbQuery('এই প্রশ্নটি আপনার জন্য সক্রিয় নেই।').catch(() => {});
-      }
-      if (match[2] === 'type') {
-        // This is a hint, not the answer. Keep the question active.
-        return ctx.answerCbQuery(ctx.chat.type === 'private'
-          ? 'চ্যাটে নিজের উত্তর লিখে পাঠান।'
-          : 'প্রশ্নের মেসেজে Reply করে উত্তর লিখুন।').catch(() => {});
       }
       const index = Number(match[2]);
       pending.finish(match[2] === 'cancel' ? { cancelled: true }

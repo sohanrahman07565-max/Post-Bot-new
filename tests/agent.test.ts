@@ -217,6 +217,8 @@ test('AI waits for one owner answer, resumes the tool chain and cancels stale qu
     const body = JSON.parse(init.body);
     requests.push(body);
     if (body.messages.at(-1).role === 'tool') return reply();
+    if (body.messages.at(-1).content.includes('clone my repo'))
+      return reply('ask_inline_question',{question:'GitHub থেকে আনব নাকি ZIP আপলোড করবেন?',options:['GitHub','ZIP আপলোড']});
     if (body.messages.at(-1).content === 'check progress')
       return reply('ask_inline_question', { question: 'Installation complete.', options: ['OK', 'Continue'] });
     return reply('ask_inline_question', { question: 'Which format?', options: ['Video', 'MP3'] });
@@ -242,13 +244,13 @@ test('AI waits for one owner answer, resumes the tool chain and cancels stale qu
   await settle();
   await tap(first, 1);
   assert.equal(requests.length, 3);
-  await tap(menus[1], 3);
+  await tap(menus[1], 2);
   await settle();
   assert.equal(requests.length, 3);
   await send('Ask me again');
   await settle();
-  await tap(menus[2], 2);
-  await settle();
+  assert.equal(menus[2].buttons.length, 3);
+  assert.match(menus[2].buttons[2].callback_data, /:cancel$/);
   assert.equal(requests.length, 4);
   await send('Audio only');
   await settle();
@@ -257,6 +259,10 @@ test('AI waits for one owner answer, resumes the tool chain and cancels stale qu
   await settle();
   assert.equal(menus.length, 3);
   assert.match(JSON.parse(requests[6].messages.at(-1).content).error, /ordinary text/);
+  await send('clone my repo https://github.com/example/test');
+  await settle();
+  assert.equal(menus.length,3);
+  assert.equal(JSON.parse(requests[8].messages.at(-1).content).skipped,true);
 });
 
 test('ZIP during an active turn is extracted once and resumes the request', async t => {
