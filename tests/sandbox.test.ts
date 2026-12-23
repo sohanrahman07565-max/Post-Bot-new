@@ -90,3 +90,8 @@ test('managed Docker bot stays up and releases its name on stop', { skip: !proce
   }
   assert.notEqual(spawnSync('docker',['inspect',plan.name]).status, 0);
 });
+
+test('managed setup can use pip --target without a conflicting --user flag',()=>{
+  assert.ok(!sandboxPlan(home,project,'bash start.sh',true).args.includes('PIP_USER=1'));
+  assert.ok(!sandboxPlan(home,project,'pip install --target local sample',false).args.includes('PIP_USER=1'));
+});

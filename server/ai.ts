@@ -2653,8 +2653,16 @@ export async function runMultiProviderAgentTurn(params: {
   let stopped = false;
   let revision = 0;
   const maxTools = 32;
+  let finalOnly = false;
+  let staleReads = 0;
+  const observations = new Map<string, string>();
+  const failureRevision = new Map<string, number>();
   let askedThisRound = false;
   const runTool = async (rawName: string, modelArgs: any) => {
+    if (finalOnly) {
+      stopped = true;
+      throw new Error('Final answer required');
+    }
     const { progress_text, ...args } = modelArgs;
     if (params.isCancelled?.() || toolOutcomeLog.length >= maxTools || stopped) {
       stopped = true;
@@ -2668,7 +2676,14 @@ export async function runMultiProviderAgentTurn(params: {
       (name === 'manage_project_file' && ['list', 'read'].includes(args.action)) ||
       (name === 'manage_user_bot' && ['list', 'logs'].includes(args.action));
     const key = JSON.stringify([name, args, read ? revision : null], sorted);
-    if (results.has(key)) {
+    const liveRead = (name === 'manage_user_bot' && ['logs','list'].includes(args.action)) ||
+      (name === 'run_terminal_command' && /^(?:pwd|ls|cd|cat|tail|head|stat|which)(?:\s|$)/.test(args.command || '') &&
+        !/[;&|<>$`]/.test(args.command || ''));
+    if (failureRevision.has(key) && failureRevision.get(key) !== revision) {
+      results.delete(key);
+      failureRevision.delete(key);
+    }
+    if (results.has(key) && !liveRead) {
       if (++repeats >= 3) {
         stopped = true;
         throw new Error('Repeated tool loop');
@@ -2690,9 +2705,43 @@ export async function runMultiProviderAgentTurn(params: {
       result = { ok: false, error: String(error?.message || 'Tool failed'), uncertain: true };
     }
     if (result?.broadcastJob) return result;
-    if (!read) revision++;
-    const compact = compactToolResultForAi(result);
-    results.set(key, compact);
+    if (result?.ok && ((!read && !liveRead) || (name === 'run_terminal_command' && /^cd\s/.test(args.command)))) revision++;
+    // Preserve failure tails and process state even for verbose installers.
+    // A generic JSON prefix can drop stderr, exit status or the latest logs.
+    const tail = (value: unknown, limit: number) => String(value ?? '').slice(-limit);
+    const compact = name === 'run_terminal_command' ? {
+      ok: result?.ok, cwd:result?.cwd, exitCode: result?.exitCode, mode:result?.mode,
+      stillRunning: result?.stillRunning, timedOut: result?.timedOut, pid: result?.pid,
+      durationMs:result?.durationMs, error:tail(result?.error,300),
+      stdout:tail(result?.stdout || (!result?.stderr ? result?.output : ''),1350),
+      stderr:tail(result?.stderr,1100)
+    } : name === 'manage_user_bot' && !result?.processes ? {
+      ok:result?.ok, projectKey:result?.projectKey, cwd:result?.cwd, status:result?.status,
+      pid:result?.pid, exitCode:result?.exitCode, error:tail(result?.error,400),
+      logs:tail(result?.logs?.join('\n'),2000)
+    } : compactToolResultForAi(result);
+    if (liveRead) {
+      const snapshot = JSON.stringify(compact, (field, value) => field === 'durationMs' ? undefined : value);
+      if (observations.get(key) === snapshot) {
+        staleReads++;
+        Object.assign(compact, { unchanged:true, guidance:'No change. Do not poll again. Explain the current state or use a different diagnostic.' });
+      } else staleReads = 0;
+      observations.set(key, snapshot);
+    } else {
+      staleReads = 0;
+      // A confirmed failure may be retried after a fix. Never replay an
+      // uncertain write, a broadcast, or a successful start on failover.
+      if (result?.ok === false && !result?.uncertain && !result?.stillRunning &&
+          (name === 'run_terminal_command' || name === 'manage_user_bot')) {
+        Object.assign(compact, {guidance:'Correct the reported problem before retrying.'});
+        failureRevision.set(key, revision);
+      }
+      results.set(key, compact);
+    }
+    if (staleReads >= 2 || toolOutcomeLog.length + 1 === maxTools) {
+      finalOnly = true;
+      Object.assign(compact, {guidance:'Give your final answer now. Explain the latest verified result, any failure and the next step. Do not call more tools.'});
+    }
     toolOutcomeLog.push({ tool: name, result: compact });
     return compact;
   };
@@ -2777,7 +2826,7 @@ export async function runMultiProviderAgentTurn(params: {
                 model: modelName,
                 provider: cred.provider,
                 messages,
-                tools: openAiTools,
+                tools: finalOnly ? undefined : openAiTools,
                 toolSchemaMap,
                 maxTokens: 2048,
                 temperature: 0.3
@@ -2890,7 +2939,7 @@ export async function runMultiProviderAgentTurn(params: {
                 thinkingConfig: mName.includes('2.5')
                   ? { thinkingBudget: 512 }
                   : { thinkingLevel: ThinkingLevel.LOW },
-                tools: agentTools.length ? [{ functionDeclarations: agentTools }] : undefined
+                tools: !finalOnly && agentTools.length ? [{ functionDeclarations: agentTools }] : undefined
               }
             });
 
@@ -3048,7 +3097,7 @@ export async function runMultiProviderAgentTurn(params: {
                 model: modelName,
                 provider: cred.provider,
                 messages,
-                tools: openAiTools,
+                tools: finalOnly ? undefined : openAiTools,
                 toolSchemaMap,
                 maxTokens: 2048,
                 temperature: 0.3
@@ -3175,7 +3224,7 @@ export async function runMultiProviderAgentTurn(params: {
             model,
             provider: cred.provider,
             messages,
-            tools: openAiTools,
+            tools: finalOnly ? undefined : openAiTools,
             toolSchemaMap,
             maxTokens: 2048,
             temperature: 0.3
@@ -3249,7 +3298,7 @@ export async function runMultiProviderAgentTurn(params: {
             model,
             system: agentSystemInstruction,
             messages,
-            tools: anthropicTools,
+            tools: finalOnly ? undefined : anthropicTools,
             toolSchemaMap,
             maxTokens: 2048
           });
@@ -3323,6 +3372,16 @@ export async function runMultiProviderAgentTurn(params: {
     const bn = hasBengaliScript(cleanPrompt) || !cleanPrompt;
     const lines = toolOutcomeLog.slice(-5).map(({ tool, result }) => {
       const icon = result?.stillRunning || result?.uncertain || result?.timedOut ? '⏳' : result?.ok === true ? '✅' : result?.ok === false ? '❌' : '•';
+      if (tool === 'manage_user_bot') {
+        const status = result?.status;
+        const summary = status === 'crashed' ? (bn ? 'বট বন্ধ হয়ে গেছে' : 'Bot crashed')
+          : status === 'running' ? (bn ? 'প্রসেস চলছে, Telegram সংযোগ যাচাই হয়নি' : 'Process running, Telegram not verified')
+          : status === 'stopped' ? (bn ? 'বট বন্ধ' : 'Bot stopped')
+          : Array.isArray(result?.processes) ? (bn ? 'প্রসেসের সংখ্যা ' : 'Process count ') + result.processes.length
+          : (bn ? 'বটের অবস্থা যাচাই করা যায়নি' : 'Could not confirm bot status');
+        return (status === 'crashed' ? '❌' : icon) + ' ' + summary +
+          (Number.isInteger(result?.exitCode) ? ' (exit ' + result.exitCode + ')' : '');
+      }
       if (tool === 'run_terminal_command' && result?.ok === false) {
         // Never relay raw commands, stderr, or project secrets into Telegram.
         const detail = [result.stderr, result.output, result.error].join(' ');
@@ -3343,7 +3402,7 @@ export async function runMultiProviderAgentTurn(params: {
       ? (bn ? 'পুনরাবৃত্তি বা ধাপের সীমায় থেমেছি।' : 'Stopped at the repeat or step limit.')
       : (bn ? 'এআই শেষ উত্তর দিতে পারেনি।' : 'The AI could not finish the reply.');
     return {
-      text: [reason, bn ? 'সাম্প্রতিক টুলের ফল' : 'Recent tool results', ...lines].join('\n'),
+      text: [reason, bn ? 'সাম্প্রতিক টুলের ফল' : 'Recent tool results', ...new Set(lines)].join('\n'),
       exited: false, providerUsed: null, allFailed: false, allQuotaExhausted: false
     };
   }

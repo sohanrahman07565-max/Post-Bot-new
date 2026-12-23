@@ -51,7 +51,10 @@ export function sandboxPlan(home: string, cwd: string, command: string, managed:
     '--cpus=0.5', '--memory=384m', '--memory-swap=384m', '--log-driver=none',
     '--mount', 'type=bind,src=' + cwd + ',dst=/project,bind-recursive=disabled',
     '-w', '/project', '-e', 'HOME=/project', '-e', 'PORT=' + port,
-    '-e', 'PIP_USER=1', '-e', 'PYTHONUSERBASE=/project/.python'];
+    '-e', 'PYTHONUSERBASE=/project/.python'];
+  // pip --user and --target are mutually exclusive. Managed setup scripts
+  // (including yt-dlp bootstraps) choose their own install destination.
+  if (!managed && !/(?:--target|--prefix|--root|(?:^|\s)-t\s)/.test(command)) args.push('-e','PIP_USER=1');
   args.push('-i');
   for (const key of tokenKeys) {
     if (!config[key]) continue;

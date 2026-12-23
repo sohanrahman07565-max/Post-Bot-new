@@ -7632,18 +7632,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     {
       name: 'run_terminal_command',
       description:
-        'Execute a command in the genuine Termux/VS Code-style Admin Terminal (shared with More -> Terminal). Supports built-in bot CLI ("status", "users", "user <id>", "ban <id>", "unban <id>", "polls", "admins", "ai status", "ai reset-cooldowns", "emojis", "logs", "ap", "config", "env", "tlog" for live server log snapshot), package installs ("npm install ..."), running scripts/services ("node ..."), and full workspace CLI commands. Optionally pass sessionId to target a specific session.',
+        'Run one foreground command in your isolated project. The returned cwd is mounted as /project inside Docker. Use relative paths. A standalone cd persists, exports do not. Check exitCode, stdout and stderr. Use manage_user_bot for persistent services. Never print secrets.',
       parameters: {
         type: Type.OBJECT,
         properties: {
-          command: {
-            type: Type.STRING,
-            description: 'The terminal/CLI command to run (e.g. "status", "tlog", "users 10", "npm install lodash", "ls server").'
-          },
-          sessionId: {
-            type: Type.STRING,
-            description: 'Optional terminal session ID (e.g. "s1", "s2").'
-          }
+          command: { type: Type.STRING, description: 'Foreground diagnostic, build or install command.' }
         },
         required: ['command']
       }
@@ -7697,7 +7690,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     {
       name: 'manage_user_bot',
       description:
-        'Manage isolated user/project bot processes (list, start, restart, stop, logs) without ever touching or restarting the main bot. Always call action="restart" after editing a running user bot file and verify status.',
+        'Manage isolated user/project bot processes (list, start, restart, stop, logs) without ever touching or restarting the main bot. Use the same projectKey for subsequent actions. Inspect logs after failure. A running PID alone does not confirm Telegram connectivity. Never loop on unchanged logs.',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -9907,7 +9900,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         ok: res.ok,
         sessionId: res.sessionId,
         mode: res.mode,
-        command: res.command,
+        command: redactSecrets(res.command),
         cwd: res.cwd,
         exitCode: res.exitCode,
         durationMs: res.durationMs,
@@ -10791,7 +10784,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           inspectDir(path.join(dir, e.name), depth + 1);
         }
       };
-      if (safePath(homeDir, userBase) && fs.existsSync(userBase)) inspectDir(userBase, 0);
+      const selectedFolder = getRememberedUserWorkspaceProject(userId);
+      const searchRoot = path.resolve(userBase, selectedFolder || '.');
+      if (safePath(homeDir, searchRoot) && fs.existsSync(searchRoot)) inspectDir(searchRoot, 0);
 
 
       if (candidates.length > 0) {
@@ -10847,8 +10842,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
         const safeLogTail = redactSecrets((botRes.logs || []).slice(-4).join('\n'));
         const isVerifiedRunning = Boolean(botRes.ok && botRes.pid && botRes.status === 'running');
+        const pollingConfirmed = botRes.logs?.some(line => /Telegram polling|SHORT DOWNLOADER BOT running/i.test(line));
         const identityPart = botIdentity ? ` (${botIdentity})` : '';
-        const replyText = isVerifiedRunning
+        const replyText = isVerifiedRunning && !pollingConfirmed
+          ? (isBnPrompt ? 'প্রসেস চলছে। Telegram সংযোগ এখনো নিশ্চিত হয়নি।' : 'Process running. Telegram connection is not confirmed yet.') +
+            '\n' + shortCwd + '\n' + safeLogTail.slice(-600)
+          : isVerifiedRunning
           ? isBnPrompt
             ? `✅ আপনার আলাদা বট${identityPart} চালু হয়েছে (নিরাপত্তার জন্য টোকেন মেসেজটি মুছে ফেলা হয়েছে)।\nফোল্ডার: \`${shortCwd}\`\nকমান্ড: \`${chosen.startCmd}\`\nস্ট্যাটাস: Running (PID: ${botRes.pid})`
             : `✅ Started your separate bot${identityPart} cleanly (your raw token message was removed for security).\nPath: \`${shortCwd}\`\nCommand: \`${chosen.startCmd}\`\nStatus: Running (PID: ${botRes.pid})`

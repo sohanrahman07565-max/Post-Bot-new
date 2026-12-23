@@ -52,7 +52,7 @@ export interface TerminalExecResult {
   stdout: string;
   stderr: string;
   cwd: string;
-  exitCode: number;
+  exitCode: number | null;
   durationMs: number;
   source: 'web_terminal' | 'ai_agent';
   mode: 'idle' | 'running' | 'tlog';
@@ -1159,7 +1159,38 @@ export async function extractZipToFolder(
   } catch {
     files = [];
   }
-  return { ok: true, targetDir, folderName: cleanFolder, files };
+  // GitHub archives usually contain a single wrapper directory.
+  const root = projectRoot(targetDir);
+  if (root !== targetDir) files = fs.readdirSync(root).slice(0, 60);
+  return { ok: true, targetDir: root, folderName: path.relative(baseDir, root), files };
+}
+
+function projectRoot(original: string) {
+  let dir = original;
+  for (let depth = 0; depth < 4 && safePath(TERM_HOME, dir); depth++) {
+    const entries = fs.readdirSync(dir, {withFileTypes:true}).filter(e => e.name !== '__MACOSX' && e.name !== '.DS_Store');
+    if (dir !== original && entries.some(e => e.isFile() && /^(package\.json|requirements\.txt|pyproject\.toml|start\.sh|(?:bot|main|app|index)\.(?:py|js|mjs|ts))$/i.test(e.name))) return dir;
+    if (entries.length !== 1 || !entries[0].isDirectory() || entries[0].name.startsWith('.')) break;
+    dir = path.join(dir, entries[0].name);
+  }
+  return original;
+}
+
+function workspacePath(owner: string, cwd: string, value: string) {
+  const base = getUserWorkspaceDir(owner);
+  const raw = value.replace(/^(['"])(.*)\1$/, '$2');
+  const candidate = raw === '~' ? base
+    : /^~\/users\//.test(raw) ? path.resolve(TERM_HOME, raw.slice(2))
+    : raw.startsWith('~/') ? path.resolve(base, raw.slice(2))
+    : raw === '/project' || raw.startsWith('/project/') ? path.resolve(cwd, '.' + raw.slice(8))
+    : path.resolve(cwd, raw);
+  if (safePath(base, candidate) && fs.statSync(candidate, {throwIfNoEntry:false})?.isDirectory()) return candidate;
+  if (!path.isAbsolute(raw) && !raw.startsWith('~') && !raw.startsWith('..')) {
+    const fromBase = path.resolve(base, raw);
+    if (safePath(base, fromBase) && fs.statSync(fromBase, {throwIfNoEntry:false})?.isDirectory()) return fromBase;
+  }
+  return null;
+
 }
 
 // ================= Session Command Execution =================
@@ -1697,7 +1728,31 @@ export async function runTerminalCommandSafe(
   }
 
   const startSeq = session.nextSeq;
-  const started = startCommandInSession(session.id, cmd, actor);
+  let shellCmd = cmd;
+  if (actor.source === 'ai_agent' && session.mode === 'idle') {
+    const base = getUserWorkspaceDir(actor.id);
+    const selected = getRememberedUserWorkspaceProject(actor.id);
+    if (session.cwd === TERM_HOME || !safePath(base, session.cwd) || !fs.existsSync(session.cwd)) {
+      session.cwd = workspacePath(actor.id, base, selected) || base;
+    }
+    // Resolve a leading workspace cd before binding the directory to /project.
+    const change = cmd.match(/^cd(?:\s+("[^"]+"|'[^']+'|[^;&|\s]+))?\s*(?:&&\s*([\s\S]+))?$/);
+    if (change) {
+      const dir = workspacePath(actor.id, session.cwd, change[1] || '~');
+      if (!dir || !change[2]) {
+        const msg = dir ? formatShortCwd(dir) : 'Directory not found in your workspace. Current folder: ' + formatShortCwd(session.cwd);
+        if (dir) session.cwd = dir;
+        appendLine(session, 'cmd', redactSecrets(cmd));
+        appendLine(session, dir ? 'stdout' : 'stderr', msg);
+        return {ok: !!dir, command: redactSecrets(cmd), sessionId: session.id, mode: session.mode, source: actor.source,
+          cwd: formatShortCwd(session.cwd), output: msg, stdout: dir ? msg : '', stderr: dir ? '' : msg,
+          exitCode: dir ? 0 : 1, durationMs: Date.now() - startedAt};
+      }
+      session.cwd = dir;
+      shellCmd = change[2];
+    }
+  }
+  const started = startCommandInSession(session.id, shellCmd, actor);
   const cwdAfter = formatShortCwd(session.cwd);
 
   if (started.cleared) {
@@ -1743,57 +1798,29 @@ export async function runTerminalCommandSafe(
     };
   }
 
-  // Detect commands whose final stage is a long-running bot/server (e.g. `export BOT_TOKEN=... && npm install && npm start`)
-  const segments = cmd.split(/&&|;|\|\|/).map((s) => s.trim()).filter(Boolean);
-  const tailSeg = (segments[segments.length - 1] || cmd).toLowerCase();
-  const isLongRunningTail = /\b(npm\s+start|yarn\s+start|pnpm\s+start|npm\s+run\s+(start|dev|bot|serve)|node\s+\S+|python3?\s+\S+|uvicorn\b|gunicorn\b|flask\s+run)\b/i.test(tailSeg);
-  const isInstallChain = /\b(npm|yarn|pnpm|pip|pip3|pkg|apt|apt-get)\s+(install|i|add|update|upgrade)\b/i.test(cmd);
-  // Ordinary AI tasks may take minutes. Wait for completion as long as they
-  // make progress, but release stalled commands and intentionally persistent servers.
-  const waitForResult = actor.source === 'ai_agent' && !isLongRunningTail;
-  const maxWaitMs = isInstallChain ? Math.max(AI_EXEC_TIMEOUT_MS, 45000) : AI_EXEC_TIMEOUT_MS;
-
-  // Wait for command completion, or detach cleanly once a long-running bot/server finishes starting up
-  let lastSeenSeq = startSeq;
+  // Foreground scripts (including node/python) must return their real exit status.
+  // Only manage_user_bot owns persistent processes.
+  const child = session.child;
+  const isAgent = actor.source === 'ai_agent';
+  const maxWait = /\b(install|update|upgrade)\b/.test(cmd) ? 45000 : AI_EXEC_TIMEOUT_MS;
+  let lastSeq = session.nextSeq;
   let lastOutputAt = Date.now();
-  await new Promise<void>((resolve) => {
-    const check = setInterval(() => {
-      if (session.mode !== 'running') {
-        clearInterval(check);
-        clearTimeout(timer);
-        resolve();
-        return;
-      }
-      if (session.nextSeq > lastSeenSeq) {
-        lastSeenSeq = session.nextSeq;
-        lastOutputAt = Date.now();
-      }
-      const elapsed = Date.now() - startedAt;
-      const idleFor = Date.now() - lastOutputAt;
-      if (stopWaiting?.() || (waitForResult && idleFor >= 300_000)) {
-        clearInterval(check);
-        clearTimeout(timer);
-        resolve();
-        return;
-      }
-      // For AI-run long-running processes, detach promptly once startup output settles
-      if (
-        actor.source === 'ai_agent' &&
-        isLongRunningTail &&
-        elapsed >= (isInstallChain ? 8000 : 4000) &&
-        lastSeenSeq > startSeq &&
-        idleFor >= 2500
-      ) {
-        clearInterval(check);
-        clearTimeout(timer);
-        resolve();
-      }
-    }, 100);
-    const timer = waitForResult ? undefined : setTimeout(() => {
-      clearInterval(check);
-      resolve();
-    }, maxWaitMs);
-  });
+  let interrupted = '';
+  while (child && session.child === child) {
+    if (lastSeq !== session.nextSeq) {
+      lastSeq = session.nextSeq;
+      lastOutputAt = Date.now();
+    }
+    if (!isAgent && Date.now() - startedAt >= maxWait) break;
+    if (isAgent && (stopWaiting?.() || Date.now() - lastOutputAt >= 300000)) {
+      interrupted = stopWaiting?.() ? 'Command cancelled' : 'No output for 5 minutes. Use manage_user_bot for services.';
+      await removeSandbox(child);
+      if (session.child === child) killChildTree(child, 'SIGKILL');
+      appendLine(session, 'stderr', interrupted);
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
 
   // Flush any partial stdout/stderr lines lacking a trailing newline
   try {
@@ -1803,64 +1830,17 @@ export async function runTerminalCommandSafe(
   }
 
   const newLines = session.lines.filter((l) => l.seq > startSeq && l.type !== 'cmd');
-  const stdoutText = redactSecrets(
-    newLines.filter((l) => l.type === 'stdout' || l.type === 'sys' || l.type === 'log').map((l) => l.text).join('\n')
-  ).slice(0, MAX_AI_OUTPUT_CHARS);
-  const stderrText = redactSecrets(
-    newLines.filter((l) => l.type === 'stderr').map((l) => l.text).join('\n')
-  ).slice(0, MAX_AI_OUTPUT_CHARS);
-  const combinedText = redactSecrets(newLines.map((l) => l.text).join('\n')).slice(0, MAX_AI_OUTPUT_CHARS);
-
-  const stillRunning = session.mode === 'running';
-  const activePid = session.pid;
+  const collect = (lines: typeof newLines) => redactSecrets(lines.map(l => l.text).join('\n')).slice(-MAX_AI_OUTPUT_CHARS);
+  const stdoutText = collect(newLines.filter(l => l.type === 'stdout' || l.type === 'log'));
+  const stderrText = collect(newLines.filter(l => l.type === 'stderr'));
+  const combinedText = collect(newLines);
   const finalCwd = formatShortCwd(session.cwd);
-
-  if (stillRunning) {
-    // Detach long-running child so it stays alive even after the AI turn ends
-    if (actor.source === 'ai_agent') {
-      try {
-        session.child?.unref();
-      } catch {
-        // Ignore
-      }
-      if (isLongRunningTail) {
-        // Release session lock so subsequent AI commands do not hit "Session busy"
-        session.child = null;
-        session.pid = null;
-        session.mode = 'idle';
-        session.flushPartial = undefined;
-      }
-    }
-    const statusNote = isLongRunningTail
-      ? `[running in background, pid=${activePid || '?'} — detached cleanly so session ${session.id} is ready for next command]`
-      : `[still running after ${Math.round((Date.now() - startedAt) / 1000)}s in session ${session.id}, pid=${activePid || '?'}]`;
-    const finalOut = redactSecrets(combinedText ? `${combinedText}\n${statusNote}` : statusNote).slice(0, MAX_AI_OUTPUT_CHARS);
-
-    if (actor.source === 'ai_agent') {
-      pushServerLog('info', [
-        `[AI <- Terminal ${session.id}] (exit=0, detached=${isLongRunningTail}, pid=${activePid || '?'}, cwd=${finalCwd})\n${finalOut.slice(0, 1200)}`
-      ]);
-    }
-
-    return {
-      ok: true,
-      sessionId: session.id,
-      command: cmd,
-      output: finalOut,
-      stdout: stdoutText || statusNote,
-      stderr: stderrText,
-      cwd: finalCwd,
-      exitCode: 0,
-      durationMs: Date.now() - startedAt,
-      source: actor.source,
-      mode: session.mode,
-      stillRunning: true,
-      timedOut: !isLongRunningTail,
-      pid: activePid
-    };
+  if (session.mode === 'running' && !interrupted) {
+    return { ok:false, sessionId:session.id, command:cmd, output:combinedText || 'Still running',
+      stdout:stdoutText, stderr:stderrText, cwd:finalCwd, exitCode:null, durationMs:Date.now()-startedAt,
+      source:actor.source, mode:session.mode, stillRunning:true, timedOut:true, pid:session.pid };
   }
-
-  const exitCode = Number(session.lastExitCode ?? 0);
+  const exitCode = interrupted ? 124 : Number(session.lastExitCode ?? 1);
   const ok = exitCode === 0;
   const finalOut = combinedText || (ok ? '(completed with no output)' : `(command failed with exit code ${exitCode})`);
 
@@ -1917,6 +1897,12 @@ export function rememberUserWorkspaceProject(userId: string | number, projectFol
     const safeUid = sanitizeSegment(userId, '');
     if (!safeUid) return;
     const clean = String(projectFolder || '').trim().replace(/^~(?=\/|$)/, '').replace(/^\/+/, '');
+    const id = agentSessions.get(safeUid);
+    const terminal = id && sessions.get(id);
+    if (terminal && terminal.mode === 'idle') {
+      const base = getUserWorkspaceDir(safeUid);
+      terminal.cwd = workspacePath(safeUid, base, clean) || base;
+    }
     db.prepare(`
       INSERT INTO user_workspaces (user_id, project_folder, updated_at)
       VALUES (?, ?, ?)
@@ -1942,7 +1928,8 @@ export function getRememberedUserWorkspaceProject(userId: string | number): stri
     const base = getUserWorkspaceDir(safeUid);
     const resolved = path.resolve(base, rel.replace(/^\/+/, ''));
     if ((resolved === base || resolved.startsWith(base + path.sep)) && fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-      return rel;
+      if (!safePath(base, resolved)) return '';
+      return path.relative(base, projectRoot(resolved));
     }
   } catch {
     // Ignore
@@ -1972,11 +1959,14 @@ function resolveIsolatedProjectDir(opts: {
   const requestedFolder = String(opts.projectFolder || '').trim() ||
     (opts.targetUserId ? getRememberedUserWorkspaceProject(opts.targetUserId) : '');
   if (requestedFolder) {
-    const clean = requestedFolder.replace(/^~(?=\/|$)/, '');
+    const prefix = '~/' + path.relative(home, base) + '/';
+    if (requestedFolder.startsWith('~/users/') && !requestedFolder.startsWith(prefix)) return {ok:false,error:'Outside user workspace'};
+    const clean = requestedFolder.startsWith(prefix) ? requestedFolder.slice(prefix.length) : requestedFolder.replace(/^~(?=\/|$)/, '');
     const resolved = path.resolve(base, clean.replace(/^\/+/, ''));
     if (resolved !== base && !resolved.startsWith(base + path.sep)) {
       return { ok: false, error: 'Project folder must stay inside the user workspace.' };
     }
+    if (!safePath(base, resolved)) return {ok:false,error:'Invalid project path'};
     dir = resolved;
     if (opts.targetUserId && opts.projectFolder && String(opts.projectFolder).trim() && fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
       const rel = path.relative(base, resolved).replace(/\\/g, '/');
@@ -2183,6 +2173,7 @@ export async function manageUserBotProcess(opts: {
   command?: string;
   cwd?: string;
   logs?: string[];
+  exitCode?: number | null;
   processes?: ReturnType<typeof listManagedBotProcesses>;
 }> {
   const owner = sanitizeSegment(opts.targetUserId || opts.actor.id, 'shared');
@@ -2190,8 +2181,9 @@ export async function manageUserBotProcess(opts: {
     return { ok: true, processes: listManagedBotProcesses(owner) };
   }
 
+  const folder = opts.projectFolder || getRememberedUserWorkspaceProject(owner);
   const key = sanitizeSegment(
-    opts.projectKey || `${opts.targetUserId || 'shared'}_${opts.projectFolder || 'bot'}`,
+    opts.projectKey || `${owner}_${folder || 'bot'}`,
     'user_bot'
   );
   const slot = owner + ':' + key;
@@ -2199,7 +2191,8 @@ export async function manageUserBotProcess(opts: {
 
   if (opts.action === 'logs') {
     if (!existing) return { ok: false, error: `No managed process found for "${key}".` };
-    return { ok: true, projectKey: key, status: existing.status, pid: existing.pid, logs: existing.logs.slice(-60) };
+    return { ok: true, projectKey: key, status: existing.status, pid: existing.pid, exitCode: existing.exitCode,
+      cwd: formatShortCwd(existing.cwd), logs: existing.logs.slice(-60) };
   }
 
   if (changingProjects.has(slot)) return { ok: false, error: 'Project is already starting or stopping.' };
@@ -2232,6 +2225,9 @@ export async function manageUserBotProcess(opts: {
         return { ok: false, error: dirCheck.error || 'Invalid project directory' };
       }
       targetCwd = dirCheck.dir;
+    }
+    if (targetCwd && targetCwd !== getUserWorkspaceDir(owner) && fs.statSync(targetCwd, {throwIfNoEntry:false})?.isDirectory()) {
+      targetCwd = projectRoot(targetCwd);
     }
     const runCmd = String(opts.command || existing?.command || '').trim();
     if (!targetCwd || !fs.existsSync(targetCwd)) {
@@ -2285,7 +2281,7 @@ export async function manageUserBotProcess(opts: {
       status: 'running',
       exitCode: null,
       startedAt: new Date().toISOString(),
-      logs: existing?.cwd === targetCwd ? existing.logs.slice(-20) : []
+      logs: []
     };
     pushManagedLog(proc, `[${opts.action === 'restart' ? 'Restarted' : 'Started'}] ${runCmd} (pid=${proc.pid || '?'})`);
     managedBotProcesses.set(slot, proc);
@@ -2306,7 +2302,7 @@ export async function manageUserBotProcess(opts: {
       if (proc.child === child) {
         proc.child = null;
         proc.pid = null;
-        proc.exitCode = code ?? 0;
+        proc.exitCode = code ?? null;
         if (proc.status === 'running') {
           proc.status = code === 0 ? 'stopped' : 'crashed';
         }
@@ -2318,7 +2314,17 @@ export async function manageUserBotProcess(opts: {
     for (let i = 0; i < 100 && !ready && proc.status === 'running'; i++) {
       await new Promise(r => setTimeout(r, 100));
     }
-    if (ready) await new Promise(r => setTimeout(r, 900));
+    // runner-ready confirms Docker only. Allow setup scripts to finish and
+    // surface later failures instead of treating an installer as a healthy bot.
+    const startedWaiting = Date.now();
+    while (ready && proc.status === 'running') {
+      const elapsed = Date.now() - startedWaiting;
+      const tail = proc.logs.slice(-20).join('\n');
+      if (/bot running\b|polling started|listening on/i.test(tail) && elapsed >= 1000) break;
+      const installing = /package setup|installing|updating yt-dlp|starting bot/i.test(tail);
+      if (elapsed >= (installing ? 90000 : 5000)) break;
+      await new Promise(r => setTimeout(r, 200));
+    }
     if (!ready && proc.status === 'running') {
       await removeSandbox(child);
       killChildTree(child, 'SIGTERM');
@@ -2358,6 +2364,7 @@ export async function manageUserBotProcess(opts: {
       projectKey: key,
       status: proc.status,
       pid: isAlive ? proc.pid : null,
+      exitCode: proc.exitCode,
       command: redactSecrets(proc.command),
       cwd: formatShortCwd(proc.cwd),
       logs: proc.logs.slice(-30),

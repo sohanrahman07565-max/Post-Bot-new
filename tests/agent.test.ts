@@ -302,3 +302,34 @@ test('ZIP during an active turn is extracted once and resumes the request', asyn
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(downloads,2);
 });
+
+test('fresh process logs reach the model and stalled polling gets a final answer', async t => {
+  const bodies:any[] = [];
+  let logs = 0;
+  t.mock.method(globalThis,'fetch',async (_url:string, init:any) => {
+    const body = JSON.parse(init.body);
+    bodies.push(body);
+    return body.tools?.length ? reply('manage_user_bot',{action:'logs'}) : reply();
+  });
+  const result = await runMultiProviderAgentTurn({...input,toolDeclarations:[{name:'manage_user_bot'}],
+    executeTool:async () => ({ok:true,status:'running',logs:[...Array(40).fill('setup'.repeat(50)),++logs===1?'installing':'ready now']})});
+  assert.equal(logs,4);
+  assert.match(JSON.parse(bodies[2].messages.at(-1).content).logs,/ready now$/);
+  assert.match(result.text,/All checks finished/);
+});
+
+test('failed command keeps its error tail and retries after a fix',async t=>{
+  let runs=0;
+  const calls:any[]=[];
+  t.mock.method(globalThis,'fetch',async (_url:string,init:any)=>{
+    calls.push(JSON.parse(init.body));
+    return calls.length>3 ? reply() : reply('run_terminal_command',{command:calls.length===2?'cd correct':'npm test'});
+  });
+  await runMultiProviderAgentTurn({...input,toolDeclarations:[{name:'run_terminal_command'}],
+    executeTool:async (_name,args)=>args.command==='cd correct'?{ok:true,cwd:'correct'}:
+      {ok:++runs>1,exitCode:runs===1?7:0,stdout:'x'.repeat(4000),stderr:'y'.repeat(4000)+'missing module'}});
+  const first = JSON.parse(calls[1].messages.at(-1).content);
+  assert.equal(first.exitCode,7);
+  assert.match(first.stderr,/missing module$/);
+  assert.equal(runs,2);
+});
