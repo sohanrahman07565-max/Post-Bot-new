@@ -1,3 +1,4 @@
+import { sandboxPlan, launchSandbox, removeSandbox, safePath } from './sandbox.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -483,6 +484,7 @@ function stopSessionTlog(session: InternalTerminalSession): void {
 
 function killChildTree(child: ChildProcess | null, signal: NodeJS.Signals = 'SIGINT'): void {
   if (!child || child.killed) return;
+  if (signal === 'SIGKILL') void removeSandbox(child);
   const pid = child.pid;
   try {
     if (pid) {
@@ -570,7 +572,7 @@ function resolveSafeEditorPath(sessionId: string, rawPath: string): { ok: boolea
     }
     return { ok: false, error: 'Protected: core bot source files cannot be edited via nano.' };
   }
-  if (!inHome && !inTmp) {
+  if (!inHome || !safePath(TERM_HOME, resolved)) {
     return { ok: false, error: 'Access denied: edit files inside your HOME (~) directory.' };
   }
   const displayPath = inHome ? `~/${path.relative(TERM_HOME, resolved)}` : resolved;
@@ -1112,6 +1114,7 @@ export async function extractZipToFolder(
     .slice(0, 60) || 'project';
   const baseDir = ownerUserId ? getUserWorkspaceDir(ownerUserId) : getTerminalHomeDir();
   const targetDir = path.join(baseDir, cleanFolder);
+  if (cleanFolder === '.' || cleanFolder === '..' || !safePath(TERM_HOME, targetDir)) return { ok:false, error:'Unsafe ZIP destination' };
   fs.mkdirSync(targetDir, { recursive: true });
 
   // Validate ZIP entries via python3 zipfile to block zip-slip path traversal
@@ -1229,6 +1232,9 @@ export function startCommandInSession(
         appendLine(session, 'stderr', msg);
         return { ok: false, session: toSummary(session), immediateOutput: msg, exitCode: 1 };
       }
+    }
+    if (!safePath(TERM_HOME, resolved)) {
+      return { ok: false, session: toSummary(session), immediateOutput: 'Stay inside the workspace.', exitCode: 1 };
     }
     session.cwd = resolved;
     return { ok: true, session: toSummary(session), exitCode: 0 };
@@ -1494,7 +1500,20 @@ function runShellCommand(
 
   // Smart project root resolution for npm install / start / run (including chained commands like `export X=1 && npm install && npm start`)
   let effectiveCwd = session.cwd;
+  if (actor.source === 'ai_agent' && effectiveCwd !== TERM_HOME &&
+      !safePath(getUserWorkspaceDir(actor.id), effectiveCwd)) {
+    session.mode = 'idle';
+    const msg = 'Select a project in your own user workspace.';
+    appendLine(session, 'stderr', msg);
+    return { ok: false, session: toSummary(session), immediateOutput: msg, exitCode: 1 };
+  }
+  if (effectiveCwd === TERM_HOME) {
+    effectiveCwd = getUserWorkspaceDir(actor.id);
+    session.cwd = effectiveCwd;
+    appendLine(session, 'sys', 'Using ' + formatShortCwd(effectiveCwd));
+  }
   if (
+    effectiveCwd !== path.join(TERM_HOME, 'users') &&
     /\bnpm\s+(install|i|ci|start|run)\b/i.test(execCmd) &&
     !/\bcd\s+/.test(execCmd) &&
     !fs.existsSync(path.join(effectiveCwd, 'package.json'))
@@ -1507,47 +1526,15 @@ function runShellCommand(
     }
   }
 
-  const basePath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
-  const mergedPath = process.env.PATH
-    ? `${basePath}:${process.env.PATH}`
-    : basePath;
-  // Ensure `python` -> `python3`, `pkg` works natively in chained commands (`pkg update && pkg upgrade -y`),
-  // and `pip`/`pip3` provide helpful guidance if not installed yet.
-  const shimPrefix =
-    'command -v python >/dev/null 2>&1 || python() { command python3 "$@"; }; ' +
-    'command -v pip >/dev/null 2>&1 || pip() { if command python3 -m pip --version >/dev/null 2>&1; then command python3 -m pip "$@"; else echo "pip is not installed yet in this container. Install it with: apt update && apt install -y python3-pip" >&2; return 127; fi; }; ' +
-    'command -v pip3 >/dev/null 2>&1 || pip3() { if command python3 -m pip --version >/dev/null 2>&1; then command python3 -m pip "$@"; else echo "pip3 is not installed yet in this container. Install it with: apt update && apt install -y python3-pip" >&2; return 127; fi; }; ' +
-    'pkg() { ' +
-    'local sub="$1"; shift || true; ' +
-    'case "$sub" in ' +
-    'update) echo "[pkg] Running: apt-get update"; DEBIAN_FRONTEND=noninteractive apt-get update ;; ' +
-    'upgrade) echo "[pkg] Running: apt-get upgrade -y"; DEBIAN_FRONTEND=noninteractive apt-get upgrade -y ;; ' +
-    'install|i|add) ' +
-    'local pkgs=(); for p in "$@"; do case "$p" in python) pkgs+=("python3") ;; python-pip|pip) pkgs+=("python3-pip") ;; nano) echo "Built-in inline nano <file> editor is already ready." ;; -*) pkgs+=("$p") ;; *) pkgs+=("$p") ;; esac; done; ' +
-    'if [ ${#pkgs[@]} -gt 0 ]; then DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"; fi ;; ' +
-    'search) apt-cache search "$@" ;; ' +
-    'list-installed) dpkg -l ;; ' +
-    '*) echo "pkg subcommands: update, upgrade, install <pkg>, search <query>, list-installed" ;; ' +
-    'esac; }; ';
-  const child = spawn('/bin/bash', ['-c', `${shimPrefix}${execCmd}`], {
-    cwd: effectiveCwd,
-    detached: true,
-    env: {
-      ...process.env,
-      HOME: getTerminalHomeDir(),
-      PATH: mergedPath,
-      DEBIAN_FRONTEND: 'noninteractive',
-      PYTHONUNBUFFERED: '1',
-      NPM_CONFIG_LOGLEVEL: 'notice',
-      NPM_CONFIG_AUDIT: 'false',
-      NPM_CONFIG_FUND: 'false',
-      NO_COLOR: '1',
-      PIP_NO_COLOR: '1',
-      TERM: 'dumb',
-      FORCE_COLOR: '0',
-      CI: 'true'
-    }
-  });
+  let child: ChildProcess;
+  try {
+    child = launchSandbox(sandboxPlan(TERM_HOME, effectiveCwd, execCmd, false));
+  } catch (error) {
+    session.mode = 'idle';
+    const msg = (error as Error).message;
+    appendLine(session, 'stderr', msg);
+    return { ok: false, session: toSummary(session), immediateOutput: msg, exitCode: 1 };
+  }
 
   session.child = child;
   session.pid = child.pid || null;
@@ -1559,11 +1546,11 @@ function runShellCommand(
   const flushLines = (type: 'stdout' | 'stderr', chunk: Buffer, isStdout: boolean) => {
     const combined = (isStdout ? stdoutBuf : stderrBuf) + chunk.toString('utf8');
     const lines = combined.split(/\r?\n/);
-    const remainder = lines.pop() ?? '';
+    const remainder = (lines.pop() ?? '').slice(-8192);
     if (isStdout) stdoutBuf = remainder;
     else stderrBuf = remainder;
     for (const ln of lines) {
-      const safe = redactSecrets(ln);
+      const safe = redactSecrets(ln.slice(0,4096));
       appendLine(session, type, safe);
       if (captured.length < 300) captured.push(safe);
     }
@@ -1652,6 +1639,8 @@ function runShellCommand(
 }
 
 // Synchronous/awaited wrapper for /ai Admin Agent & legacy /api/terminal/exec
+const agentSessions = new Map<string, string>();
+
 export async function runTerminalCommandSafe(
   rawCommand: string,
   actor: { id: string; name: string; source: 'web_terminal' | 'ai_agent' },
@@ -1660,6 +1649,13 @@ export async function runTerminalCommandSafe(
 ): Promise<TerminalExecResult> {
   const startedAt = Date.now();
   const cmd = String(rawCommand || '').trim();
+  if (actor.source === 'ai_agent') {
+    const ownId = agentSessions.get(actor.id);
+    if (!ownId || !sessions.has(ownId)) {
+      agentSessions.set(actor.id, createTerminalSession('AI ' + actor.id).id);
+    }
+    sessionId = agentSessions.get(actor.id);
+  }
   const session = getOrCreateSession(sessionId);
 
   if (!cmd) {
@@ -1895,7 +1891,7 @@ function sanitizeSegment(raw: string | number | undefined, fallback: string): st
     .replace(/[^A-Za-z0-9._-]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 60);
-  return s || fallback;
+  return !s || s === '.' || s === '..' ? fallback : s;
 }
 
 let userWorkspacesTableReady = false;
@@ -1957,6 +1953,7 @@ export function getRememberedUserWorkspaceProject(userId: string | number): stri
 export function getUserWorkspaceDir(userId: string | number): string {
   const safeUid = sanitizeSegment(userId, 'shared');
   const dir = path.join(getTerminalHomeDir(), 'users', safeUid);
+  if (!safePath(TERM_HOME, dir)) throw new Error('Invalid user workspace');
   fs.mkdirSync(dir, { recursive: true });
   return path.resolve(dir);
 }
@@ -1991,7 +1988,7 @@ function resolveIsolatedProjectDir(opts: {
   if (dir !== home && !dir.startsWith(homePrefix)) {
     return { ok: false, error: 'Workspace path must stay inside HOME (~).' };
   }
-  if (isCoreBotPath(dir)) {
+  if (!safePath(home, dir) || isCoreBotPath(dir)) {
     return { ok: false, error: 'Protected: cannot access main bot core source files.' };
   }
   return { ok: true, dir, relPath: path.relative(home, dir) || '.' };
@@ -2050,7 +2047,7 @@ export function manageIsolatedProjectFile(opts: {
     return { ok: false, error: 'filePath is required for read/write.' };
   }
   const target = path.resolve(baseDir, rawFile);
-  if (target !== baseDir && !target.startsWith(baseDir + path.sep)) {
+  if (!safePath(TERM_HOME, target) || (target !== baseDir && !target.startsWith(baseDir + path.sep))) {
     return { ok: false, error: 'Access denied: file path must stay inside the isolated project folder.' };
   }
   if (isCoreBotPath(target)) {
@@ -2096,6 +2093,7 @@ export function manageIsolatedProjectFile(opts: {
 }
 
 interface ManagedBotProcess {
+  owner: string;
   projectKey: string;
   cwd: string;
   command: string;
@@ -2111,7 +2109,7 @@ const managedBotProcesses = new Map<string, ManagedBotProcess>();
 const MAX_MANAGED_LOGS = 100;
 
 function pushManagedLog(proc: ManagedBotProcess, line: string): void {
-  const safe = redactSecrets(String(line || '').trimEnd());
+  const safe = redactSecrets(String(line || '').slice(0,4096).trimEnd());
   if (!safe) return;
   const ts = new Date().toISOString().slice(11, 19);
   proc.logs.push(`[${ts}] ${safe}`);
@@ -2120,7 +2118,7 @@ function pushManagedLog(proc: ManagedBotProcess, line: string): void {
   }
 }
 
-export function listManagedBotProcesses(): Array<{
+export function listManagedBotProcesses(owner?: string): Array<{
   projectKey: string;
   cwd: string;
   command: string;
@@ -2129,10 +2127,10 @@ export function listManagedBotProcesses(): Array<{
   exitCode: number | null;
   startedAt: string;
 }> {
-  return Array.from(managedBotProcesses.values()).map((p) => ({
+  return Array.from(managedBotProcesses.values()).filter(p => !owner || p.owner === owner).map((p) => ({
     projectKey: p.projectKey,
     cwd: formatShortCwd(p.cwd),
-    command: p.command,
+    command: redactSecrets(p.command),
     pid: p.pid,
     status: p.status,
     exitCode: p.exitCode,
@@ -2148,7 +2146,7 @@ async function stopManagedBotInternal(proc: ManagedBotProcess): Promise<void> {
     return;
   }
   const child = proc.child;
-  killChildTree(child, 'SIGTERM');
+  await removeSandbox(child);
   await new Promise<void>((resolve) => {
     const start = Date.now();
     const t = setInterval(() => {
@@ -2165,6 +2163,8 @@ async function stopManagedBotInternal(proc: ManagedBotProcess): Promise<void> {
   proc.pid = null;
   proc.status = 'stopped';
 }
+
+const changingProjects = new Set<string>();
 
 export async function manageUserBotProcess(opts: {
   action: 'list' | 'start' | 'restart' | 'stop' | 'logs';
@@ -2185,25 +2185,164 @@ export async function manageUserBotProcess(opts: {
   logs?: string[];
   processes?: ReturnType<typeof listManagedBotProcesses>;
 }> {
+  const owner = sanitizeSegment(opts.targetUserId || opts.actor.id, 'shared');
   if (opts.action === 'list') {
-    return { ok: true, processes: listManagedBotProcesses() };
+    return { ok: true, processes: listManagedBotProcesses(owner) };
   }
 
   const key = sanitizeSegment(
     opts.projectKey || `${opts.targetUserId || 'shared'}_${opts.projectFolder || 'bot'}`,
     'user_bot'
   );
-  const existing = managedBotProcesses.get(key) || null;
+  const slot = owner + ':' + key;
+  const existing = managedBotProcesses.get(slot) || null;
 
   if (opts.action === 'logs') {
     if (!existing) return { ok: false, error: `No managed process found for "${key}".` };
     return { ok: true, projectKey: key, status: existing.status, pid: existing.pid, logs: existing.logs.slice(-60) };
   }
 
-  if (opts.action === 'stop') {
-    if (!existing) return { ok: false, error: `No managed process found for "${key}".` };
-    await stopManagedBotInternal(existing);
-    pushManagedLog(existing, '[Process stopped cleanly]');
+  if (changingProjects.has(slot)) return { ok: false, error: 'Project is already starting or stopping.' };
+  changingProjects.add(slot);
+  try {
+    if (opts.action === 'stop') {
+      if (!existing) return { ok: false, error: `No managed process found for "${key}".` };
+      await stopManagedBotInternal(existing);
+      pushManagedLog(existing, '[Process stopped cleanly]');
+      logActivityEvent({
+        actorRole: 'ai',
+        actorId: opts.actor.id,
+        actorName: opts.actor.name,
+        actionType: 'terminal_command',
+        targetType: 'user_bot_process',
+        targetId: key,
+        details: 'Stopped managed user bot process'
+      });
+      return { ok: true, projectKey: key, status: existing.status, pid: null };
+    }
+
+    // Start or Restart
+    let targetCwd = existing?.cwd || '';
+    if (!existing || opts.projectFolder) {
+      const dirCheck = resolveIsolatedProjectDir({
+        targetUserId: owner,
+        projectFolder: opts.projectFolder
+      });
+      if (!dirCheck.ok || !dirCheck.dir) {
+        return { ok: false, error: dirCheck.error || 'Invalid project directory' };
+      }
+      targetCwd = dirCheck.dir;
+    }
+    const runCmd = String(opts.command || existing?.command || '').trim();
+    if (!targetCwd || !fs.existsSync(targetCwd)) {
+      return { ok: false, error: `Project folder not found for "${key}".` };
+    }
+    if (!runCmd) {
+      return { ok: false, error: 'Please specify the command to run this bot (e.g. "node index.js" or "python3 bot.py").' };
+    }
+    if (triesToModifyCoreBotFiles(runCmd, targetCwd)) {
+      return { ok: false, error: 'Protected: command cannot modify main bot core source files.' };
+    }
+
+    if (/\bnpm\s+(install|i|ci|start|run)\b/i.test(runCmd) && !fs.existsSync(path.join(targetCwd, 'package.json'))) {
+      const nested = findNestedPackageJsonDir(targetCwd, 3);
+      if (nested) {
+        targetCwd = nested;
+      }
+    }
+
+    let plan: ReturnType<typeof sandboxPlan>;
+    try {
+      plan = sandboxPlan(TERM_HOME, targetCwd, runCmd, true, opts.extraEnv);
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+    if ([...managedBotProcesses.values()].some(p => p !== existing && p.cwd === targetCwd && p.status === 'running')) {
+      return { ok:false, error:'This project is already running under a different key.' };
+    }
+    if (existing?.status === 'running') {
+      if (opts.action === 'start') return { ok: false, error: 'Already running. Use restart.' };
+      await stopManagedBotInternal(existing);
+    }
+    let child: ChildProcess;
+    try {
+      child = launchSandbox(plan);
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+    child.on('error', err => {
+      proc.status = 'crashed';
+      pushManagedLog(proc, 'Sandbox unavailable. Run bash setup-sandbox.sh on the VPS. ' + err.message);
+    });
+
+    const proc: ManagedBotProcess = {
+      owner,
+      projectKey: key,
+      cwd: targetCwd,
+      command: runCmd,
+      pid: child.pid || null,
+      child,
+      status: 'running',
+      exitCode: null,
+      startedAt: new Date().toISOString(),
+      logs: existing?.cwd === targetCwd ? existing.logs.slice(-20) : []
+    };
+    pushManagedLog(proc, `[${opts.action === 'restart' ? 'Restarted' : 'Started'}] ${runCmd} (pid=${proc.pid || '?'})`);
+    managedBotProcesses.set(slot, proc);
+
+    let ready = false;
+    child.stdout?.on('data', (d: Buffer) => {
+      for (const ln of d.toString('utf8').split(/\r?\n/, 100)) {
+        if (ln.trim()) pushManagedLog(proc, ln);
+      }
+    });
+    child.stderr?.on('data', (d: Buffer) => {
+      if (d.toString().includes('runner-ready')) ready = true;
+      for (const ln of d.toString('utf8').split(/\r?\n/, 100)) {
+        if (ln.trim()) pushManagedLog(proc, `[err] ${ln}`);
+      }
+    });
+    child.on('close', (code) => {
+      if (proc.child === child) {
+        proc.child = null;
+        proc.pid = null;
+        proc.exitCode = code ?? 0;
+        if (proc.status === 'running') {
+          proc.status = code === 0 ? 'stopped' : 'crashed';
+        }
+        pushManagedLog(proc, `[Exited code=${code ?? 'signal'}]`);
+      }
+    });
+
+    // Brief startup verification so immediate crashes/missing deps are reported clearly
+    for (let i = 0; i < 100 && !ready && proc.status === 'running'; i++) {
+      await new Promise(r => setTimeout(r, 100));
+    }
+    if (ready) await new Promise(r => setTimeout(r, 900));
+    if (!ready && proc.status === 'running') {
+      await removeSandbox(child);
+      killChildTree(child, 'SIGTERM');
+      proc.status = 'crashed';
+      pushManagedLog(proc, 'Docker startup timed out');
+    }
+
+    // Verify the OS process PID is actually alive before reporting success
+    let isAlive = false;
+    if (proc.status === 'running' && proc.pid && proc.pid > 0) {
+      try {
+        process.kill(proc.pid, 0);
+        isAlive = true;
+      } catch {
+        isAlive = false;
+      }
+    }
+    if (!isAlive && proc.status === 'running') {
+      proc.status = 'crashed';
+      proc.child = null;
+      proc.pid = null;
+      pushManagedLog(proc, '[Process failed alive check after startup]');
+    }
+
     logActivityEvent({
       actorRole: 'ai',
       actorId: opts.actor.id,
@@ -2211,153 +2350,20 @@ export async function manageUserBotProcess(opts: {
       actionType: 'terminal_command',
       targetType: 'user_bot_process',
       targetId: key,
-      details: 'Stopped managed user bot process'
+      details: `${opts.action === 'restart' ? 'Restarted' : 'Started'} user bot (${redactSecrets(runCmd)}, status=${proc.status}, verified=${isAlive})`
     });
-    return { ok: true, projectKey: key, status: existing.status, pid: null };
+
+    return {
+      ok: isAlive && proc.status === 'running',
+      projectKey: key,
+      status: proc.status,
+      pid: isAlive ? proc.pid : null,
+      command: redactSecrets(proc.command),
+      cwd: formatShortCwd(proc.cwd),
+      logs: proc.logs.slice(-30),
+      error: !isAlive ? `Process is not running (status=${proc.status}${proc.exitCode !== null ? `, code=${proc.exitCode}` : ''}). Check logs.` : undefined
+    };
+  } finally {
+    changingProjects.delete(slot);
   }
-
-  // Start or Restart
-  let targetCwd = existing?.cwd || '';
-  if (opts.targetUserId || opts.projectFolder) {
-    const dirCheck = resolveIsolatedProjectDir({
-      targetUserId: opts.targetUserId,
-      projectFolder: opts.projectFolder
-    });
-    if (!dirCheck.ok || !dirCheck.dir) {
-      return { ok: false, error: dirCheck.error || 'Invalid project directory' };
-    }
-    targetCwd = dirCheck.dir;
-  }
-  const runCmd = String(opts.command || existing?.command || '').trim();
-  if (!targetCwd || !fs.existsSync(targetCwd)) {
-    return { ok: false, error: `Project folder not found for "${key}".` };
-  }
-  if (!runCmd) {
-    return { ok: false, error: 'Please specify the command to run this bot (e.g. "node index.js" or "python3 bot.py").' };
-  }
-  if (triesToModifyCoreBotFiles(runCmd, targetCwd)) {
-    return { ok: false, error: 'Protected: command cannot modify main bot core source files.' };
-  }
-
-  if (/\bnpm\s+(install|i|ci|start|run)\b/i.test(runCmd) && !fs.existsSync(path.join(targetCwd, 'package.json'))) {
-    const nested = findNestedPackageJsonDir(targetCwd, 3);
-    if (nested) {
-      targetCwd = nested;
-    }
-  }
-
-  if (existing) {
-    await stopManagedBotInternal(existing);
-  }
-
-  const basePath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
-  const mergedPath = process.env.PATH ? `${basePath}:${process.env.PATH}` : basePath;
-  const shimPrefix =
-    'command -v python >/dev/null 2>&1 || python() { command python3 "$@"; }; ' +
-    'command -v pip >/dev/null 2>&1 || pip() { command python3 -m pip "$@"; }; ';
-
-  const childEnv: Record<string, string | undefined> = {
-    ...process.env,
-    HOME: getTerminalHomeDir(),
-    PATH: mergedPath,
-    NO_COLOR: '1',
-    PIP_NO_COLOR: '1',
-    TERM: 'dumb',
-    FORCE_COLOR: '0',
-    CI: 'true'
-  };
-  // Never leak the host bot's token into a separate user bot process
-  delete childEnv.BOT_TOKEN;
-  delete childEnv.TOKEN;
-  delete childEnv.TELEGRAM_BOT_TOKEN;
-  if (opts.extraEnv) {
-    for (const [k, v] of Object.entries(opts.extraEnv)) {
-      if (typeof v === 'string') childEnv[k] = v;
-    }
-  }
-
-  const child = spawn('/bin/bash', ['-c', `${shimPrefix}${runCmd}`], {
-    cwd: targetCwd,
-    detached: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: childEnv as NodeJS.ProcessEnv
-  });
-  child.unref();
-
-  const proc: ManagedBotProcess = {
-    projectKey: key,
-    cwd: targetCwd,
-    command: runCmd,
-    pid: child.pid || null,
-    child,
-    status: 'running',
-    exitCode: null,
-    startedAt: new Date().toISOString(),
-    logs: existing ? existing.logs.slice(-20) : []
-  };
-  pushManagedLog(proc, `[${opts.action === 'restart' ? 'Restarted' : 'Started'}] ${runCmd} (pid=${proc.pid || '?'})`);
-  managedBotProcesses.set(key, proc);
-
-  child.stdout?.on('data', (d: Buffer) => {
-    for (const ln of d.toString('utf8').split(/\r?\n/)) {
-      if (ln.trim()) pushManagedLog(proc, ln);
-    }
-  });
-  child.stderr?.on('data', (d: Buffer) => {
-    for (const ln of d.toString('utf8').split(/\r?\n/)) {
-      if (ln.trim()) pushManagedLog(proc, `[err] ${ln}`);
-    }
-  });
-  child.on('close', (code) => {
-    if (proc.child === child) {
-      proc.child = null;
-      proc.pid = null;
-      proc.exitCode = code ?? 0;
-      if (proc.status === 'running') {
-        proc.status = code === 0 ? 'stopped' : 'crashed';
-      }
-      pushManagedLog(proc, `[Exited code=${code ?? 'signal'}]`);
-    }
-  });
-
-  // Brief startup verification so immediate crashes/missing deps are reported clearly
-  await new Promise((r) => setTimeout(r, 900));
-
-  // Verify the OS process PID is actually alive before reporting success
-  let isAlive = false;
-  if (proc.status === 'running' && proc.pid && proc.pid > 0) {
-    try {
-      process.kill(proc.pid, 0);
-      isAlive = true;
-    } catch {
-      isAlive = false;
-    }
-  }
-  if (!isAlive && proc.status === 'running') {
-    proc.status = 'crashed';
-    proc.child = null;
-    proc.pid = null;
-    pushManagedLog(proc, '[Process failed alive check after startup]');
-  }
-
-  logActivityEvent({
-    actorRole: 'ai',
-    actorId: opts.actor.id,
-    actorName: opts.actor.name,
-    actionType: 'terminal_command',
-    targetType: 'user_bot_process',
-    targetId: key,
-    details: `${opts.action === 'restart' ? 'Restarted' : 'Started'} user bot (${runCmd}, status=${proc.status}, verified=${isAlive})`
-  });
-
-  return {
-    ok: isAlive && proc.status === 'running',
-    projectKey: key,
-    status: proc.status,
-    pid: isAlive ? proc.pid : null,
-    command: proc.command,
-    cwd: formatShortCwd(proc.cwd),
-    logs: proc.logs.slice(-30),
-    error: !isAlive ? `Process is not running (status=${proc.status}${proc.exitCode !== null ? `, code=${proc.exitCode}` : ''}). Check logs.` : undefined
-  };
 }

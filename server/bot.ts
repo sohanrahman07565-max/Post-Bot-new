@@ -1,3 +1,4 @@
+import { safePath } from './sandbox.ts';
 import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
 import { createDownloader, downloaderHelp } from './downloader.js';
 import { startBroadcast, type BroadcastReport } from './broadcast.ts';
@@ -10045,7 +10046,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const rootPrefix = rootDir.endsWith(path.sep) ? rootDir : rootDir + path.sep;
       const inHome = targetPath === homeDir || targetPath.startsWith(homePrefix);
       const inHostRoot = targetPath === rootDir || targetPath.startsWith(rootPrefix);
-      if (!inHome || (inHostRoot && !inHome)) {
+      if (!safePath(homeDir, targetPath) || !inHome || (inHostRoot && !inHome)) {
         return { ok: false, error: 'Protected: only files inside your HOME workspace (~) can be sent. Host bot core source files are protected.' };
       }
 
@@ -10093,6 +10094,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             '    dirs[:] = [d for d in dirs if d not in skip]',
             '    for f in files:',
             '      full = os.path.join(root, f)',
+            '      if os.path.islink(full) or not os.path.isfile(full): continue',
             '      arc = os.path.relpath(full, src)',
             '      zf.write(full, arc)'
           ].join('\n');
@@ -10635,6 +10637,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '6. STRICT SAME-LANGUAGE RULE: Always reply in the EXACT SAME language the admin uses in text or voice (if Bengali -> reply ONLY in natural Bengali script; if Banglish -> Banglish; if English -> English). NEVER reply in Korean, Chinese, Japanese, Russian, or any unrelated foreign language. When listening to voice messages, treat Bengali (বাংলা) and English as primary languages.',
       '7. Execute tools directly and silently—NEVER output intermediate filler text like "I am using tool...", "Calling list_users...", or "Checking now..." before or instead of returning the verified final answer.',
       '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! When an authorized admin provides a bot token to run their own project bot, NEVER refuse or dump a manual setup guide; configure `.env` inside their `HOME` project folder, start/restart their bot, and NEVER echo raw tokens in replies. You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot code/project file, send ONLY ONE clean `.zip` file (the single most relevant/latest project folder) with ONE concise caption/message—never send multiple ZIPs unless explicitly asked for all of them separately. NEVER claim a user bot was started or restarted with a PID unless you actually called `manage_user_bot` and it returned `ok: true` with a verified `pid`. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/PID/logs, and (d) clearly confirm the exact verified status. When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
+      'Run user bots only via manage_user_bot. Shell commands run in temporary Docker containers mounting only the current folder at /project. First use a standalone cd ~/users/<id>/<project>, then install dependencies there. Never use PM2 for user bots.',
       'You can ask questions with Telegram inline buttons. Call ask_inline_question whenever the admin requests a button-based question, quiz or vote in this chat, or when a choice or confirmation is needed. Supply the question and useful options in their language. Ask one at a time, wait for the answer and continue from it. Never ask for passwords, tokens or secrets. Do not use this for a public poll.',
       'Use download_media for video download and MP3 requests in any language, including Banglish. It sends the file directly here. Use video by default. Never suggest or run a terminal script for a media request. Ask for a missing link. Never retry cancelled or failed uploads. Only confirm delivery after sent=true.',
       '9. FAST & CONCISE REPLIES: Keep every final response short, direct, and actionable—avoid long explanations, filler, or unnecessary tool round-trips.',
@@ -10655,12 +10658,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         ctx.telegram.deleteMessage(ctx.chat.id, ctx.message.message_id).catch(() => {});
       }
 
+      if (providedToken === process.env.BOT_TOKEN?.trim()) {
+        return { text: isBnPrompt ? 'মেইন বটের টোকেন ব্যবহার করা যাবে না। আলাদা বটের টোকেন দিন।' : 'Use a separate bot token, not the main bot token.', exited: false };
+      }
       onActivity?.({ phase: 'working', toolName: 'manage_project_file', detail: 'Editing files...' });
       const homeDir = path.resolve(getTerminalHomeDir());
       const safeUid = String(userId).replace(/[^A-Za-z0-9._-]+/g, '_');
       const userBase = path.resolve(homeDir, 'users', safeUid);
 
-      // Find the real bot project folder inside ~/users/<userId> (or HOME), avoiding one-off setup.js wrappers
+      // Find the real bot project folder inside ~/users/<userId>, avoiding one-off setup.js wrappers
       const candidates: Array<{ dir: string; mtime: number; startCmd: string; priority: number }> = [];
       const isSetupOnlyScript = (s: string) => /\b(setup|install|postinstall)\.m?js\b/i.test(s);
       const inspectDir = (dir: string, depth: number) => {
@@ -10712,13 +10718,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           inspectDir(path.join(dir, e.name), depth + 1);
         }
       };
-      if (fs.existsSync(userBase)) inspectDir(userBase, 0);
-      if (candidates.length === 0 && fs.existsSync(homeDir)) inspectDir(homeDir, 0);
+      if (safePath(homeDir, userBase) && fs.existsSync(userBase)) inspectDir(userBase, 0);
+
 
       if (candidates.length > 0) {
         candidates.sort((a, b) => (b.priority - a.priority) || (b.mtime - a.mtime));
         const chosen = candidates[0];
         const envPath = path.join(chosen.dir, '.env');
+        if (!safePath(homeDir, envPath)) return { text: 'Unsafe project .env', exited: false };
         let envContent = '';
         if (fs.existsSync(envPath)) {
           try { envContent = fs.readFileSync(envPath, 'utf8'); } catch {}
@@ -10734,7 +10741,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         if (/^TELEGRAM_BOT_TOKEN\s*=/m.test(envContent)) {
           envContent = envContent.replace(/^TELEGRAM_BOT_TOKEN\s*=.*$/m, `TELEGRAM_BOT_TOKEN=${providedToken}`);
         }
-        fs.writeFileSync(envPath, envContent, 'utf8');
+        const tempEnv = path.join(chosen.dir, '.env-' + crypto.randomUUID());
+        fs.writeFileSync(tempEnv, envContent, { flag: 'wx', mode: 0o600 });
+        fs.renameSync(tempEnv, envPath);
 
         // Verify the provided bot token identity via Telegram getMe (fast 3s timeout, never logs token)
         let botIdentity = '';
