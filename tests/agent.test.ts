@@ -217,6 +217,8 @@ test('AI waits for one owner answer, resumes the tool chain and cancels stale qu
     const body = JSON.parse(init.body);
     requests.push(body);
     if (body.messages.at(-1).role === 'tool') return reply();
+    if (body.messages.at(-1).content === 'check progress')
+      return reply('ask_inline_question', { question: 'Installation complete.', options: ['OK', 'Continue'] });
     return reply('ask_inline_question', { question: 'Which format?', options: ['Video', 'MP3'] });
   });
 
@@ -240,14 +242,21 @@ test('AI waits for one owner answer, resumes the tool chain and cancels stale qu
   await settle();
   await tap(first, 1);
   assert.equal(requests.length, 3);
-  await tap(menus[1], 2);
+  await tap(menus[1], 3);
   await settle();
   assert.equal(requests.length, 3);
   await send('Ask me again');
   await settle();
+  await tap(menus[2], 2);
+  await settle();
+  assert.equal(requests.length, 4);
   await send('Audio only');
   await settle();
   assert.equal(JSON.parse(requests[4].messages.at(-1).content).answer, 'Audio only');
+  await send('check progress');
+  await settle();
+  assert.equal(menus.length, 3);
+  assert.match(JSON.parse(requests[6].messages.at(-1).content).error, /ordinary text/);
 });
 
 test('ZIP during an active turn is extracted once and resumes the request', async t => {

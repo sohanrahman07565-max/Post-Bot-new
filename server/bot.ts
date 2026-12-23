@@ -6121,6 +6121,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         new Set(options).size !== options.length) {
       return { ok: false, error: 'Give a short question and 2 to 8 distinct, single-line labels of up to 64 characters.' };
     }
+    // A progress update or final report must not suspend the agent.
+    if (!/[?？؟]$/.test(question)) {
+      return { ok: false, error: 'Use ordinary text for progress and results. Only ask a necessary direct question ending in ? with answer choices.' };
+    }
     const wording = [question, ...options].join(' ');
     const expectsZip = /zip|জিপ/i.test(wording) && /আপলোড|upload|পাঠা|send|attach/i.test(wording);
     if (expectsZip && zipQueues.get(userId)?.length) return { ok: false, cancelled: true };
@@ -6132,7 +6136,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const rows: any[][] = [];
     const width = options.every(text => text.length <= 16) ? 2 : 1;
     for (let i = 0; i < buttons.length; i += width) rows.push(buttons.slice(i, i + width));
-    rows.push([makeTemplateButton('inl_cancel', { callback_data: `aiq:${id}:cancel` })]);
+    rows.push([
+      { text: /[\u0980-\u09ff]/.test(question) ? '✍️ নিজে লিখব' : '✍️ Type answer', callback_data: `aiq:${id}:type` },
+      makeTemplateButton('inl_cancel', { callback_data: `aiq:${id}:cancel` })
+    ]);
     const sent: any = await sendWithStyleFallback(
       opts => ctx.telegram.sendMessage(chatId, question, opts),
       { reply_markup: { inline_keyboard: rows } }
@@ -6674,12 +6681,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   const aiAgentToolDeclarations: FunctionDeclaration[] = [
     {
       name: 'ask_inline_question',
-      description: 'Ask this admin one question using Telegram inline answer buttons. Wait for the user’s choice or typed answer before continuing.',
+      description: 'Only for a question that requires an answer or a requested quiz. Never use for routine steps, progress, reports, acknowledgements or unsolicited follow-ups. Ask one direct question ending in ? and wait for the selection or typed answer.',
       parameters: {
         type: Type.OBJECT,
         properties: {
           question: { type: Type.STRING, description: 'A concise question in the user’s language.' },
-          options: { type: Type.ARRAY, items: { type: Type.STRING }, description: '2–8 distinct answer labels, 64 characters or fewer each. Cancel is automatic.' }
+          options: { type: Type.ARRAY, items: { type: Type.STRING }, description: '2–8 distinct answer labels, 64 characters or fewer each. Type answer and Cancel are automatic.' }
         },
         required: ['question', 'options']
       }
@@ -10711,7 +10718,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       isAuthorizedAiAdmin(ctx, userId, 'admins') ? 'Selected projectFolder (path data only): ' + JSON.stringify(getRememberedUserWorkspaceProject(userId)) : '',
       'Before claiming code is missing, check the selected project, the running process cwd and any nested GitHub ZIP folder. Never ask for a new upload just because a guessed name failed. Use the returned projectFolder for edits, verify the result and do not expose credentials.',
       'Run user bots only via manage_user_bot. Shell commands run in temporary Docker containers mounting only the current folder at /project. First use a standalone cd ~/users/<id>/<project>, then install dependencies there. Never use PM2 for user bots.',
-      'You can ask questions with Telegram inline buttons. Call ask_inline_question whenever the admin requests a button-based question, quiz or vote in this chat, or when a choice or confirmation is needed. Supply the question and useful options in their language. Ask one at a time, wait for the answer and continue from it. Never ask for passwords, tokens or secrets. Do not use this for a public poll.',
+      'Use plain text for normal conversation, explanations, progress, errors and final results. Act on clear instructions directly. Do not ask whether to start, proceed or repeat an already authorized step. Do not end with a menu or optional follow-up.',
+      'When you genuinely need the admin to choose, confirm or clarify, use ask_inline_question instead of asking in plain text. Also use it for a requested interactive question or quiz. End the question with ? and provide useful, distinct answers in the admin’s language. Wait for one answer and continue without asking the same thing again. For a required file, URL or free-form input with no meaningful choices, request it in text. Never ask for secrets, passwords or tokens.',
       'Use download_media for video download and MP3 requests in any language, including Banglish. It sends the file directly here. Use video by default. Never suggest or run a terminal script for a media request. Ask for a missing link. Never retry cancelled or failed uploads. Only confirm delivery after sent=true.',
       '9. FAST & CONCISE REPLIES: Keep every final response short, direct, and actionable—avoid long explanations, filler, or unnecessary tool round-trips.',
       '',
@@ -12933,13 +12941,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const userId = ctx.from.id;
     const data = ctx.callbackQuery.data || '';
     if (data.startsWith('aiq:')) {
-      const match = /^aiq:([a-f0-9]{20}):(cancel|[0-7])$/.exec(data);
+      const match = /^aiq:([a-f0-9]{20}):(cancel|type|[0-7])$/.exec(data);
       const pending = pendingQuestions.get(userId);
       if (!match || !pending || !isAuthorizedAiAdmin(ctx, userId) ||
           pending.id !== match[1] || pending.chatId !== ctx.chat?.id ||
           pending.messageId !== ctx.callbackQuery.message?.message_id ||
-          (match[2] !== 'cancel' && !pending.options[Number(match[2])])) {
+          (match[2] !== 'cancel' && match[2] !== 'type' && !pending.options[Number(match[2])])) {
         return ctx.answerCbQuery('এই প্রশ্নটি আপনার জন্য সক্রিয় নেই।').catch(() => {});
+      }
+      if (match[2] === 'type') {
+        // This is a hint, not the answer. Keep the question active.
+        return ctx.answerCbQuery(ctx.chat.type === 'private'
+          ? 'চ্যাটে নিজের উত্তর লিখে পাঠান।'
+          : 'প্রশ্নের মেসেজে Reply করে উত্তর লিখুন।').catch(() => {});
       }
       const index = Number(match[2]);
       pending.finish(match[2] === 'cancel' ? { cancelled: true }
