@@ -26,6 +26,8 @@ import {
   getAdminAccess,
   getAdminPermissions,
   isAuthorizedAdmin,
+  hashPassword,
+  parsePermissionsJson,
   isSqliteCorruptError,
   getDefaultCategory,
   normKey,
@@ -6103,6 +6105,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     finish: (result: Answer) => void;
     expectsZip: boolean;
   }>();
+  const recentMediaLinks = new Map<string, { links: string[]; updatedAt: number }>();
   const aiAgentSessions = new class extends Map<number, AgentSession> {
     override delete(id: number) {
       zipQueues.delete(id);
@@ -6698,7 +6701,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     },
     {
       name: 'download_media',
-      description: 'Download a public video or extract MP3 and send it to this Telegram chat. Use the supplied link number, starting at 1. Wait for upload confirmation.',
+      description: 'Download a public video or extract MP3 and send it to this Telegram chat. Use the supplied link number, starting at 1 (default 1). Links from the current message, replied-to message, or a recent message in this chat may be supplied automatically. Do not ask for the link again when one is available. Never invent a URL. Report the returned stage, error and diagnostic if the download fails; claim success only when ok=true and sent=true.',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -6763,6 +6766,23 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             description: 'Telegram @username (with or without @).'
           }
         }
+      }
+    },
+    {
+      name: 'manage_admins',
+      description: 'List, add, update permissions, or remove regular Telegram bot admins. Use action="list" to inspect admins; action="add" or "update" requires a numeric Telegram user ID. New admins are never super admins. If permissions are omitted on add, grant dashboard, force_sub, users, emoji and templates, but not admins. For update, provide the complete permission list. ONLY call for an explicit admin-management request. Never expose or ask for passwords.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: { type: Type.STRING, enum: ['list', 'add', 'update', 'remove'], description: 'Admin operation.' },
+          adminId: { type: Type.STRING, description: 'Numeric Telegram user ID (4–20 digits), required for add/update/remove.' },
+          permissions: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING, enum: ['dashboard', 'force_sub', 'users', 'emoji', 'templates', 'admins'] },
+            description: 'Complete permission list for add/update. Omit on add for safe defaults. Do not include super-admin status.'
+          }
+        },
+        required: ['action']
       }
     },
     {
@@ -7837,7 +7857,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     rawToolName: string,
     rawArgs: any,
     onActivity?: (event: AiActivityEvent) => void,
-    turnState?: { mediaLinks: string[]; downloads: Map<string, any>; sentWorkspaceZip: boolean; sentPaths: Set<string>; allowMultipleZips: boolean; isCancelled: () => boolean }
+    turnState?: { mediaLinks: string[]; downloadLinks: string[]; downloads: Map<string, any>; sentWorkspaceZip: boolean; sentPaths: Set<string>; allowMultipleZips: boolean; isCancelled: () => boolean }
   ): Promise<any> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
@@ -7862,6 +7882,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       list_users: 'users',
       list_user: 'users',
       get_user_details: 'users',
+      manage_admins: 'admins',
       set_user_ban: 'users',
       bulk_manage_users: 'users',
       send_bot_message: 'users',
@@ -7917,11 +7938,154 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     try {
 
+    if (name === 'manage_admins') {
+      const action = String(args.action || 'list').trim().toLowerCase();
+      const permissionKeys: AdminPermissionKey[] = ['dashboard', 'force_sub', 'users', 'emoji', 'templates', 'admins'];
+      const listAdmins = () => {
+        const rows = db.prepare(
+          `SELECT admin_id, name, username, permissions_json, is_super, created_at, updated_at
+           FROM admin_accounts ORDER BY is_super DESC, rowid ASC`
+        ).all() as any[];
+        const seen = new Set<string>();
+        const admins = rows.map(row => {
+          const adminId = String(row.admin_id);
+          seen.add(adminId);
+          const isSuper = Boolean(row.is_super) || ADMIN_IDS.has(Number(adminId));
+          return {
+            adminId,
+            name: String(row.name || `Admin ${adminId}`),
+            username: row.username ? String(row.username) : null,
+            isSuper,
+            permissions: parsePermissionsJson(row.permissions_json, isSuper),
+            createdAt: row.created_at || null,
+            updatedAt: row.updated_at || null
+          };
+        });
+        for (const id of ADMIN_IDS) {
+          const adminId = String(id);
+          if (!seen.has(adminId)) admins.unshift({
+            adminId, name: 'Environment Super Admin', username: null, isSuper: true,
+            permissions: parsePermissionsJson('{}', true), createdAt: null, updatedAt: null
+          });
+        }
+        return admins;
+      };
+
+      if (action === 'list') {
+        const admins = listAdmins();
+        return { ok: true, action, count: admins.length, admins };
+      }
+      if (!['add', 'update', 'remove'].includes(action)) {
+        return { ok: false, error: 'Choose list, add, update, or remove.' };
+      }
+
+      const rawAdminId = String(args.adminId || '').trim();
+      if (!/^\\d{4,20}$/.test(rawAdminId)) {
+        return { ok: false, error: 'A numeric Telegram user ID (4–20 digits) is required.' };
+      }
+      const adminId = String(Number(rawAdminId));
+      if (ADMIN_IDS.has(Number(adminId))) {
+        return { ok: false, error: 'This ID is configured as an environment super admin and cannot be changed here.' };
+      }
+
+      const existing = db.prepare(
+        `SELECT admin_id, is_super FROM admin_accounts WHERE admin_id = ?`
+      ).get(adminId) as { admin_id: string; is_super: number } | undefined;
+
+      if (action === 'add') {
+        if (existing) return { ok: false, error: 'This user is already an admin. Use action="update" to change permissions.' };
+        const selected = Array.isArray(args.permissions)
+          ? args.permissions.map((value: unknown) => String(value).trim())
+          : permissionKeys.filter(key => key !== 'admins');
+        const invalid = selected.filter((key: string) => !permissionKeys.includes(key as AdminPermissionKey));
+        if (invalid.length) return { ok: false, error: 'Unknown permission: ' + invalid.join(', ') };
+        const permissions = Object.fromEntries(
+          permissionKeys.map(key => [key, selected.includes(key)])
+        ) as Record<AdminPermissionKey, boolean>;
+        if (!permissionKeys.some(key => permissions[key])) {
+          return { ok: false, error: 'At least one permission must be enabled.' };
+        }
+
+        const known = db.prepare(
+          `SELECT name, username FROM bot_users WHERE user_id = ?`
+        ).get(Number(adminId)) as { name?: string; username?: string } | undefined;
+        let name = String(known?.name || `Admin ${adminId}`);
+        let username = known?.username ? String(known.username) : null;
+        try {
+          const profile: any = await withTimeout(ctx.telegram.getChat(Number(adminId)), 3000);
+          const fullName = [profile?.first_name, profile?.last_name].filter(Boolean).join(' ').trim();
+          if (fullName) name = fullName;
+          if (profile?.username) username = String(profile.username);
+        } catch {}
+
+        // A random unknown password keeps the Telegram-admin record secure. Admins can
+        // use the Telegram Mini App login; no password or token is exposed to the model.
+        const passwordHash = hashPassword(crypto.randomBytes(32).toString('base64url'));
+        db.prepare(
+          `INSERT INTO admin_accounts (admin_id, name, username, password_hash, permissions_json, is_super, updated_at)
+           VALUES (?, ?, ?, ?, ?, 0, datetime('now'))`
+        ).run(adminId, name, username, passwordHash, JSON.stringify(permissions));
+        logActivityEvent({
+          actorRole: 'ai', actorId: String(userId), actorName: getUserDisplayName(ctx.from),
+          actionType: 'admin_added', targetType: 'admin', targetId: adminId, targetName: name,
+          details: `Added admin ${name} (${adminId}) via /ai Agent`,
+          metadata: { permissions }
+        });
+        return { ok: true, action, adminId, name, username, permissions, note: 'Regular admin added. Ask them to open the bot and send /start; no password was requested or exposed.' };
+      }
+
+      if (!existing) return { ok: false, error: 'Admin ID not found.' };
+      if (Boolean(existing.is_super)) {
+        return { ok: false, error: 'Super-admin accounts are protected and cannot be changed or removed by this tool.' };
+      }
+
+      if (action === 'update') {
+        if (!Array.isArray(args.permissions)) {
+          return { ok: false, error: 'Provide the complete permissions array for the update.' };
+        }
+        const selected = args.permissions.map((value: unknown) => String(value).trim());
+        const invalid = selected.filter((key: string) => !permissionKeys.includes(key as AdminPermissionKey));
+        if (invalid.length) return { ok: false, error: 'Unknown permission: ' + invalid.join(', ') };
+        const permissions = Object.fromEntries(
+          permissionKeys.map(key => [key, selected.includes(key)])
+        ) as Record<AdminPermissionKey, boolean>;
+        if (!permissionKeys.some(key => permissions[key])) {
+          return { ok: false, error: 'At least one permission must remain enabled.' };
+        }
+        if (adminId === String(userId) && !permissions.admins) {
+          return { ok: false, error: 'You cannot remove your own Admin management permission.' };
+        }
+        db.prepare(
+          `UPDATE admin_accounts SET permissions_json = ?, updated_at = datetime('now') WHERE admin_id = ?`
+        ).run(JSON.stringify(permissions), adminId);
+        logActivityEvent({
+          actorRole: 'ai', actorId: String(userId), actorName: getUserDisplayName(ctx.from),
+          actionType: 'admin_updated', targetType: 'admin', targetId: adminId,
+          details: `Updated admin permissions for ${adminId} via /ai Agent`,
+          metadata: { permissions }
+        });
+        return { ok: true, action, adminId, permissions };
+      }
+
+      if (action === 'remove') {
+        if (adminId === String(userId)) return { ok: false, error: 'You cannot remove your own admin account.' };
+        db.prepare(`DELETE FROM admin_accounts WHERE admin_id = ?`).run(adminId);
+        db.prepare(`DELETE FROM admin_sessions WHERE admin_id = ?`).run(adminId);
+        logActivityEvent({
+          actorRole: 'ai', actorId: String(userId), actorName: getUserDisplayName(ctx.from),
+          actionType: 'admin_removed', targetType: 'admin', targetId: adminId,
+          details: `Removed admin ${adminId} via /ai Agent`
+        });
+        return { ok: true, action, adminId };
+      }
+      return { ok: false, error: 'Unsupported admin action.' };
+    }
+
     if (name === 'download_media') {
       const index = Number(args.link ?? 1);
-      const url = turnState?.mediaLinks[index - 1];
-      if (!turnState || !url || !Number.isSafeInteger(index))
-        return { ok: false, error: 'Ask for a public video link in the current message or reply.' };
+      const url = turnState?.downloadLinks[index - 1];
+      if (!turnState || !url || !Number.isSafeInteger(index) || index < 1)
+        return { ok: false, error: 'No video link was found in this message, its reply, or recent chat context. Ask the admin for the link once.' };
       const mode = args.mode === 'audio' ? 'audio' : 'video';
       const key = mode + ':' + url;
       if (turnState.downloads.has(key)) return turnState.downloads.get(key);
@@ -10726,7 +10890,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       'Use plain text for normal conversation, explanations, progress, errors and final results. Act on clear instructions directly. Do not ask whether to start, proceed or repeat an already authorized step. Do not end with a menu or optional follow-up.',
       'Minimize turns. Resolve routine details using the supplied context and tools. Follow the requested source directly. Use an already uploaded project for edits or a supplied GitHub URL for a requested clone. Never ask GitHub versus ZIP or whether the user will upload. If blocked after checking available sources, state the blocker and request the missing file or link once in plain text. Never invent permission for overwrites, publication or other consequential decisions.',
       'When you genuinely need the admin to choose, confirm or clarify, use ask_inline_question instead of asking in plain text. Also use it for a requested interactive question or quiz. End the question with ? and provide useful, distinct answers in the admin’s language. Wait for one answer and continue without asking the same thing again. For a required file, URL or free-form input with no meaningful choices, request it in text. Never ask for secrets, passwords or tokens.',
-      'Use download_media for video download and MP3 requests in any language, including Banglish. It sends the file directly here. Use video by default. Never suggest or run a terminal script for a media request. Ask for a missing link. Never retry cancelled or failed uploads. Only confirm delivery after sent=true.',
+      'Use manage_admins for admin listing, adding, permission updates and removal. Require a numeric Telegram user ID for changes. New accounts are regular admins only; never create, promote, edit or remove a super admin. Default new-admin permissions are dashboard, force_sub, users, emoji and templates (not admins). Use the tool result as the only source of truth.',
+      'For video/MP3 requests, use download_media whenever a current, replied-to or recent media link is supplied. Use the first link by default and do not ask for a link again if one is available. Never use terminal commands for media downloads. Claim delivery only when the tool returns ok=true and sent=true. If it fails, explain the exact returned stage, error and diagnostic in the admin\'s language; never hide the cause or guess.',
       '9. FAST & CONCISE REPLIES: Keep every final response short, direct, and actionable—avoid long explanations, filler, or unnecessary tool round-trips.',
       '',
       '=== SAVED AI INSTRUCTIONS (FOLLOW ALL ACTIVE RULES & MEMORY POINTS) ===',
@@ -10908,8 +11073,32 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return [...new Set(urls)].filter(url => URL.canParse(url));
     };
     const currentLinks = suppliedLinks(ctx.message);
-    const mediaLinks = currentLinks.length ? currentLinks : suppliedLinks(ctx.message?.reply_to_message);
-    // Reuse links from Telegram replies and embedded text links in the same inference.
+    const repliedLinks = suppliedLinks(ctx.message?.reply_to_message);
+    const mediaLinks = currentLinks.length ? currentLinks : repliedLinks;
+    // Preserve recent user-supplied media links for short follow-up commands like "download it".
+    const cacheKey = String(userId) + ':' + String(ctx.chat?.id || userId);
+    const nonCodeLinks = (links: string[]) => links.filter(link => {
+      try {
+        const host = new URL(link).hostname.toLowerCase().replace(/^www\./, '');
+        return !['github.com', 'gitlab.com', 'bitbucket.org'].includes(host);
+      } catch { return false; }
+    });
+    const incomingDownloadLinks = nonCodeLinks(mediaLinks);
+    if (incomingDownloadLinks.length) {
+      recentMediaLinks.set(cacheKey, { links: incomingDownloadLinks.slice(0, 10), updatedAt: Date.now() });
+      if (recentMediaLinks.size > 200) {
+        const oldest = [...recentMediaLinks.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt).slice(0, 50);
+        for (const [key] of oldest) recentMediaLinks.delete(key);
+      }
+    }
+    const mediaIntent = /download|video|mp3|audio|gaan|song|ডাউনলোড|ভিডিও|অডিও|গান|এমপি৩/i.test(cleanPrompt);
+    let downloadLinks = incomingDownloadLinks;
+    if (!downloadLinks.length && mediaIntent) {
+      const cached = recentMediaLinks.get(cacheKey);
+      if (cached && Date.now() - cached.updatedAt <= 30 * 60 * 1000) downloadLinks = cached.links;
+      else recentMediaLinks.delete(cacheKey);
+    }
+    // Reuse GitHub links independently from video/audio download links.
     const repoLinks = mediaLinks.flatMap(link => {
       const url = new URL(link);
       const repo = url.pathname.match(/^\/([\w.-]+)\/([\w.-]+)\/?$/);
@@ -10920,6 +11109,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const answers: string[] = [];
     const turnState = {
       mediaLinks,
+      downloadLinks,
       downloads: new Map<string, any>(),
       sentWorkspaceZip: false,
       sentPaths: new Set<string>(),
@@ -10929,11 +11119,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const agentRes = await runMultiProviderAgentTurn({
       systemInstruction,
       history: session.history.slice(-6),
-      userPrompt: repoLinks.length
-        ? cleanPrompt + '\n[GitHub repository links supplied with this message: ' + repoLinks.join(', ') + ']'
-        : mediaLinks.length
-        ? cleanPrompt + '\n[Available download links in order: ' + mediaLinks.map((url, i) => (i + 1) + ' ' + new URL(url).hostname).join(', ') + ']'
-        : cleanPrompt,
+      userPrompt: [
+        cleanPrompt,
+        ...(repoLinks.length ? ['[GitHub repository links supplied with this message: ' + repoLinks.join(', ') + ']'] : []),
+        ...(mediaIntent && downloadLinks.length
+          ? ['[Available video/audio download links in order: ' + downloadLinks.map((url, i) => (i + 1) + ' ' + new URL(url).hostname).join(', ') + ']']
+          : [])
+      ].join('\n'),
       audioInput,
       toolDeclarations: aiAgentToolDeclarations,
       isCancelled: turnState.isCancelled,
