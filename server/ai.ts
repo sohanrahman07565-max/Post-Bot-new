@@ -76,6 +76,7 @@ export function describeAiToolAction(toolName?: string): string {
   switch (String(toolName || '').trim()) {
     case 'ask_inline_question': return 'Preparing answer choices';
     case 'download_media': return 'Downloading media';
+    case 'manage_admins': return 'Managing bot admins';
     case 'get_bot_status': return 'Checking bot status';
     case 'list_users': return 'Listing users';
     case 'get_user_details': return 'Reading user details';
@@ -2569,6 +2570,7 @@ export async function runMultiProviderAgentTurn(params: {
       : '',
     params.toolDeclarations.length ? 'For every tool call write progress_text yourself. In one short first-person sentence in the admin’s language, say what you are doing right now for their specific request. Use the actual action and verified prior results. Example for a Bengali request: “বটের কোন ফাইলে ডাউনলোডের সমস্যা হচ্ছে তা খুঁজছি।” Do not copy this example. No plans, reasoning, commands, private data, IDs, URLs, credentials, message contents or claims of success. Never put progress_text in the final reply.' : '',
     'Use one tool at a time. Wait for its result before deciding the next action. Never repeat a completed action. A stillRunning, timedOut or uncertain result does not confirm completion.',
+    'TOOL RESULT TRUTH: Never claim a download, upload, admin change, file edit, bot operation or other action succeeded unless its tool result explicitly confirms success. If a tool returns ok=false, report its exact error, stage and diagnostic in the admin’s language. Do not invent a cause, hide the failure, or claim completion.',
     hasBengaliScript(cleanPrompt)
       ? 'CRITICAL LANGUAGE LOCK: The admin wrote in Bengali (বাংলা). You MUST respond ONLY in natural Bengali (বাংলা) script. Never reply in Korean, Chinese, Japanese, or unrelated foreign languages.'
       : hasAudio
