@@ -7980,7 +7980,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       }
 
       const rawAdminId = String(args.adminId || '').trim();
-      if (!/^\\d{4,20}$/.test(rawAdminId)) {
+      if (!/^\d{4,20}$/.test(rawAdminId)) {
         return { ok: false, error: 'A numeric Telegram user ID (4–20 digits) is required.' };
       }
       const adminId = String(Number(rawAdminId));
