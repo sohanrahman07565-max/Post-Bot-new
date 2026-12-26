@@ -214,15 +214,40 @@ export function createDownloader(telegram, chatId) {
       ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
       : `${m}:${String(sec).padStart(2, '0')}`;
   }
-  function failureMessage(error, stage) {
-    // Never log signed CDN URLs, tokens or message content.
-    const code = String(
+  function safeDiagnostic(error) {
+    let message = String(error?.message || error || 'Unknown error');
+    message = message.replace(/https?:\/\/[^\s"'<>]+/gi, raw => {
+      try {
+        const url = new URL(raw);
+        return url.origin + url.pathname;
+      } catch { return '[URL]'; }
+    });
+    message = message
+      .replace(/((?:authorization|cookie|token|password|api[_-]?key)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+      .replace(/\b\d{6,12}:[A-Za-z0-9_-]{25,}\b/g, '[redacted-token]')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    return message.slice(-900) || 'Unknown error';
+  }
+  function errorCode(error) {
+    const raw = String(
       error?.response?.error_code || error?.code || error?.message?.match(/^HTTP (\d{3})$/)?.[1] || 'UNKNOWN'
     );
-    const safeCode = /^[A-Z0-9_]{1,40}$/.test(code) ? code : 'UNKNOWN';
-    const tool = ['ffmpeg', 'ffprobe', 'yt-dlp', 'python3'].includes(error?.path) ? error.path : '';
-    console.warn('[VIDEO DOWNLOADER]', stage, safeCode, tool);
+    return /^[A-Z0-9_]{1,40}$/.test(raw) ? raw : 'UNKNOWN';
+  }
+  function failureMessage(error, stage) {
+    // Never log signed CDN URLs, tokens or message content.
+    const safeCode = errorCode(error);
+    const rawTool = String(error?.path || error?.command || '');
+    const baseTool = path.basename(rawTool).toLowerCase();
+    const tool = ['ffmpeg', 'ffprobe', 'yt-dlp', 'python3', 'python'].find(name => baseTool === name) || '';
+    console.warn('[VIDEO DOWNLOADER]', stage, safeCode, tool, safeDiagnostic(error));
     if (missingTool(error) && tool) return 'Server tool unavailable: ' + tool + '. Please contact the bot admin.';
+    if (/No module named yt_dlp|yt-dlp.*not found/i.test(error?.message))
+      return 'yt-dlp is not installed or is unavailable in the bot runtime. Restart setup and check the downloader installation.';
+    if (/Unsupported URL|unsupported url/i.test(error?.message))
+      return 'The supplied URL format is not supported. Send the original public video URL.';
     if (/Invalid MP4|Incomplete download/i.test(error?.message))
       return 'The video file was incomplete. Please send the link again.';
     if (/ffprobe required/i.test(error?.message)) return 'This file requires ffprobe on the bot server.';
@@ -842,7 +867,9 @@ export function createDownloader(telegram, chatId) {
       const cancelled = controller.signal.aborted;
       const error = cancelled ? 'Cancelled.' : failureMessage(e, stage);
       await report.finish(error);
-      return { ok: false, cancelled, error, stage };
+      const diagnostic = safeDiagnostic(e);
+      const code = errorCode(e);
+      return { ok: false, cancelled, error, stage, code, diagnostic, retryable: !cancelled && stage !== 'upload' };
     } finally {
       activeJobs.delete(jobToken);
       if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -1533,8 +1560,10 @@ export function createDownloader(telegram, chatId) {
 
   // The agent uses the same validated sources, queue, conversion and upload as the menu.
   async function download(url, mode = 'video') {
-    const status = await bot.sendMessage(chatId, 'Checking your link…');
+    let status;
+    let stage = 'link lookup';
     try {
+      status = await bot.sendMessage(chatId, 'Checking your link…');
       const info = await discover(url);
       if (closed.signal.aborted) {
         await removeStatus(chatId, status.message_id);
@@ -1546,9 +1575,12 @@ export function createDownloader(telegram, chatId) {
         : choices.find(f => !f.audio && (!f.size || f.size <= MAX_FILE_SIZE)) || choices[0];
       return await sendMediaAndClean(chatId, status.message_id, info.url || url, selected, mode, token());
     } catch (e) {
-      const error = closed.signal.aborted ? 'Cancelled.' : failureMessage(e, 'link lookup');
-      await editSafe(chatId, status.message_id, error);
-      return { ok: false, cancelled: closed.signal.aborted, error };
+      const cancelled = closed.signal.aborted;
+      const error = cancelled ? 'Cancelled.' : failureMessage(e, status ? stage : 'Telegram status');
+      const diagnostic = safeDiagnostic(e);
+      const code = errorCode(e);
+      if (status?.message_id) await editSafe(chatId, status.message_id, error);
+      return { ok: false, cancelled, error, stage: status ? stage : 'Telegram status', code, diagnostic, retryable: !cancelled };
     }
   }
 
