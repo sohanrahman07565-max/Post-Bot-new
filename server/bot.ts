@@ -4889,20 +4889,23 @@ async function _forwardBotPostToTargetLocked(ctx: any, userId: number, target: a
 
     if (sentToTarget?.message_id) {
       recentPostForwards.set(lockKey, Date.now());
-      // Forwarded messages cannot carry inline reply_markup directly in Telegram Bot API;
-      // attach buttons as a linked reply only if the user explicitly added buttons
-      const hasCustomButtons = Array.isArray(draft.custom_buttons) && draft.custom_buttons.length > 0;
-      if (hasCustomButtons) {
-        const builtForMarkup = buildFinalPostContent(draft);
-        if (builtForMarkup?.replyMarkup) {
-          await sendWithStyleFallback(
-            (o) =>
-              ctx.telegram.sendMessage(target.chat_id, '👇', {
-                ...o,
-                reply_parameters: { message_id: sentToTarget.message_id }
-              }),
-            { reply_markup: builtForMarkup.replyMarkup }
-          ).catch(() => {});
+      // Keep the forwarded keyboard. If Telegram omitted it, edit only the
+      // published message. A failed edit must never resend an existing post.
+      if (!sentToTarget.reply_markup?.inline_keyboard?.length && draft.custom_buttons?.length) {
+        try {
+          const { replyMarkup } = buildFinalPostContent(draft);
+          if (replyMarkup) {
+            await sendWithStyleFallback(
+              (o) => ctx.telegram.editMessageReplyMarkup(
+                target.chat_id, sentToTarget.message_id, undefined, o.reply_markup
+              ),
+              { reply_markup: replyMarkup }
+            );
+          }
+        } catch (err: any) {
+          if (!/message is not modified/i.test(String(err?.description || err?.message))) {
+            console.warn('[POST] Could not restore forwarded keyboard', sentToTarget.message_id);
+          }
         }
       }
     }
