@@ -11631,14 +11631,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         });
       });
 
-    businessReplyQueues.set(
-      convKey,
-      task.finally(() => {
-        if (businessReplyQueues.get(convKey) === task) {
-          businessReplyQueues.delete(convKey);
-        }
-      })
-    );
+    const queuedTask = task.finally(() => {
+      if (businessReplyQueues.get(convKey) === queuedTask) {
+        businessReplyQueues.delete(convKey);
+      }
+    });
+    businessReplyQueues.set(convKey, queuedTask);
     return true;
   }
 
