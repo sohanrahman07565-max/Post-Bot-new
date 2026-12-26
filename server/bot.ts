@@ -60,6 +60,7 @@ import {
   resetAiInstructionItems,
   upsertBusinessConnection,
   removeBusinessConnection,
+  getOrderedActiveAiCredentials,
   recordOwnerBusinessActivity,
   getOwnerPauseState,
   setOwnerPresenceConfig,
@@ -11311,15 +11312,22 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return { text: lines.join('\n'), keyboard };
   }
 
-  function isBusinessInboxOwnerPausedForChat(targetChatId: string | number): boolean {
-    const state = getOwnerPauseState();
-    if (!state.paused) return false;
-    if (state.manualStatus === 'online') return true;
-    if (state.manualStatus === 'auto') {
-      // An owner's manual reply should pause only that conversation, not every customer inbox.
-      return state.lastOwnerChatId == null || String(state.lastOwnerChatId) === String(targetChatId);
-    }
-    return false;
+  function inboxBlocked(connectionId: string): boolean {
+    const cfg = readAiInboxConfig();
+    const conn = cfg.connections[connectionId];
+    const pause = getOwnerPauseState();
+    const reason = !cfg.enabled ? 'inbox_disabled'
+      : !conn?.isEnabled ? 'connection_disabled'
+      : !conn.canReply ? 'reply_permission_missing'
+      : !isAuthorizedAdmin(conn.userId, 'admins') ? 'owner_not_authorized'
+      : pause.paused ? pause.reason : '';
+    if (reason) console.info('[AI INBOX] Skipped:', reason);
+    return Boolean(reason);
+  }
+
+  function inboxError(err: any): string {
+    return redactSecrets(String(err?.response?.description || err?.message || 'Unknown error'))
+      .replace(/[\r\n\t]+/g, ' ').slice(0, 220);
   }
 
   async function handleBusinessInboxUpdate(ctx: any): Promise<boolean> {
@@ -11369,12 +11377,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (!businessConnectionId || !chatId) return true;
 
     if (bMsg.from?.is_bot || bMsg.sender_business_bot) return true;
-    const me = await getBotMeFast(ctx).catch(() => null);
+    const me = ctx.botInfo;
     if (me?.id && senderId && Number(me.id) === senderId) return true;
 
     let cfg = readAiInboxConfig();
     let conn = cfg.connections[businessConnectionId];
-    if (!conn) {
+    if (!conn || !conn.isEnabled || !conn.canReply) {
       try {
         const fetched: any = await ctx.telegram.callApi('getBusinessConnection', {
           business_connection_id: businessConnectionId
@@ -11389,13 +11397,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             isEnabled: fetched.is_enabled !== false
           });
           conn = cfg.connections[businessConnectionId];
+        } else {
+          console.warn('[AI INBOX] Skipped: owner_not_authorized');
+          return true;
         }
-      } catch {
+      } catch (err) {
+        console.warn('[AI INBOX] Connection lookup failed:', inboxError(err));
         return true;
       }
     }
 
-    if (!conn || !isAuthorizedAdmin(conn.userId, 'admins') || !conn.isEnabled || conn.canReply === false) {
+    if (!conn || !isAuthorizedAdmin(conn.userId, 'admins') || !conn.isEnabled) {
+      inboxBlocked(businessConnectionId);
       return true;
     }
 
@@ -11405,17 +11418,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return true;
     }
 
-    if (!cfg.enabled) return true;
-
-    // Owner activity pauses only the conversation they are manually handling.
-    // AI quota exhaustion is handled by the configured fallback instead of dropping messages.
-    if (isBusinessInboxOwnerPausedForChat(chatId)) {
-      return true;
-    }
+    // Both manual online and recent owner activity pause the whole inbox.
+    if (inboxBlocked(businessConnectionId)) return true;
 
     const rawText = String(bMsg.text || bMsg.caption || '').trim();
     const voiceOrAudio = bMsg.voice || bMsg.audio || null;
-    if (!rawText && !voiceOrAudio) return true;
+    if (!rawText && !voiceOrAudio) {
+      console.info('[AI INBOX] Skipped: no text, caption or audio');
+      return true;
+    }
+    console.info('[AI INBOX] Received customer message');
 
     const dedupSig = rawText || (voiceOrAudio ? `audio:${voiceOrAudio.file_unique_id || voiceOrAudio.file_id}` : '');
     const dedupKey = `${businessConnectionId}:${chatId}:${bMsg.message_id || '0'}`;
@@ -11438,8 +11450,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       .catch(() => {})
       .then(async () => {
         const activeCfg = readAiInboxConfig();
-        if (!activeCfg.enabled) return;
-        if (isBusinessInboxOwnerPausedForChat(chatId)) return;
+        if (inboxBlocked(businessConnectionId)) return;
 
         const sendInboxTyping = () => {
           ctx.telegram
@@ -11453,7 +11464,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
         sendInboxTyping();
         const typingTimer = setInterval(() => {
-          if (isBusinessInboxOwnerPausedForChat(chatId)) {
+          if (inboxBlocked(businessConnectionId)) {
             clearInterval(typingTimer);
             return;
           }
@@ -11495,19 +11506,28 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           });
 
           const history = aiInboxHistory.get(convKey) || [];
-          const generated = await generateAiInboxReply({
+          const generated = await withTimeout(generateAiInboxReply({
             senderName,
             messageText: rawText,
             audioInput,
             history,
             instructions: composeAiInstructions(activeCfg.instructionItems || [], true),
             fallbackMessage: activeCfg.fallbackMessage
+          }), 45_000).catch((err) => {
+            console.warn('[AI INBOX] Generation failed:', inboxError(err));
+            return { text: '', silentSkip: true, reactionEmoji: null, providerUsed: null };
           });
 
-          // Re-check the relevant conversation before sending. AI quota failures should
-          // not silently drop a customer message: use the configured fallback instead.
-          if (isBusinessInboxOwnerPausedForChat(chatId)) return;
+          if (inboxBlocked(businessConnectionId)) return;
           const usedFallback = generated.silentSkip || !String(generated.text || '').trim();
+          if (usedFallback) {
+            try {
+              const creds = getOrderedActiveAiCredentials();
+              console.warn('[AI INBOX] Using fallback:', !creds.totalConfiguredCount ? 'no AI credentials'
+                : !creds.available.length ? 'no available AI credentials (check cooldown/quota)'
+                : 'AI response unavailable');
+            } catch { console.warn('[AI INBOX] Using fallback: provider status unavailable'); }
+          }
           const replyText = usedFallback
             ? String(activeCfg.fallbackMessage || '').trim()
             : String(generated.text || '').trim();
@@ -11558,14 +11578,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             business_connection_id: businessConnectionId,
             ...(bMsg.message_id ? { reply_parameters: { message_id: bMsg.message_id } } : {})
           });
-        } catch {
+        } catch (err: any) {
+          // Only retry a definite formatting/reply rejection, never an ambiguous delivery.
+          if (err?.response?.error_code !== 400 ||
+              !/entit|emoji|reply|replied|message is too long/i.test(err.response.description || '')) throw err;
+          if (inboxBlocked(businessConnectionId)) return;
           await ctx.telegram.callApi('sendMessage', {
             chat_id: chatId,
-            text: renderedInboxReply.text,
-            ...(renderedInboxReply.entities.length ? { entities: renderedInboxReply.entities } : {}),
+            text: Array.from(replyText).slice(0, 4096).join(''),
             business_connection_id: businessConnectionId
           });
         }
+        console.info('[AI INBOX] Sent', usedFallback ? 'fallback' : 'AI reply');
 
         runInBackground(() => {
           if (usedFallback) {
@@ -11615,7 +11639,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       })
       .catch((err: any) => {
         runInBackground(() => {
-          const safeError = String(err?.message || err || 'Unknown error').replace(/[\\r\\n\\t]+/g, ' ').slice(0, 220);
+          const safeError = inboxError(err);
           console.warn('[AI INBOX] Business reply error:', safeError);
           try {
             logActivityEvent({
