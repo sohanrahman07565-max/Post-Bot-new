@@ -11311,6 +11311,17 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return { text: lines.join('\n'), keyboard };
   }
 
+  function isBusinessInboxOwnerPausedForChat(targetChatId: string | number): boolean {
+    const state = getOwnerPauseState();
+    if (!state.paused) return false;
+    if (state.manualStatus === 'online') return true;
+    if (state.manualStatus === 'auto') {
+      // An owner's manual reply should pause only that conversation, not every customer inbox.
+      return state.lastOwnerChatId == null || String(state.lastOwnerChatId) === String(targetChatId);
+    }
+    return false;
+  }
+
   async function handleBusinessInboxUpdate(ctx: any): Promise<boolean> {
     const upd = ctx?.update;
     if (!upd) return false;
@@ -11396,8 +11407,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (!cfg.enabled) return true;
 
-    // Silent skip if owner is currently online / auto-paused OR all AI providers exhausted quota
-    if (getOwnerPauseState().paused || getAiQuotaPauseState().paused) {
+    // Owner activity pauses only the conversation they are manually handling.
+    // AI quota exhaustion is handled by the configured fallback instead of dropping messages.
+    if (isBusinessInboxOwnerPausedForChat(chatId)) {
       return true;
     }
 
@@ -11427,7 +11439,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       .then(async () => {
         const activeCfg = readAiInboxConfig();
         if (!activeCfg.enabled) return;
-        if (getOwnerPauseState().paused || getAiQuotaPauseState().paused) return;
+        if (isBusinessInboxOwnerPausedForChat(chatId)) return;
 
         const sendInboxTyping = () => {
           ctx.telegram
@@ -11441,7 +11453,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
         sendInboxTyping();
         const typingTimer = setInterval(() => {
-          if (getOwnerPauseState().paused || getAiQuotaPauseState().paused) {
+          if (isBusinessInboxOwnerPausedForChat(chatId)) {
             clearInterval(typingTimer);
             return;
           }
@@ -11492,8 +11504,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             fallbackMessage: activeCfg.fallbackMessage
           });
 
-          // Re-check owner pause state right before sending & silently skip if quota exhausted/all failed
-          if (generated.silentSkip || !generated.text || getOwnerPauseState().paused) {
+          // Re-check the relevant conversation before sending. AI quota failures should
+          // not silently drop a customer message: use the configured fallback instead.
+          if (isBusinessInboxOwnerPausedForChat(chatId)) return;
+          const usedFallback = generated.silentSkip || !String(generated.text || '').trim();
+          const replyText = usedFallback
+            ? String(activeCfg.fallbackMessage || '').trim()
+            : String(generated.text || '').trim();
+          if (!replyText) {
+            console.warn('[AI INBOX] No reply or fallback configured; message was not answered.');
             return;
           }
 
@@ -11504,8 +11523,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             source: 'business_inbox'
           });
 
-          const replyText = generated.text;
-          const reactionEmoji = generated.reactionEmoji;
+          const reactionEmoji = usedFallback ? null : generated.reactionEmoji;
 
         if (reactionEmoji && bMsg.message_id) {
           runInBackground(() => {
@@ -11550,6 +11568,17 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
 
         runInBackground(() => {
+          if (usedFallback) {
+            logActivityEvent({
+              actorRole: 'ai',
+              actorName: 'AI Inbox Fallback',
+              actionType: 'ai_inbox_fallback',
+              targetType: 'business_chat',
+              targetId: String(chatId),
+              targetName: senderName,
+              details: 'AI providers did not return a usable reply; sent the configured fallback message.'
+            });
+          }
           const historyUserText = audioInput
             ? rawText
               ? `[Voice + caption]: ${rawText}`
@@ -11576,7 +11605,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             targetType: 'business_chat',
             targetId: String(chatId),
             targetName: senderName,
-            details: `Replied to ${senderName} via ${generated.providerUsed || 'AI'}${audioInput ? ' (voice)' : ''}${reactionEmoji ? ` · reacted ${reactionEmoji}` : ''}`
+            details: `Replied to ${senderName} via ${usedFallback ? 'configured fallback' : (generated.providerUsed || 'AI')}${audioInput ? ' (voice)' : ''}${reactionEmoji ? ` · reacted ${reactionEmoji}` : ''}`
           });
         });
         } finally {
@@ -11586,7 +11615,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       })
       .catch((err: any) => {
         runInBackground(() => {
-          console.warn('[AI INBOX] Business reply error:', err?.message || err);
+          const safeError = String(err?.message || err || 'Unknown error').replace(/[\\r\\n\\t]+/g, ' ').slice(0, 220);
+          console.warn('[AI INBOX] Business reply error:', safeError);
+          try {
+            logActivityEvent({
+              actorRole: 'ai',
+              actorName: 'AI Inbox',
+              actionType: 'ai_inbox_failed',
+              targetType: 'business_chat',
+              targetId: String(chatId),
+              targetName: senderName,
+              details: 'Business reply failed: ' + safeError
+            });
+          } catch {}
         });
       });
 
