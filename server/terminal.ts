@@ -5,6 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import {
   db,
+  encryptAiApiKey,
+  decryptAiApiKey,
   listAllPolls,
   searchActivityLogs,
   readApConfig,
@@ -1946,6 +1948,7 @@ export function getUserWorkspaceDir(userId: string | number): string {
 }
 
 function resolveIsolatedProjectDir(opts: {
+  remember?: boolean;
   targetUserId?: string | number;
   projectFolder?: string;
 }): { ok: boolean; dir?: string; relPath?: string; error?: string } {
@@ -1971,7 +1974,7 @@ function resolveIsolatedProjectDir(opts: {
     if (!fs.statSync(dir, {throwIfNoEntry:false})?.isDirectory()) {
       return {ok:false, error:'Project directory does not exist. List the workspace to find the actual path.'};
     }
-    if (opts.targetUserId && opts.projectFolder && String(opts.projectFolder).trim() && fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+    if (opts.remember !== false && opts.targetUserId && opts.projectFolder && String(opts.projectFolder).trim() && fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
       const rel = path.relative(base, resolved).replace(/\\/g, '/');
       if (rel && !rel.startsWith('..')) {
         rememberUserWorkspaceProject(opts.targetUserId, rel);
@@ -2179,6 +2182,53 @@ async function stopManagedBotInternal(proc: ManagedBotProcess): Promise<void> {
 
 const changingProjects = new Set<string>();
 
+let supervisorClosing = false;
+export function prepareManagedBotShutdown() {
+  supervisorClosing = true;
+}
+
+function ensureManagedRuns() {
+  db.exec(`CREATE TABLE IF NOT EXISTS managed_bot_runs (
+    slot TEXT PRIMARY KEY, launch TEXT NOT NULL
+  )`);
+}
+
+function forgetManagedRun(slot: string) {
+  return db.prepare('DELETE FROM managed_bot_runs WHERE slot = ?').run(slot).changes;
+}
+
+// Restore only verified launches, never infer a command from arbitrary project files.
+export async function restoreManagedBots() {
+  ensureManagedRuns();
+  const rows = db.prepare('SELECT slot, launch FROM managed_bot_runs').all();
+  await Promise.all(rows.map(async ({slot, launch}) => {
+    try {
+      const {owner, key, folder, command, extraEnv} = JSON.parse(decryptAiApiKey(launch) || 'null');
+      if (slot !== owner + ':' + key || sanitizeSegment(owner, '') !== owner ||
+          sanitizeSegment(key, '') !== key || !owner || !key || !folder || !command) throw Error();
+      for (const delay of [0, 2000, 5000, 10000]) {
+        if (delay) await new Promise(r => setTimeout(r, delay));
+        if (supervisorClosing || changingProjects.has(slot) ||
+            managedBotProcesses.get(slot)?.status === 'running' ||
+            db.prepare('SELECT launch FROM managed_bot_runs WHERE slot = ?').get(slot)?.launch !== launch) return;
+        const result = await manageUserBotProcess({
+          action: 'start', targetUserId: owner, projectKey: key, projectFolder: folder,
+          command, extraEnv, actor: {id: owner, name: 'Bot recovery'}
+        }, true);
+        if (result.ok) {
+          console.info('[USER BOT] Restored', slot);
+          return;
+        }
+        // The previous container may still be releasing its name, or Docker may be booting.
+        if (result.exitCode !== 125 && !/capacity reached/i.test(result.error || '')) break;
+      }
+    } catch {
+      // Do not expose commands or credentials in the main bot log.
+    }
+    console.warn('[USER BOT] Restore failed', slot, '- check project logs and Docker');
+  }));
+}
+
 export async function manageUserBotProcess(opts: {
   action: 'list' | 'start' | 'restart' | 'stop' | 'logs';
   projectKey?: string;
@@ -2187,7 +2237,7 @@ export async function manageUserBotProcess(opts: {
   command?: string;
   extraEnv?: Record<string, string>;
   actor: { id: string; name: string };
-}): Promise<{
+}, restoring = false): Promise<{
   ok: boolean;
   error?: string;
   projectKey?: string;
@@ -2221,7 +2271,10 @@ export async function manageUserBotProcess(opts: {
   if (changingProjects.has(slot)) return { ok: false, error: 'Project is already starting or stopping.' };
   changingProjects.add(slot);
   try {
+    ensureManagedRuns();
     if (opts.action === 'stop') {
+      const removed = forgetManagedRun(slot);
+      if (!existing && removed) return { ok: true, projectKey: key, status: 'stopped', pid: null };
       if (!existing) return { ok: false, error: `No managed process found for "${key}".` };
       await stopManagedBotInternal(existing);
       pushManagedLog(existing, '[Process stopped cleanly]');
@@ -2242,14 +2295,15 @@ export async function manageUserBotProcess(opts: {
     if (!existing || opts.projectFolder) {
       const dirCheck = resolveIsolatedProjectDir({
         targetUserId: owner,
-        projectFolder: opts.projectFolder
+        projectFolder: opts.projectFolder,
+        remember: !restoring
       });
       if (!dirCheck.ok || !dirCheck.dir) {
         return { ok: false, error: dirCheck.error || 'Invalid project directory' };
       }
       targetCwd = dirCheck.dir;
     }
-    if (targetCwd && targetCwd !== getUserWorkspaceDir(owner) && fs.statSync(targetCwd, {throwIfNoEntry:false})?.isDirectory()) {
+    if (!restoring && targetCwd && targetCwd !== getUserWorkspaceDir(owner) && fs.statSync(targetCwd, {throwIfNoEntry:false})?.isDirectory()) {
       targetCwd = projectRoot(targetCwd);
     }
     const runCmd = String(opts.command || existing?.command || '').trim();
@@ -2263,7 +2317,7 @@ export async function manageUserBotProcess(opts: {
       return { ok: false, error: 'Protected: command cannot modify main bot core source files.' };
     }
 
-    if (/\bnpm\s+(install|i|ci|start|run)\b/i.test(runCmd) && !fs.existsSync(path.join(targetCwd, 'package.json'))) {
+    if (!restoring && /\bnpm\s+(install|i|ci|start|run)\b/i.test(runCmd) && !fs.existsSync(path.join(targetCwd, 'package.json'))) {
       const nested = findNestedPackageJsonDir(targetCwd, 3);
       if (nested) {
         targetCwd = nested;
@@ -2279,8 +2333,14 @@ export async function manageUserBotProcess(opts: {
     if ([...managedBotProcesses.values()].some(p => p !== existing && p.cwd === targetCwd && p.status === 'running')) {
       return { ok:false, error:'This project is already running under a different key.' };
     }
+    const folderPath = path.relative(getUserWorkspaceDir(owner), targetCwd) || '.';
+    const launch = encryptAiApiKey(JSON.stringify({
+      owner, key, folder: folderPath, command: runCmd, extraEnv: opts.extraEnv
+    }));
+    if (!decryptAiApiKey(launch)) return {ok:false, error:'Cannot persist bot launch settings.'};
     if (existing?.status === 'running') {
       if (opts.action === 'start') return { ok: false, error: 'Already running. Use restart.' };
+      forgetManagedRun(slot);
       await stopManagedBotInternal(existing);
     }
     let child: ChildProcess;
@@ -2309,6 +2369,7 @@ export async function manageUserBotProcess(opts: {
     pushManagedLog(proc, `[${opts.action === 'restart' ? 'Restarted' : 'Started'}] ${runCmd} (pid=${proc.pid || '?'})`);
     managedBotProcesses.set(slot, proc);
 
+    let persisted = false;
     let ready = false;
     child.stdout?.on('data', (d: Buffer) => {
       for (const ln of d.toString('utf8').split(/\r?\n/, 100)) {
@@ -2328,6 +2389,11 @@ export async function manageUserBotProcess(opts: {
         proc.exitCode = code ?? null;
         if (proc.status === 'running') {
           proc.status = code === 0 ? 'stopped' : 'crashed';
+        }
+        if (persisted && !supervisorClosing) {
+          try {
+            db.prepare('DELETE FROM managed_bot_runs WHERE slot = ? AND launch = ?').run(slot, launch);
+          } catch { console.warn('[USER BOT] Failed to clear launch', slot); }
         }
         pushManagedLog(proc, `[Exited code=${code ?? 'signal'}]`);
       }
@@ -2370,6 +2436,16 @@ export async function manageUserBotProcess(opts: {
       proc.child = null;
       proc.pid = null;
       pushManagedLog(proc, '[Process failed alive check after startup]');
+    }
+
+    if (isAlive && proc.status === 'running') {
+      try {
+        db.prepare('INSERT OR REPLACE INTO managed_bot_runs (slot, launch) VALUES (?, ?)').run(slot, launch);
+        persisted = true;
+      } catch {
+        await stopManagedBotInternal(proc);
+        return {ok:false, error:'Cannot save user bot for automatic recovery.'};
+      }
     }
 
     logActivityEvent({

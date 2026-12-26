@@ -63,6 +63,8 @@ import {
   getLiveAiActivitySnapshot
 } from './ai.ts';
 import {
+  restoreManagedBots,
+  prepareManagedBotShutdown,
   listTerminalHistory,
   clearTerminalHistory,
   runTerminalCommandSafe,
@@ -2574,6 +2576,7 @@ async function createServer() {
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
+    restoreManagedBots().catch(() => console.error('[USER BOT] Cannot read saved launches'));
     pruneInactiveBotUsers();
     const cleanup = setInterval(pruneInactiveBotUsers, 60 * 60 * 1000);
     cleanup.unref();
@@ -2587,6 +2590,7 @@ async function createServer() {
   });
 
   const shutdown = (sig: string) => {
+    prepareManagedBotShutdown();
     stopTelegramBot(sig);
     server.close(() => {
       try {
