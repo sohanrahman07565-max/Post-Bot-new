@@ -252,7 +252,7 @@ export function createDownloader(telegram, chatId) {
       return 'The video file was incomplete. Please send the link again.';
     if (/ffprobe required/i.test(error?.message)) return 'This file requires ffprobe on the bot server.';
     if (stage === 'upload') return 'Telegram upload failed (' + safeCode + '). Please try again later.';
-    if (['EAI_AGAIN', 'ENOTFOUND', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH'].includes(code))
+    if (['EAI_AGAIN', 'ENOTFOUND', 'ECONNRESET', 'ETIMEDOUT', 'ENETUNREACH'].includes(safeCode))
       return 'The server could not reach the media source (' + safeCode + '). Please try again later.';
     const message = friendlyError(error);
     return message.startsWith('I couldn’t finish that.')
