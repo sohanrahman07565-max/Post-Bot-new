@@ -2553,7 +2553,31 @@ async function createServer() {
     }
   }
 
+  // Expire directory entries only. Preserve bans, admins and user-owned content.
+  function pruneInactiveBotUsers() {
+    try {
+      const owners = [...ADMIN_IDS];
+      const result = db.prepare(`
+        DELETE FROM bot_users
+        WHERE datetime(last_seen) < datetime('now', '-15 days')
+          AND banned = 0
+          AND user_id NOT IN (
+            SELECT CAST(TRIM(admin_id) AS INTEGER) FROM admin_accounts
+            WHERE TRIM(admin_id) GLOB '[0-9]*'
+          )
+          ${owners.length ? `AND user_id NOT IN (${owners.map(() => '?').join(',')})` : ''}
+      `).run(...owners);
+      if (result.changes) console.info('[USERS] Removed inactive users:', result.changes);
+    } catch (err) {
+      console.error('[USERS] Inactivity cleanup failed', err);
+    }
+  }
+
   const server = app.listen(PORT, '0.0.0.0', () => {
+    pruneInactiveBotUsers();
+    const cleanup = setInterval(pruneInactiveBotUsers, 60 * 60 * 1000);
+    cleanup.unref();
+    server.once('close', () => clearInterval(cleanup));
     console.log(`[INFO] Admin Panel server listening on http://0.0.0.0:${PORT}`);
   });
 
