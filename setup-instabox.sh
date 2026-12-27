@@ -17,17 +17,63 @@ start_owned() {
     docker run -d --restart unless-stopped --label dark.box=1 --name "$name" "$@"
   fi
 }
-echo '1/3  Starting Ollama'
+echo '1/3  Checking persistent storage and starting Ollama'
+mountpoint -q /data || { echo 'Missing InstaBox /data disk. Check df -h / /data.'; exit 1; }
+store=/data/dark-box-ollama
+mkdir -p -m 700 "$store"
+[[ ! -L "$store" ]] || { echo 'Unexpected model directory symlink'; exit 1; }
+exec 9>"$store/.setup.lock"
+flock -n 9 || { echo 'Setup already running'; exit 1; }
+df -h / /data
+ready() {
+  for i in {1..40}; do
+    if docker exec "$model" ollama list >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  echo 'Ollama did not start. Check docker logs dark-box-ollama.'
+  return 1
+}
+check_space() {
+  local free
+  free=$(df -Pk "$store" | awk 'END {print $4}')
+  if (( free < 3 * 1024 * 1024 )); then
+    echo 'Need 3 GiB free on /data for a new Qwen3 4B download.'
+    exit 1
+  fi
+}
+if docker container inspect "$model" >/dev/null 2>&1; then
+  start_owned "$model"
+  ready
+  mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/root/.ollama"}}{{.Type}}:{{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}' "$model")
+  case "$mount" in
+    volume:dark-box-data)
+      # Leave healthy legacy installations alone. Replace only the failed container.
+      if ! docker exec "$model" ollama show qwen3:4b >/dev/null 2>&1; then
+        check_space
+        echo 'Moving future downloads to /data. Keeping the original Docker volume.'
+        # Reclaim only the interrupted Qwen3 4B layer, never other models or volumes.
+        docker exec "$model" sh -ec 'cd /root/.ollama/models/blobs || exit 0
+          rm -f -- sha256-3e4cb1417446*-partial sha256-3e4cb1417446*-partial-[0-9]*'
+        docker stop "$model" >/dev/null
+        docker rm "$model" >/dev/null
+      fi
+      ;;
+    "bind:$store") ;;
+    *) echo 'Unexpected Ollama storage. Nothing removed.'; exit 1 ;;
+  esac
+else
+  check_space
+fi
 docker network inspect dark-box-net >/dev/null 2>&1 || docker network create dark-box-net
-start_owned "$model" --network dark-box-net --memory 6g -v dark-box-data:/root/.ollama \
+start_owned "$model" --network dark-box-net --memory 6g --mount "type=bind,src=$store,dst=/root/.ollama" \
   -e OLLAMA_NO_CLOUD=1 -e OLLAMA_NUM_PARALLEL=1 -e OLLAMA_CONTEXT_LENGTH=24576 \
   -e OLLAMA_KV_CACHE_TYPE=q8_0 -e OLLAMA_FLASH_ATTENTION=1 ollama/ollama
-for i in {1..40}; do
-  if docker exec "$model" ollama list >/dev/null 2>&1; then break; fi
-  sleep 1
-done
+ready
 echo '2/3  Preparing Qwen3 4B'
-docker exec "$model" ollama pull qwen3:4b
+if ! docker exec "$model" ollama show qwen3:4b >/dev/null 2>&1; then
+  docker exec "$model" df -h /root/.ollama
+  docker exec "$model" ollama pull qwen3:4b
+fi
 echo '3/3  Enabling private chat access'
 dir="$HOME/.config/dark-box"
 mkdir -p "$dir"
