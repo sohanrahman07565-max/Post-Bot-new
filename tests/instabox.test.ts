@@ -6,6 +6,7 @@ import path from 'node:path';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(),'box-test-'));
 process.env.HOME = home;
+process.env.ADMIN_IDS = '111';
 process.env.DB_PATH = path.join(home, 'test.db');
 process.env.OPENAI_API_KEY = 'never-use';
 const {linkFile, parsePrivateLink} = await import('../server/instabox.ts');
@@ -61,7 +62,7 @@ test('connector accepts address and token separately without printing the token'
       if (init.headers.Authorization !== 'Bearer ibp_fake-test') throw Error();
       return Response.json({choices:[{message:{content:'OK'}}]});
     };`);
-  for (const input of [host+'\nibp_fake-test',host+'/?_\ntoken=ibp_fake-test',host+'/?_token=ibp_fake-test']) {
+  for (const input of ['BOX:example.instabox.tech:ibp_fake-test',host+'\nibp_fake-test',host+'/?_\ntoken=ibp_fake-test',host+'/?_token=ibp_fake-test']) {
     const res=spawnSync('bash',['connect-instabox.sh'],{
       input:input+'\n',encoding:'utf8',timeout:8000,
       env:{...process.env,BOT_AUTOMATION:'auto',NODE_OPTIONS:'--import='+mock}
@@ -71,4 +72,39 @@ test('connector accepts address and token separately without printing the token'
     assert.doesNotMatch(res.stdout+res.stderr,/ibp_fake-test/);
     assert.equal(fs.readFileSync(linkFile,'utf8'),host+'/?_token=ibp_fake-test');
   }
+});
+
+test('authorized /ai wakes a sleeping box once per concurrent activation',async t=>{
+  const { Telegraf, Telegram } = await import('telegraf');
+  const { configureBotHandlers } = await import('../server/bot.ts');
+  const bot=new Telegraf<any>('fake');
+  bot.botInfo={id:42,username:'testbot',first_name:'test',is_bot:true} as any;
+  configureBotHandlers(bot);
+  const requests:any[]=[];
+  const sent:string[]=[];
+  t.mock.method(Telegram.prototype,'callApi',async(method:string,p:any)=>{
+    if (method==='sendMessage') sent.push(p.text.normalize('NFKC'));
+    return {message_id:123};
+  });
+  let release!:()=>void;
+  const pending=new Promise<void>(done=>{release=done;});
+  t.mock.method(globalThis,'fetch',async(url:string,init:any)=>{
+    requests.push({url,init});
+    await pending;
+    return Response.json({choices:[{message:{role:'assistant',content:'OK'}}]});
+  });
+  let id=1;
+  const send=(uid:number)=>bot.handleUpdate({update_id:++id,message:{message_id:id,date:123,
+    chat:{id:uid,type:'private',first_name:'A'},from:{id:uid,is_bot:false,first_name:'A'},
+    text:'/ai',entities:[{offset:0,length:3,type:'bot_command'}]}});
+  await send(999);
+  assert.equal(requests.length,0);
+  await send(111);
+  await send(111);
+  release();
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].url,host+'/v1/chat/completions');
+  assert.equal(requests[0].init.headers.Authorization,'Bearer ibp_mock');
+  assert.equal(JSON.parse(requests[0].init.body).max_tokens,1);
+  assert.equal(sent.at(-1),'AI mode on');
 });

@@ -16,15 +16,16 @@ read_hidden() {
   local part=""
   REPLY=""
   IFS= read -rsp "$1" REPLY || true
-  if [[ -t 0 ]]; then
-    while IFS= read -rs -t 0.4 part || [[ -n "$part" ]]; do
-      REPLY+="$part"
-      part=""
-    done
-  fi
+  while IFS= read -rs -t 0.4 part || [[ -n "$part" ]]; do
+    if [[ "$part" == ibp_* && "$REPLY" != *"?"* && "$REPLY" != BOX:* ]]; then
+      REPLY+="?_token="
+    fi
+    REPLY+="$part"
+    part=""
+  done
   echo
 }
-read_hidden 'Paste the InstaBox URL or full private link (hidden): '
+read_hidden 'Paste full private link or BOX code once (hidden): '
 link="$REPLY"
 # A mobile terminal can wrap at ?_ or copy just the clickable origin.
 # Only prompt for a separate secret for a recognized InstaBox origin.

@@ -1,3 +1,4 @@
+import { wakeInstaBox } from './instabox.ts';
 import { automate, parseFormatAnswer, type MediaChoice } from './automation.ts';
 import { safePath } from './sandbox.ts';
 import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
@@ -63,7 +64,7 @@ import {
   resetAiInstructionItems,
   upsertBusinessConnection,
   removeBusinessConnection,
-  automationEnabled, localAiModel,
+  automationEnabled, instaBox, localAiModel,
   getOrderedActiveAiCredentials,
   recordOwnerBusinessActivity,
   getOwnerPauseState,
@@ -12668,6 +12669,26 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return next();
   });
 
+
+  async function activateAiMode(ctx: any, chatId: number) {
+    if (automationEnabled || !instaBox) {
+      return sendApSetupMessage(ctx, chatId, AI_MODE_STARTED_TEXT, buildMainKeyboard());
+    }
+    const uid = Number(ctx.from.id);
+    const session = aiAgentSessions.get(uid);
+    const wake = wakeInstaBox(instaBox);
+    const sent = await sendApSetupMessage(ctx, chatId, AI_MODE_STARTED_TEXT, buildMainKeyboard());
+    // Don't block Telegram polling while the VM resumes. A prompt already
+    // includes its own authenticated model request and needs no extra probe.
+    void wake.then(async state => {
+      if (state === 'ready' || aiAgentSessions.get(uid) !== session || activeTurns.has(uid)) return;
+      await ctx.telegram.sendMessage(chatId, state === 'auth'
+        ? 'InstaBox লিংক যাচাই হয়নি। VPS-এ নতুন প্রাইভেট লিংক দিয়ে আবার সংযোগ দিন।'
+        : 'InstaBox থেকে উত্তর আসেনি। নিজে Pause বা Stop করে থাকলে Resume বা Start করুন। আপাতত লোকাল অটোমেশন ব্যবহার করতে পারবেন।');
+    }).catch(() => {});
+    return sent;
+  }
+
   bot.command('ai', async (ctx: any) => {
     const userId = ctx.from?.id;
     const chatId = ctx.chat?.id;
@@ -12716,12 +12737,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (!rawArgs) {
-      const sent = await sendApSetupMessage(
-        ctx,
-        chatId,
-        AI_MODE_STARTED_TEXT,
-        buildMainKeyboard()
-      );
+      const sent = await activateAiMode(ctx, chatId);
       deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
       return sent;
     }
@@ -14500,12 +14516,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (!aiAgentSessions.has(Number(userId))) {
         aiAgentSessions.set(Number(userId), { active: true, history: [] });
       }
-      const sent = await sendApSetupMessage(
-        ctx,
-        cbChatId,
-        AI_MODE_STARTED_TEXT,
-        buildMainKeyboard()
-      );
+      const sent = await activateAiMode(ctx, cbChatId);
       if (cbMsgId && (!sent || Number(sent.message_id) !== Number(cbMsgId))) {
         deleteMsgBackground(ctx, cbChatId, cbMsgId);
       }
