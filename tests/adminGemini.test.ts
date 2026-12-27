@@ -10,7 +10,6 @@ test('Bengali admin tools use verified Gemini only and keep the inbox isolated',
   process.env.DB_PATH=path.join(dir,'test.db');
   process.env.ADMIN_IDS='111';
   const {enableAdminGemini,geminiFile}=await import('../server/adminGemini.ts');
-  const {linkFile}=await import('../server/instabox.ts');
   const calls:{url:string;body:any}[]=[];
   let limited=false;
   const status={role:'model',parts:[{functionCall:{name:'get_bot_status',args:{}},thoughtSignature:'sig'}]};
@@ -26,10 +25,9 @@ test('Bengali admin tools use verified Gemini only and keep the inbox isolated',
   });
   await enableAdminGemini('fake-key');
   assert.equal(fs.statSync(geminiFile).mode & 0o777,0o600);
-  fs.writeFileSync(linkFile,'https://11435-test.instabox.tech/?_token=ibp_test');
   const {db,getOrderedActiveAiCredentials,agentCredentials}=await import('../server/db.ts');
   t.after(()=>{db.close();fs.rmSync(dir,{recursive:true,force:true});});
-  assert.equal(getOrderedActiveAiCredentials().available[0].id,'local:ollama');
+  assert.ok(!getOrderedActiveAiCredentials().available.some(c=>c.id==='agent:gemini'));
   assert.equal(agentCredentials().available[0].id,'agent:gemini');
   const {runMultiProviderAgentTurn}=await import('../server/ai.ts');
   let executions=0;

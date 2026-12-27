@@ -64,7 +64,7 @@ import {
   resetAiInstructionItems,
   upsertBusinessConnection,
   removeBusinessConnection,
-  agentCredentials, geminiAgentEnabled, automationEnabled, instaBox, localAiModel,
+  agentCredentials, geminiAgentEnabled, automationEnabled, instaBox, inboxLocalModel,
   getOrderedActiveAiCredentials,
   recordOwnerBusinessActivity,
   getOwnerPauseState,
@@ -10835,9 +10835,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const lookup = managed || (plain && !session.media && quickBoxLookup(prompt));
       let unavailable = false;
       if (!geminiAgentEnabled() && !automationEnabled && instaBox?.control && isAuthorizedAiAdmin(ctx, userId)) {
-        const waking = activate ? wakeInstaBox(instaBox, !reply && !lookup) : pendingWake(instaBox);
+        const progress = reply || lookup ? undefined : (stage:string) => tracker.setPhase('working', stage);
+        const waking = activate ? wakeInstaBox(instaBox, !reply && !lookup, progress) : pendingWake(instaBox, progress);
         if (waking && !reply && !lookup) {
-          tracker.setPhase('working', 'InstaBox মেশিন আর AI মডেল যাচাই করছি…');
           const state = await waking;
           if (aiAgentSessions.get(userId) !== session) return;
           unavailable = state !== 'ready';
@@ -11615,10 +11615,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
         const owner = Symbol();
         const canGenerate = getOrderedActiveAiCredentials().available.length > 0 &&
-          (!localAiModel() || Boolean(rawText));
+          (!inboxLocalModel() || Boolean(rawText));
         try {
           let audioInput: { mimeType: string; data: string } | null = null;
-          if (canGenerate && voiceOrAudio && !localAiModel()) {
+          if (canGenerate && voiceOrAudio && !inboxLocalModel()) {
             setLiveAiActivity({ owner,
               active: true,
               phase: 'working',
@@ -11661,7 +11661,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             history,
             instructions: composeAiInstructions(activeCfg.instructionItems || [], true),
             fallbackMessage: activeCfg.fallbackMessage
-          }), localAiModel() ? 125_000 : 45_000).catch((err) => {
+          }), inboxLocalModel() ? 125_000 : 45_000).catch((err) => {
             console.warn('[AI INBOX] Generation failed:', inboxError(err));
             return { text: '', silentSkip: true, reactionEmoji: null, providerUsed: null };
           });
@@ -12759,11 +12759,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
 
   function boxProblem(state: string) {
-    if (state === 'api-auth') return 'InstaBox API key বা মেশিনের অনুমতি যাচাই করুন।';
-    if (state === 'limited') return 'InstaBox এখন মেশিন চালু করতে পারছে না। কিছুক্ষণ পরে /ai দিন।';
-    if (state === 'machine') return 'InstaBox মেশিন চালু হয়েছে কি না নিশ্চিত করা যায়নি।';
-    if (state === 'auth') return 'InstaBox-এর প্রাইভেট পোর্ট যাচাই হয়নি। VPS থেকে আবার সংযোগ দিন।';
-    return 'InstaBox মডেলের উত্তর পাওয়া যায়নি। আপাতত লোকাল অটোমেশন ব্যবহার করতে পারবেন।';
+    if (state === 'api-auth') return 'Check your InstaBox API key and machine permissions.';
+    if (state === 'limited') return 'InstaBox cannot start right now. Try /ai later.';
+    if (state === 'machine') return 'Could not confirm that InstaBox is running.';
+    if (state === 'auth') return 'Could not verify the private InstaBox connection.';
+    return 'AI model unavailable. Local automation is still available.';
   }
 
   async function activateAiMode(ctx: any, chatId: number) {
@@ -12772,23 +12772,31 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
     const uid = Number(ctx.from.id);
     const session = aiAgentSessions.get(uid);
-    const wake = wakeInstaBox(instaBox);
-    if (instaBox.control) {
-      const sent = await ctx.telegram.sendMessage(chatId,'InstaBox মেশিন আর AI মডেল যাচাই করছি…');
-      void wake.then(async state => {
-        if (aiAgentSessions.get(uid) !== session) {
-          deleteMsgBackground(ctx, chatId, sent.message_id);
-          return;
-        }
-        const text = state === 'ready' ? AI_MODE_STARTED_TEXT : boxProblem(state);
-        await ctx.telegram.editMessageText(chatId,sent.message_id,undefined,text);
-      }).catch(()=>{});
-      return sent;
-    }
-    const sent = await sendApSetupMessage(ctx, chatId, AI_MODE_STARTED_TEXT, buildMainKeyboard());
+    let initial = '';
+    let sent: any;
+    let edits = Promise.resolve();
+    const update = (stage:string) => {
+      if (!initial) { initial = stage; return; }
+      edits = edits.then(async () => {
+        const msg = await sent;
+        if (aiAgentSessions.get(uid) !== session) return;
+        await ctx.telegram.editMessageText(chatId, msg.message_id, undefined, stage);
+      }).catch(() => {});
+    };
+    const wake = wakeInstaBox(instaBox, false, update);
+    if (!initial) return sendApSetupMessage(ctx, chatId, boxProblem(await wake), buildMainKeyboard());
+    sent = ctx.telegram.sendMessage(chatId, initial);
     void wake.then(async state => {
-      if (state === 'ready' || aiAgentSessions.get(uid) !== session || activeTurns.has(uid)) return;
-      await ctx.telegram.sendMessage(chatId,boxProblem(state));
+      const msg = await sent;
+      if (aiAgentSessions.get(uid) !== session) {
+        deleteMsgBackground(ctx, chatId, msg.message_id);
+        return;
+      }
+      const text = state === 'ready' ? AI_MODE_STARTED_TEXT : boxProblem(state);
+      await edits;
+      if (aiAgentSessions.get(uid) !== session) return;
+      await ctx.telegram.editMessageText(chatId, msg.message_id, undefined, text)
+        .catch(() => ctx.telegram.sendMessage(chatId, text));
     }).catch(() => {});
     return sent;
   }

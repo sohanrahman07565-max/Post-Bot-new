@@ -2,7 +2,7 @@ import { maskAdminSecrets } from './adminGemini.ts';
 import type { BroadcastJob } from './broadcast.ts';
 import { GoogleGenAI, FunctionCallingConfigMode, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
 import {
-  agentCredentials, automationEnabled, instaBox, LOCAL_AI_URL, localAiModel, localAiOnline,
+  agentCredentials, automationEnabled, instaBox, LOCAL_AI_URL, inboxLocalModel, localAiModel, localAiOnline,
   getDefaultModelForProvider,
   getOrderedActiveAiCredentials,
   getSafeAiProviders,
@@ -834,7 +834,7 @@ async function transcribeAudioBestEffort(params: {
   openAiKey?: string | null;
   forceLanguageBn?: boolean;
 }): Promise<string | null> {
-  if (localAiModel()) return null;
+  if (inboxLocalModel()) return null;
   const opts = params.forceLanguageBn ? { forceLanguageBn: true } : undefined;
   if (params.groqKey) {
     const res = await transcribeAudioViaWhisperEndpoint(
@@ -1516,7 +1516,7 @@ async function callOpenAiCompatibleChat(params: {
       body.tool_choice = 'auto';
     }
 
-    const local = params.endpoint === LOCAL_AI_URL + '/chat/completions';
+    const local = !params.apiKey && params.endpoint === LOCAL_AI_URL + '/chat/completions';
     if (local) {
       body.messages = messagesPayload.map(m => m.role === 'system'
         ? {...m, content: m.content + '\n/no_think'} : m);
@@ -2368,7 +2368,7 @@ export async function runMultiProviderInboxReply(params: {
   }
 
   // One brief backoff retry if all attempted providers hit only transient/RPM limits (no true hard quota)
-  if (!localAiModel() && available.length > 0 && hardQuotaHitCount === 0) {
+  if (!inboxLocalModel() && available.length > 0 && hardQuotaHitCount === 0) {
     await new Promise((r) => setTimeout(r, 1500));
     for (let rIdx = 0; rIdx < available.length; rIdx++) {
       const retryCred = available[rIdx];
@@ -3593,7 +3593,7 @@ export function buildProviderSafeStatusSummary(): {
     hasAnyKey:false, availableCount:0, inCooldownCount:0, totalConfiguredCount:0,
     primaryLabel:'Local automation', onlineProviderId:null, isConfirmedOnline:false
   };
-  if (localAiModel()) return {
+  if (inboxLocalModel()) return {
     hasAnyKey:true, availableCount:1, inCooldownCount:0, totalConfiguredCount:1,
     primaryLabel:available[0].label, onlineProviderId:localAiOnline() ? available[0].id : null,
     isConfirmedOnline:localAiOnline()

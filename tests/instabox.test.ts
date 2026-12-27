@@ -13,7 +13,8 @@ const {linkFile, parsePrivateLink} = await import('../server/instabox.ts');
 const host = 'https://11435-example.instabox.tech';
 fs.mkdirSync(path.dirname(linkFile), {recursive:true});
 fs.writeFileSync(linkFile,host+'/?_token=ibp_mock');
-const {db,getOrderedActiveAiCredentials,instaBox} = await import('../server/db.ts');
+process.env.AI_INBOX_CONFIG_PATH=path.join(home,'ai.json');
+const {db,getOrderedActiveAiCredentials,instaBox,agentCredentials,upsertAiProviderConfig} = await import('../server/db.ts');
 const {runMultiProviderAgentTurn} = await import('../server/ai.ts');
 test.after(()=>{db.close();fs.rmSync(home,{recursive:true,force:true});});
 
@@ -86,7 +87,9 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   let checks=0;
   const requests:any[]=[];
   const sent:string[]=[];
+  const stages:string[]=[];
   t.mock.method(Telegram.prototype,'callApi',async(method:string,p:any)=>{
+    if (method==='editMessageText') stages.push(p.text);
     if (method==='sendMessage') sent.push(p.text.normalize('NFKC'));
     return {message_id:123};
   });
@@ -112,6 +115,9 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   await send(111);
   await send(111);
   assert.equal(checks,1);
+  assert.ok(sent.includes('Checking InstaBox status...'));
+  assert.ok(stages.includes('Checking AI model…'));
+  assert.ok(!stages.includes('Resuming InstaBox…'));
   for (const text of ['হাই!', 'Hello 👋', '/ai হ্যালো ভাই', 'user koto','মোট ইউজার কত আছে?','uptime','আমার বটটা অফ করো']) {
     const before=sent.length;
     await send(111,text);
@@ -127,6 +133,7 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   await send(111,'হাই, বটের লগ দেখাও');
   for(let i=0; i<80 && requests.length<3; i++) await new Promise(r=>setTimeout(r,10));
   assert.equal(requests.length,3);
+  assert.ok(stages.includes('AI mode on'));
   const first = JSON.parse(requests[1].init.body).tools;
   const full = JSON.parse(requests[2].init.body).tools;
   const names = first.map((tool:any)=>tool.function.name);
@@ -163,15 +170,20 @@ test('machine API selects one VM, resumes it, provisions private access and star
   const box = loadBox()!;
   assert.equal(box.control?.id,vm.id);
   assert.equal(fs.statSync(linkFile).mode & 0o777,0o600);
-  assert.equal(await wakeInstaBox(box),'ready');
+  vm.state='paused';
+  const stages:string[]=[];
+  assert.equal(await wakeInstaBox(box,false,s=>stages.push(s)),'ready');
+  assert.deepEqual(stages,['Checking InstaBox status…','Resuming InstaBox…','Checking AI model…']);
   const before = calls.length;
   assert.equal(await wakeInstaBox(box,true),'ready');
   assert.equal(calls.length,before+1);
   assert.equal(calls.at(-1).url,base+'/m_example');
-  assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,1);
-  vm.state='stopped';
-  assert.deepEqual(await Promise.all([wakeInstaBox(box),wakeInstaBox(box)]),['ready','ready']);
   assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,2);
+  vm.state='stopped';
+  stages.length=0;
+  assert.deepEqual(await Promise.all([wakeInstaBox(box,false,s=>stages.push(s)),wakeInstaBox(box)]),['ready','ready']);
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,3);
+  assert.deepEqual(stages,['Checking InstaBox status…','Starting InstaBox…','Checking AI model…']);
   const ports = calls.filter(c=>c.url.endsWith('/ports'));
   assert.equal(ports.length,1);
   assert.deepEqual(JSON.parse(ports[0].init.body),{port:11435,access:'private',rotateToken:true});
@@ -192,4 +204,27 @@ test('API rejects unauthorized requests without falling through to the model',as
   const mock=t.mock.method(globalThis,'fetch',async()=>new Response('',{status:403}));
   assert.equal(await wakeInstaBox({endpoint:host,token:'ibp_demo',control:{key:'ibk_test',id:'m_example'}}),'api-auth');
   assert.equal(mock.mock.callCount(),1);
+});
+
+test('paired agent stays on InstaBox while business replies use panel instructions without tools',async t=>{
+  const {runMultiProviderInboxReply}=await import('../server/ai.ts');
+  const {provider}=upsertAiProviderConfig({provider:'gemini',model:'gemini-3.5-flash-lite',enabled:true,apiKey:'panel-demo'});
+  assert.equal(agentCredentials().available[0].id,'local:ollama');
+  assert.deepEqual(getOrderedActiveAiCredentials().available.map(c=>c.id),[provider.id]);
+  const requests:any[]=[];
+  t.mock.method(globalThis,'fetch',async(input:any,init:any)=>{
+    const body=JSON.parse(init?.body || await input.text());
+    requests.push({url:String(input.url||input),body});
+    return Response.json({candidates:[{content:{role:'model',parts:[{text:'[REACTION: NONE]\nআপনাকে স্বাগতম।'}]},finishReason:'STOP'}]});
+  });
+  const ask=()=>runMultiProviderInboxReply({senderName:'Visitor',history:[],messageText:'হ্যালো',instructions:'custom-inbox-rule'});
+  assert.match((await ask()).text,/স্বাগতম/);
+  assert.equal(requests.length,1);
+  assert.match(requests[0].url,/gemini-3.5-flash-lite/);
+  assert.match(JSON.stringify(requests[0].body.systemInstruction),/custom-inbox-rule/);
+  assert.equal(requests[0].body.tools,undefined);
+  upsertAiProviderConfig({id:provider.id,provider:'gemini',enabled:false});
+  assert.equal((await ask()).silentSkip,true);
+  assert.equal(requests.length,1);
+  assert.equal(agentCredentials().available[0].id,'local:ollama');
 });

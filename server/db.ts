@@ -1230,11 +1230,8 @@ export function geminiAgentEnabled() {
   return agentCredentials().available[0]?.provider === 'gemini';
 }
 export function agentCredentials(): ReturnType<typeof getOrderedActiveAiCredentials> {
-  if (instaBox || adminGemini) {
-    const panel = getOrderedActiveAiCredentials(Date.now(), true);
-    if (panel.available.length) return panel;
-  }
-  if (!adminGemini) return getOrderedActiveAiCredentials();
+  // A paired machine is exclusively for the admin agent, even when asleep.
+  if (instaBox || !adminGemini) return getOrderedActiveAiCredentials(Date.now(), 'agent');
   return {available:[{id:'agent:gemini',provider:'gemini',label:adminGemini.model,
     model:adminGemini.model,apiKey:adminGemini.apiKey,source:'env'}],
     inCooldownCount:0,hardQuotaCooldownCount:0,totalConfiguredCount:1};
@@ -1245,10 +1242,14 @@ export function localAiModel() {
   if (instaBox) return boxModel;
   return process.env.LOCAL_AI_MODEL?.trim() || '';
 }
+// Preserve explicitly local-only installations without a paired machine.
+export function inboxLocalModel() {
+  return instaBox ? '' : localAiModel();
+}
 let localOnline = false;
 export function localAiOnline() { return localOnline; }
 
-export function getOrderedActiveAiCredentials(nowMs = Date.now(), panelGeminiOnly = false): {
+export function getOrderedActiveAiCredentials(nowMs = Date.now(), scope: 'inbox' | 'agent' = 'inbox'): {
   available: ResolvedAiCredential[];
   inCooldownCount: number;
   hardQuotaCooldownCount: number;
@@ -1258,8 +1259,8 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now(), panelGeminiOnl
     available: [], inCooldownCount: 0, hardQuotaCooldownCount: 0, totalConfiguredCount: 0
   };
   // Use only the local OpenAI-compatible protocol. Never fall through to hosted keys.
-  const model = localAiModel();
-  if (model && !panelGeminiOnly) return {
+  const model = scope === 'agent' ? localAiModel() : inboxLocalModel();
+  if (model) return {
     available: [{ id: 'local:ollama', provider: 'openai', label: (instaBox ? 'InstaBox · ' : 'Local · ') + model,
       model, baseUrl: LOCAL_AI_URL, apiKey: '', source: 'env' }],
     inCooldownCount: 0, hardQuotaCooldownCount: 0, totalConfiguredCount: 1
@@ -1279,9 +1280,8 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now(), panelGeminiOnl
   const usedFingerprints = new Set<string>();
 
   for (const p of orderedProviders) {
-    if (!p.enabled || (panelGeminiOnly && (p.provider !== 'gemini' || !p.encryptedKey))) continue;
+    if (!p.enabled) continue;
     const customKey = p.encryptedKey ? decryptAiApiKey(p.encryptedKey) : null;
-    if (panelGeminiOnly && !customKey) continue;
     const envKey = getEnvApiKeyForProvider(p.provider);
     const apiKey = customKey || envKey;
     if (!apiKey) continue;
@@ -1316,7 +1316,8 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now(), panelGeminiOnl
     }
   }
 
-  if (panelGeminiOnly) return {
+  // With a paired machine only send business messages to enabled panel entries.
+  if (instaBox && scope === 'inbox') return {
     available: [...healthy, ...deprioritized], inCooldownCount, hardQuotaCooldownCount, totalConfiguredCount
   };
 

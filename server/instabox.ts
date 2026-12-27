@@ -63,7 +63,9 @@ function validateControl(control:Control) {
   }
 }
 
-async function ensureRunning(control:Control) {
+type Progress = (stage:string) => void;
+async function ensureRunning(control:Control, progress?:Progress) {
+  progress?.('Checking InstaBox status…');
   validateControl(control);
   const {id,key} = control;
   const deadline = Date.now()+90000;
@@ -75,6 +77,7 @@ async function ensureRunning(control:Control) {
     if (['suspended','paused','stopped'].includes(machine.state)) {
       if (!requested) {
         requested = true;
+        progress?.(machine.state === 'stopped' ? 'Starting InstaBox…' : 'Resuming InstaBox…');
         // /start resumes a suspended VM and boots a stopped one.
         try { await machineApi(key,'/'+id+'/start',{}); }
         catch (err) {
@@ -83,6 +86,9 @@ async function ensureRunning(control:Control) {
       }
     } else if (!['starting','resuming','suspending','stopping','creating'].includes(machine.state)) {
       throw Error('Machine unavailable');
+    } else if (!requested) {
+      progress?.(machine.state === 'resuming' ? 'Resuming InstaBox…'
+        : machine.state === 'starting' ? 'Starting InstaBox…' : 'Waiting for InstaBox…');
     }
     sawTransition = true;
     await pause(2000);
@@ -166,28 +172,49 @@ async function waitForModel(box:Box):Promise<WakeState> {
   }
 }
 
-const pending = new WeakMap<Box,Promise<WakeState>>();
-export function wakeInstaBox(box:Box, promptFollows = false):Promise<WakeState> {
+type WakeJob = {result:Promise<WakeState>; stage:string; listeners:Set<Progress>};
+const pending = new WeakMap<Box,WakeJob>();
+function observe(job:WakeJob, listener?:Progress) {
+  if (listener) {
+    job.listeners.add(listener);
+    if (job.stage) listener(job.stage);
+  }
+  return job.result;
+}
+export function wakeInstaBox(box:Box, promptFollows = false, listener?:Progress):Promise<WakeState> {
   if (!box.token || !box.endpoint) return Promise.resolve('auth');
   const previous = pending.get(box);
-  if (previous) return previous;
-  const job = (async () => {
-    if (!box.control) return checkModel(box);
+  if (previous) return observe(previous, listener);
+  const job:WakeJob = {stage:'', listeners:new Set(), result:Promise.resolve('offline')};
+  const progress = (stage:string) => {
+    if (stage === job.stage) return;
+    job.stage = stage;
+    for (const notify of job.listeners) notify(stage);
+  };
+  job.result = (async () => {
+    if (!box.control) {
+      progress('Checking AI model…');
+      return checkModel(box);
+    }
     const started = Date.now();
-    const resumed = await ensureRunning(box.control);
+    const resumed = await ensureRunning(box.control, progress);
     console.info('[InstaBox] machine ready ms=%d resumed=%s',Date.now()-started,resumed);
     // The actual prompt already exercises the model on a running VM.
     if (promptFollows && !resumed) return 'ready' as const;
+    progress('Checking AI model…');
     const probeStart = Date.now();
     const result = await waitForModel(box);
     console.info('[InstaBox] model probe ms=%d state=%s',Date.now()-probeStart,result);
     return result;
   })().catch(failure).finally(()=>pending.delete(box));
   pending.set(box,job);
-  return job;
+  return observe(job, listener);
 }
 
-export function pendingWake(box:Box) { return pending.get(box); }
+export function pendingWake(box:Box, listener?:Progress) {
+  const job = pending.get(box);
+  return job && observe(job, listener);
+}
 
 async function checkModel(box: Box): Promise<WakeState> {
   try {
