@@ -1221,12 +1221,26 @@ export interface ResolvedAiCredential {
   source: 'panel' | 'env';
 }
 
+export const LOCAL_AI_URL = 'http://127.0.0.1:11434/v1';
+export function localAiModel() {
+  return process.env.LOCAL_AI_MODEL?.trim() || '';
+}
+let localOnline = false;
+export function localAiOnline() { return localOnline; }
+
 export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
   available: ResolvedAiCredential[];
   inCooldownCount: number;
   hardQuotaCooldownCount: number;
   totalConfiguredCount: number;
 } {
+  // Use only the local OpenAI-compatible protocol. Never fall through to hosted keys.
+  const model = localAiModel();
+  if (model) return {
+    available: [{ id: 'local:ollama', provider: 'openai', label: 'Local · ' + model,
+      model, baseUrl: LOCAL_AI_URL, apiKey: '', source: 'env' }],
+    inCooldownCount: 0, hardQuotaCooldownCount: 0, totalConfiguredCount: 1
+  };
   const cfg = readAiInboxConfig();
   const orderedProviders = sortProvidersByOperationalHealth(
     cfg.providers,
@@ -1538,6 +1552,10 @@ export function markAiProviderExecutionResult(
     errorSummary?: string;
   }
 ): void {
+  if (credId === 'local:ollama') {
+    localOnline = result.ok;
+    return;
+  }
   const nowIso = new Date().toISOString();
   if (result.ok) {
     providerRateLimitHints.delete(credId);

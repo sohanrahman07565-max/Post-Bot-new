@@ -60,6 +60,7 @@ import {
   resetAiInstructionItems,
   upsertBusinessConnection,
   removeBusinessConnection,
+  localAiModel,
   getOrderedActiveAiCredentials,
   recordOwnerBusinessActivity,
   getOwnerPauseState,
@@ -6110,8 +6111,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     expectsZip: boolean;
   }>();
   const recentMediaLinks = new Map<string, { links: string[]; updatedAt: number }>();
+  const stopAgentStatus = new Map<number, () => void>();
   const aiAgentSessions = new class extends Map<number, AgentSession> {
     override delete(id: number) {
+      stopAgentStatus.get(id)?.();
       zipQueues.delete(id);
       pendingQuestions.get(id)?.finish({ cancelled: true });
       return super.delete(id);
@@ -10589,71 +10592,59 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     let desiredText: string | null = null;
     let closed = false;
     let lastTypingAt = 0;
-    let lastAction = '';
     let narration = '';
     let step = 0;
-    let keepAliveTimer: NodeJS.Timeout | null = null;
+    const owner = Symbol();
+    let expiry: NodeJS.Timeout | undefined;
     let queue: Promise<void> = Promise.resolve();
-
-    const triggerTyping = () => {
-      const now = Date.now();
-      if (now - lastTypingAt >= 3000) {
-        lastTypingAt = now;
-        ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
-      }
-    };
-
-    const ensureKeepAlive = () => {
-      if (keepAliveTimer || closed) return;
-      keepAliveTimer = setInterval(() => {
-        if (closed) {
-          if (keepAliveTimer) {
-            clearInterval(keepAliveTimer);
-            keepAliveTimer = null;
-          }
-          return;
-        }
-        ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
-      }, 3500);
-    };
-
-    const stopKeepAlive = () => {
-      if (keepAliveTimer) {
-        clearInterval(keepAliveTimer);
-        keepAliveTimer = null;
-      }
-    };
 
     const enqueue = (fn: () => Promise<void>) => {
       queue = queue.then(fn).catch(() => {});
     };
 
+    // Telegram typing naturally expires. Never renew it on a clock.
+    const hide = () => {
+      clearTimeout(expiry);
+      clearLiveAiActivity('telegram_ai', owner);
+      desiredText = null;
+      enqueue(async () => {
+        const id = statusMsgId;
+        statusMsgId = null;
+        currentText = null;
+        if (id) await ctx.telegram.deleteMessage(chatId, id).catch(() =>
+          ctx.telegram.editMessageText(chatId, id, undefined, '—').catch(() => {}));
+      });
+    };
+
     const setPhase = (phase: AiActivityPhase, detail?: string, toolName?: string,
       nextStep?: number, progressText?: string) => {
       if (closed) return;
+      if (phase !== 'working') {
+        hide();
+        if (phase === 'thinking' && detail !== 'Waiting for provider' && Date.now() - lastTypingAt >= 5000) {
+          lastTypingAt = Date.now();
+          ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
+        }
+        return;
+      }
+      clearTimeout(expiry);
+      expiry = setTimeout(hide, 60_000);
       if (nextStep) {
         step = nextStep;
         narration = progressText && redactSecrets(progressText) === progressText ? progressText : '';
       }
       const resolvedDetail = detail || toolName || 'Analyzing request';
       const label = toolName && /^[a-zA-Z_]{1,64}$/.test(toolName) ? ' · ' + toolName : '';
-      if (phase === 'working') {
-        // Keep the model's sentence through tool-specific updates. Counts are
-        // supplied by the broadcast worker, never estimated by the model.
-        const count = toolName === 'broadcast_message' ? resolvedDetail.match(/\(\d+\/\d+\)/)?.[0] : '';
-        const action = narration ? narration + (count ? ' ' + count : '') : resolvedDetail;
-        lastAction = (step ? 'Step ' + step + ' · ' : '') + action + label;
-      }
-      const rawStatusText = phase === 'working' ? '⚙️ ' + lastAction
-        : (phase === 'writing' ? '✍️ ' : '🧠 ') + resolvedDetail + '…' +
-          (lastAction ? '\n↳ ' + lastAction : '');
-      // Keep request-specific generated text in this chat, off the shared dashboard.
+      // Keep the model's sentence through tool-specific updates. Counts are
+      // supplied by the broadcast worker, never estimated by the model.
+      const count = toolName === 'broadcast_message' ? resolvedDetail.match(/\(\d+\/\d+\)/)?.[0] : '';
+      const action = narration ? narration + (count ? ' ' + count : '') : resolvedDetail;
+      const lastAction = (step ? 'Step ' + step + ' · ' : '') + action + label;
+      const rawStatusText = '⚙️ ' + lastAction;
       setLiveAiActivity({
-        active: true, phase, label: resolvedDetail + label, detail: resolvedDetail, source: 'telegram_ai'
+        owner, active: true, phase, label: resolvedDetail + label, detail: resolvedDetail, source: 'telegram_ai'
       });
 
-      triggerTyping();
-      ensureKeepAlive();
       if (desiredText === rawStatusText) return;
       desiredText = rawStatusText;
 
@@ -10702,33 +10693,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     };
 
     const cleanup = () => {
+      if (closed) return;
       closed = true;
-      stopKeepAlive();
-      clearLiveAiActivity('telegram_ai');
-      queue = queue
-        .then(async () => {
-          if (statusMsgId) {
-            const idToDelete = statusMsgId;
-            statusMsgId = null;
-            await ctx.telegram.deleteMessage(chatId, idToDelete).catch(() => {});
-          }
-        })
-        .catch(() => {});
+      hide();
     };
 
     return {
       setPhase,
       onActivity: (ev: AiActivityEvent) => {
+        if (closed) return;
         if (ev.waitingForAnswer) {
-          stopKeepAlive();
-          clearLiveAiActivity('telegram_ai');
-          desiredText = currentText = null;
-          lastAction = narration = '';
-          enqueue(async () => {
-            if (statusMsgId) await ctx.telegram.deleteMessage(chatId, statusMsgId).catch(() => {});
-            statusMsgId = null;
-            currentText = null;
-          });
+          hide();
+          narration = '';
           return;
         }
         setPhase(ev.phase, ev.detail, ev.toolName, ev.step, ev.progressText);
@@ -10808,6 +10784,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return ctx.reply(busyReply);
     }
     activeTurns.add(userId);
+    stopAgentStatus.set(userId, tracker.cleanup);
     void (async () => {
       if (zip) {
         tracker.setPhase('working', 'Saving & extracting ZIP file');
@@ -10815,20 +10792,24 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         if (!prepared || aiAgentSessions.get(userId) !== session) return;
         prompt = prepared;
       }
-      tracker.setPhase('thinking', 'Analyzing request');
       const result = await runAdminAiAgentTurn(ctx, userId, prompt, session, audio, tracker.onActivity);
       if (result.deferred !== undefined) {
         if (!result.deferred) return;
-        await ctx.telegram.sendMessage(ctx.chat.id, await result.deferred);
+        const summary = await result.deferred;
+        tracker.cleanup();
+        await ctx.telegram.sendMessage(ctx.chat.id, summary);
       } else {
         if (!result.exited && aiAgentSessions.get(userId) !== session) return;
+        tracker.cleanup();
         await sendApSetupMessage(ctx, ctx.chat.id, result.text, buildMainKeyboard());
       }
       deleteMsgBackground(ctx, ctx.chat.id, ctx.message?.message_id);
     })().catch(async () => {
+      tracker.cleanup();
       if (aiAgentSessions.get(userId) === session)
         await ctx.reply('⚠️ শেষ ফল নিশ্চিত করা যায়নি। আবার চালানোর আগে কাজের লগ দেখুন।').catch(() => {});
     }).finally(() => {
+      stopAgentStatus.delete(userId);
       activeTurns.delete(userId);
       activeZip.delete(userId);
       tracker.cleanup();
@@ -11455,29 +11436,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         const activeCfg = readAiInboxConfig();
         if (inboxBlocked(businessConnectionId)) return;
 
-        const sendInboxTyping = () => {
-          ctx.telegram
-            .callApi('sendChatAction', {
-              chat_id: chatId,
-              action: 'typing',
-              business_connection_id: businessConnectionId
-            })
-            .catch(() => {});
-        };
-
-        sendInboxTyping();
-        const typingTimer = setInterval(() => {
-          if (inboxBlocked(businessConnectionId)) {
-            clearInterval(typingTimer);
-            return;
-          }
-          sendInboxTyping();
-        }, 4200);
-
+        const owner = Symbol();
+        const canGenerate = getOrderedActiveAiCredentials().available.length > 0 &&
+          (!localAiModel() || Boolean(rawText));
         try {
           let audioInput: { mimeType: string; data: string } | null = null;
-          if (voiceOrAudio) {
-            setLiveAiActivity({
+          if (canGenerate && voiceOrAudio && !localAiModel()) {
+            setLiveAiActivity({ owner,
               active: true,
               phase: 'working',
               detail: `Processing inbox voice from ${senderName}`,
@@ -11497,26 +11462,29 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             }
           }
 
-          if (voiceOrAudio && !audioInput && !rawText) {
+          if (canGenerate && voiceOrAudio && !audioInput && !rawText) {
             return;
           }
 
-          setLiveAiActivity({
-            active: true,
-            phase: 'thinking',
-            detail: `Preparing inbox reply for ${senderName}`,
-            source: 'business_inbox'
-          });
+          if (inboxBlocked(businessConnectionId)) return;
+          if (canGenerate) {
+            ctx.telegram.callApi('sendChatAction', {
+              chat_id: chatId, action: 'typing', business_connection_id: businessConnectionId
+            }).catch(() => {});
+            setLiveAiActivity({owner, active:true, phase:'thinking',
+              detail:'Preparing inbox reply', source:'business_inbox'});
+          }
 
           const history = aiInboxHistory.get(convKey) || [];
-          const generated = await withTimeout(generateAiInboxReply({
+          const generated = !canGenerate ? {text:"", silentSkip:true, reactionEmoji:null, providerUsed:null}
+            : await withTimeout(generateAiInboxReply({
             senderName,
             messageText: rawText,
             audioInput,
             history,
             instructions: composeAiInstructions(activeCfg.instructionItems || [], true),
             fallbackMessage: activeCfg.fallbackMessage
-          }), 45_000).catch((err) => {
+          }), localAiModel() ? 125_000 : 45_000).catch((err) => {
             console.warn('[AI INBOX] Generation failed:', inboxError(err));
             return { text: '', silentSkip: true, reactionEmoji: null, providerUsed: null };
           });
@@ -11539,12 +11507,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             return;
           }
 
-          setLiveAiActivity({
-            active: true,
-            phase: 'writing',
-            detail: `Sending inbox reply to ${senderName}`,
-            source: 'business_inbox'
-          });
+          clearLiveAiActivity('business_inbox', owner);
 
           const reactionEmoji = usedFallback ? null : generated.reactionEmoji;
 
@@ -11636,8 +11599,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           });
         });
         } finally {
-          clearInterval(typingTimer);
-          clearLiveAiActivity('business_inbox');
+          clearLiveAiActivity('business_inbox', owner);
         }
       })
       .catch((err: any) => {

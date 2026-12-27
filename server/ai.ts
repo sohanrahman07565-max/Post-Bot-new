@@ -1,6 +1,7 @@
 import type { BroadcastJob } from './broadcast.ts';
 import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
 import {
+  LOCAL_AI_URL, localAiModel, localAiOnline,
   getDefaultModelForProvider,
   getOrderedActiveAiCredentials,
   getSafeAiProviders,
@@ -180,13 +181,16 @@ let currentLiveAiActivity: LiveAiActivitySnapshot = {
   updatedAt: Date.now()
 };
 
+let liveOwner: symbol | undefined;
 export function setLiveAiActivity(params: {
+  owner?: symbol;
   active: boolean;
   phase: AiActivityPhase | 'idle';
   label?: string;
   detail?: string;
   source?: 'telegram_ai' | 'business_inbox' | null;
 }) {
+  liveOwner = params.owner;
   const phase = params.active ? params.phase : 'idle';
   currentLiveAiActivity = {
     active: Boolean(params.active),
@@ -201,7 +205,8 @@ export function setLiveAiActivity(params: {
   };
 }
 
-export function clearLiveAiActivity(source?: 'telegram_ai' | 'business_inbox') {
+export function clearLiveAiActivity(source?: 'telegram_ai' | 'business_inbox', owner?: symbol) {
+  if (owner && owner !== liveOwner) return;
   if (source && currentLiveAiActivity.source && currentLiveAiActivity.source !== source) {
     return;
   }
@@ -216,7 +221,7 @@ export function clearLiveAiActivity(source?: 'telegram_ai' | 'business_inbox') {
 }
 
 export function getLiveAiActivitySnapshot(): LiveAiActivitySnapshot {
-  if (currentLiveAiActivity.active && Date.now() - currentLiveAiActivity.updatedAt > 90_000) {
+  if (currentLiveAiActivity.active && Date.now() - currentLiveAiActivity.updatedAt > 30_000) {
     clearLiveAiActivity();
   }
   return { ...currentLiveAiActivity };
@@ -798,6 +803,7 @@ async function transcribeAudioBestEffort(params: {
   openAiKey?: string | null;
   forceLanguageBn?: boolean;
 }): Promise<string | null> {
+  if (localAiModel()) return null;
   const opts = params.forceLanguageBn ? { forceLanguageBn: true } : undefined;
   if (params.groqKey) {
     const res = await transcribeAudioViaWhisperEndpoint(
@@ -1479,14 +1485,20 @@ async function callOpenAiCompatibleChat(params: {
       body.tool_choice = 'auto';
     }
 
+    const local = params.endpoint === LOCAL_AI_URL + '/chat/completions';
+    if (local) {
+      body.messages = messagesPayload.map(m => m.role === 'system'
+        ? {...m, content: m.content + '\n/no_think'} : m);
+    }
     const res = await fetch(params.endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.apiKey}`
+        ...(local ? {} : {Authorization: `Bearer ${params.apiKey}`})
       },
+      ...(local ? {redirect: 'error' as const} : {}),
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(45_000)
+      signal: AbortSignal.timeout(local ? 120_000 : 45_000)
     });
 
     const rawBody = await res.text().catch(() => '');
@@ -2315,7 +2327,7 @@ export async function runMultiProviderInboxReply(params: {
   }
 
   // One brief backoff retry if all attempted providers hit only transient/RPM limits (no true hard quota)
-  if (available.length > 0 && hardQuotaHitCount === 0) {
+  if (!localAiModel() && available.length > 0 && hardQuotaHitCount === 0) {
     await new Promise((r) => setTimeout(r, 1500));
     for (let rIdx = 0; rIdx < available.length; rIdx++) {
       const retryCred = available[rIdx];
@@ -2550,6 +2562,10 @@ export async function runMultiProviderAgentTurn(params: {
     };
   }
 
+  if (localAiModel() && params.audioInput?.data && !params.userPrompt?.trim()) {
+    return {text:'লোকাল AI মোডে ভয়েস সাপোর্ট নেই। লিখে পাঠান।', exited:false,
+      providerUsed:null, allFailed:true, allQuotaExhausted:false};
+  }
   const cleanPrompt = String(params.userPrompt || '').trim();
   const hasAudio = Boolean(params.audioInput && params.audioInput.data);
   const safeAgentHistory = sanitizeConversationHistoryForLanguage(params.history)
@@ -3352,9 +3368,9 @@ export async function runMultiProviderAgentTurn(params: {
     } catch (err: any) {
       if (stopped || params.isCancelled?.()) break;
       const cls = classifyAiApiError(err, err?.status);
-      if (cls.isTransient || cls.isRateLimit) {
+      if (!localAiModel() && (cls.isTransient || cls.isRateLimit)) {
         retryable.add(cred.id);
-        if (cls.isRateLimit) backoffMs = Math.max(backoffMs, cls.cooldownMs);
+        if (cls.isRateLimit) backoffMs = Math.min(5000, Math.max(backoffMs, cls.cooldownMs));
       }
       if (pass === 0 && cls.isHardQuota) hardQuotaHitCount += 1;
       markAiProviderExecutionResult(cred.id, cred.provider, {
@@ -3416,6 +3432,10 @@ export async function runMultiProviderAgentTurn(params: {
     };
   }
 
+  if (localAiModel()) return {
+    text:'লোকাল AI উত্তর দিতে পারেনি। VPS-এ docker logs --tail 20 dark-local-ai দেখুন।',
+    exited:false, providerUsed:null, allFailed:true, allQuotaExhausted:false
+  };
   const allProvidersHitHardQuota = available.length > 0 && hardQuotaHitCount >= available.length;
   if (allProvidersHitHardQuota) {
     recordAllQuotaPausedAudit('agent');
@@ -3447,6 +3467,11 @@ export function buildProviderSafeStatusSummary(): {
   isConfirmedOnline: boolean;
 } {
   const { available, inCooldownCount, totalConfiguredCount } = getOrderedActiveAiCredentials();
+  if (localAiModel()) return {
+    hasAnyKey:true, availableCount:1, inCooldownCount:0, totalConfiguredCount:1,
+    primaryLabel:available[0].label, onlineProviderId:localAiOnline() ? available[0].id : null,
+    isConfirmedOnline:localAiOnline()
+  };
   const cfg = readAiInboxConfig();
   const safeProviders = getSafeAiProviders();
   const onlinePanel = safeProviders.find((p) => p.liveStatus === 'online');

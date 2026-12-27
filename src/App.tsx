@@ -1068,6 +1068,14 @@ export default function App() {
     }
   }, [apiFetch, applyAiPayload]);
 
+  // Expire the banner even if polling stops or the server becomes unreachable.
+  useEffect(() => {
+    if (!aiLiveActivity.active) return;
+    const id = setTimeout(() => setAiLiveActivity(prev =>
+      prev === aiLiveActivity ? {...prev, active:false, phase:'idle'} : prev), 8000);
+    return () => clearTimeout(id);
+  }, [aiLiveActivity]);
+
   const fetchAiLiveStatus = useCallback(async () => {
     try {
       const r = await apiFetch('/api/ai-manage/live-status');
@@ -1075,15 +1083,7 @@ export default function App() {
       const data = await r.json();
       if (data?.liveActivity && typeof data.liveActivity === 'object') {
         const next = data.liveActivity as LiveAiActivityView;
-        setAiLiveActivity((prev) =>
-          prev.active === next.active &&
-          prev.phase === next.phase &&
-          prev.label === next.label &&
-          prev.detail === next.detail &&
-          prev.source === next.source
-            ? prev
-            : next
-        );
+        setAiLiveActivity(prev => !next.active && !prev.active ? prev : next);
       }
     } catch {}
   }, [apiFetch]);
@@ -3624,7 +3624,7 @@ export default function App() {
                   {aiLiveActivity.active ? (
                     <div className="g ai-live-banner" role="status" aria-live="polite">
                       <div className="ai-live-top">
-                        <span className="ai-live-label">{aiLiveActivity.label || '🧠 Thinking...'}</span>
+                        <span className="ai-live-label">{aiLiveActivity.label || aiLiveActivity.phase}</span>
                         <span className="ai-live-meta">
                           {aiLiveActivity.source === 'business_inbox'
                             ? 'Business Inbox'
@@ -3634,23 +3634,6 @@ export default function App() {
                       {aiLiveActivity.detail ? (
                         <div className="ai-live-detail">{aiLiveActivity.detail}</div>
                       ) : null}
-                      <div className="ai-live-steps">
-                        <div
-                          className={`ai-live-step${aiLiveActivity.phase === 'thinking' ? ' on' : ''}`}
-                        >
-                          🧠 Thinking
-                        </div>
-                        <div
-                          className={`ai-live-step${aiLiveActivity.phase === 'working' ? ' on' : ''}`}
-                        >
-                          ⚙️ Working
-                        </div>
-                        <div
-                          className={`ai-live-step${aiLiveActivity.phase === 'writing' ? ' on' : ''}`}
-                        >
-                          ✍️ Writing
-                        </div>
-                      </div>
                     </div>
                   ) : null}
 
@@ -3702,7 +3685,7 @@ export default function App() {
                           <b>All AI API</b>
                           <small>
                             {aiHasAnyKey
-                              ? `${aiEngineConfirmedOnline ? 'Online · ' : ''}${aiEnginePrimaryLabel || 'Ready'} · ${aiProviders.length} keys`
+                              ? `${aiEngineConfirmedOnline ? 'Online · ' : ''}${aiEnginePrimaryLabel || 'Ready'} · ${aiEnginePrimaryLabel.startsWith('Local ·') ? 'No API key required' : aiProviders.length + ' keys'}`
                               : `${aiProviderCatalog.length} providers`}
                           </small>
                         </div>
