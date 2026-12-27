@@ -1225,8 +1225,15 @@ export interface ResolvedAiCredential {
 
 export const automationEnabled = process.env.BOT_AUTOMATION === '1';
 const adminGemini = automationEnabled ? null : readAdminGemini();
-export const geminiAgentEnabled = Boolean(adminGemini);
+// Resolve on each turn so panel edits take effect without a process restart.
+export function geminiAgentEnabled() {
+  return agentCredentials().available[0]?.provider === 'gemini';
+}
 export function agentCredentials(): ReturnType<typeof getOrderedActiveAiCredentials> {
+  if (instaBox || adminGemini) {
+    const panel = getOrderedActiveAiCredentials(Date.now(), true);
+    if (panel.available.length) return panel;
+  }
   if (!adminGemini) return getOrderedActiveAiCredentials();
   return {available:[{id:'agent:gemini',provider:'gemini',label:adminGemini.model,
     model:adminGemini.model,apiKey:adminGemini.apiKey,source:'env'}],
@@ -1241,7 +1248,7 @@ export function localAiModel() {
 let localOnline = false;
 export function localAiOnline() { return localOnline; }
 
-export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
+export function getOrderedActiveAiCredentials(nowMs = Date.now(), panelGeminiOnly = false): {
   available: ResolvedAiCredential[];
   inCooldownCount: number;
   hardQuotaCooldownCount: number;
@@ -1252,7 +1259,7 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
   };
   // Use only the local OpenAI-compatible protocol. Never fall through to hosted keys.
   const model = localAiModel();
-  if (model) return {
+  if (model && !panelGeminiOnly) return {
     available: [{ id: 'local:ollama', provider: 'openai', label: (instaBox ? 'InstaBox · ' : 'Local · ') + model,
       model, baseUrl: LOCAL_AI_URL, apiKey: '', source: 'env' }],
     inCooldownCount: 0, hardQuotaCooldownCount: 0, totalConfiguredCount: 1
@@ -1272,8 +1279,9 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
   const usedFingerprints = new Set<string>();
 
   for (const p of orderedProviders) {
-    if (!p.enabled) continue;
+    if (!p.enabled || (panelGeminiOnly && (p.provider !== 'gemini' || !p.encryptedKey))) continue;
     const customKey = p.encryptedKey ? decryptAiApiKey(p.encryptedKey) : null;
+    if (panelGeminiOnly && !customKey) continue;
     const envKey = getEnvApiKeyForProvider(p.provider);
     const apiKey = customKey || envKey;
     if (!apiKey) continue;
@@ -1307,6 +1315,10 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
       healthy.push(cred);
     }
   }
+
+  if (panelGeminiOnly) return {
+    available: [...healthy, ...deprioritized], inCooldownCount, hardQuotaCooldownCount, totalConfiguredCount
+  };
 
   // Always include available .env provider keys as seamless automatic fallbacks
   const defaultOrder: AiProviderKind[] = ['xkiro', 'gemini', 'openai', 'anthropic', 'groq', 'xai'];

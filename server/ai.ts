@@ -1,8 +1,8 @@
 import { maskAdminSecrets } from './adminGemini.ts';
 import type { BroadcastJob } from './broadcast.ts';
-import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
+import { GoogleGenAI, FunctionCallingConfigMode, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
 import {
-  agentCredentials, geminiAgentEnabled, automationEnabled, instaBox, LOCAL_AI_URL, localAiModel, localAiOnline,
+  agentCredentials, automationEnabled, instaBox, LOCAL_AI_URL, localAiModel, localAiOnline,
   getDefaultModelForProvider,
   getOrderedActiveAiCredentials,
   getSafeAiProviders,
@@ -658,6 +658,10 @@ function hasExplicitForeignLanguageRequest(text: unknown): boolean {
   );
 }
 
+function requestsBengali(text: string): boolean {
+  return /\b(?:(?:in|use|speak|to) (?:bangla|bengali)|bangla(?:y| ?te|i| e)? (?:bolo|bolun|likho|lekho|reply|uttor|uttar|answer)|(?:reply|answer) bangla)\b/i.test(text);
+}
+
 function hasExplicitEnglishRequest(text: unknown): boolean {
   const s = String(text || '').trim();
   if (!s) return false;
@@ -719,7 +723,7 @@ export function detectReplyLanguageMismatch(params: {
   }
 
   const userWantsBn =
-    hasBengaliScript(userSignal) ||
+    requestsBengali(userSignal) || hasBengaliScript(userSignal) ||
     (Boolean(params.hasAudio) && !userSignal && hasBengaliScript(recentHistorySignal));
 
   if (userWantsBn && !hasExplicitEnglishRequest(userSignal)) {
@@ -2622,6 +2626,7 @@ export async function runMultiProviderAgentTurn(params: {
     };
   }
 
+  const geminiAgentEnabled = available[0]?.provider === 'gemini';
   if (!geminiAgentEnabled && localAiModel() && params.audioInput?.data && !params.userPrompt?.trim()) {
     return {text:'লোকাল AI মোডে ভয়েস সাপোর্ট নেই। লিখে পাঠান।', exited:false,
       providerUsed:null, allFailed:true, allQuotaExhausted:false};
@@ -2649,14 +2654,18 @@ export async function runMultiProviderAgentTurn(params: {
     params.toolDeclarations.length ? 'For every tool call write progress_text yourself. Describe the purpose of this step in one short natural phrase in the user’s language. For example, “Inspecting project settings” when reading package.json, or “বটটি আগে থেকেই চলছে কি না দেখছি” when checking processes. Adapt each phrase to the actual action and verified results. Never include step numbers, tool identifiers, command flags or paths. No plans, reasoning, commands, private data, IDs, URLs, credentials, message contents or claims of success. Never put progress_text in the final reply.' : '',
     'Use one tool at a time. Wait for its result before deciding the next action. Never repeat a completed action. A stillRunning, timedOut or uncertain result does not confirm completion.',
     'TOOL RESULT TRUTH: Never claim a download, upload, admin change, file edit, bot operation or other action succeeded unless its tool result explicitly confirms success. If a tool returns ok=false, report its exact error, stage and diagnostic in the admin’s language. Do not invent a cause, hide the failure, or claim completion.',
-    hasBengaliScript(cleanPrompt)
-      ? 'CRITICAL LANGUAGE LOCK: The admin wrote in Bengali (বাংলা). You MUST respond ONLY in natural Bengali (বাংলা) script. Never reply in Korean, Chinese, Japanese, or unrelated foreign languages.'
+    (hasBengaliScript(cleanPrompt) || requestsBengali(cleanPrompt)) && !hasExplicitEnglishRequest(cleanPrompt)
+      ? 'CRITICAL LANGUAGE LOCK: The admin wrote in Bengali (বাংলা). Use natural Bangladeshi Bengali script for replies, progress_text, questions and all answer options. Preserve code, file names and exact identifiers. Never reply in Korean, Chinese, Japanese, or unrelated foreign languages.'
       : hasAudio
         ? 'CRITICAL LANGUAGE LOCK: Listen carefully to the spoken language in the audio (most commonly Bengali / বাংলা, Banglish, or English). Reply ONLY in that exact spoken language—never hallucinate or reply in Korean (한국어), Chinese (中文), Japanese, Russian, or unrelated foreign languages.'
-        : 'CRITICAL LANGUAGE LOCK: Reply strictly in the EXACT SAME language the admin used (Bengali script for Bengali, Banglish for Banglish, English for English). Never reply in Korean, Chinese, Japanese, Russian, or unrelated foreign languages.'
+        : 'CRITICAL LANGUAGE LOCK: Honor explicit language requests first. Otherwise match the admin’s language (Bengali script for Bengali, Banglish for Banglish, English for English). Never reply in Korean, Chinese, Japanese, Russian, or unrelated foreign languages.'
   ].join('\n');
 
   const agentTools = params.toolDeclarations.map(withProgressText);
+  const interactive = agentTools.some(t => t.name === 'ask_inline_question') &&
+    /(?:ইনলাইন|বাটন|inline|buttons?|আমাকে|কুইজ|quiz me)/i.test(cleanPrompt) &&
+    /(?:প্রশ্ন\s*কর(?:ো|ুন)?(?:[।.!?\s]|$)|কুইজ\s*(?:দাও|নাও|কর)|ask me|quiz me|proshno koro)/i.test(cleanPrompt) &&
+    !/(?:করো না|করবেন না|কর না|করুন না|কিভাবে|কীভাবে|কেন|পোস্ট|চ্যানেল|how to|don't|do not|post|channel|koro na)/i.test(cleanPrompt);
   const toolSchemaMap = new Map<string, any>();
   for (const fd of agentTools) {
     if (fd?.name) {
@@ -3025,7 +3034,7 @@ export async function runMultiProviderAgentTurn(params: {
       if (cred.provider === 'gemini') {
         const ai = getGeminiClientForKey(cred.apiKey);
         const modelName = cred.model || getDefaultModelForProvider('gemini', 'agent');
-        const safeText = (text:string) => geminiAgentEnabled ? maskAdminSecrets(text) : text;
+        const safeText = maskAdminSecrets;
         const currentParts = buildGeminiParts(safeText(resumePrompt(effectiveText)), params.audioInput);
         const contents: any[] = [
           ...safeAgentHistory.map((turn) => ({
@@ -3035,43 +3044,28 @@ export async function runMultiProviderAgentTurn(params: {
           { role: 'user', parts: currentParts }
         ];
 
-        let activeGeminiModel = modelName;
         let finalReply = '';
         for (let step = 0; ; step++) {
           beforeInference();
-          const makeGeminiStream = (mName: string) =>
-            ai.models.generateContentStream({
-              model: mName,
+          const startedAt = Date.now();
+          let firstChunkAt = 0;
+          const askFirst = interactive && step === 0 && !finalOnly && !toolOutcomeLog.length;
+          const declarations = askFirst ? agentTools.filter(t => t.name === 'ask_inline_question') : agentTools;
+          const stream = await ai.models.generateContentStream({
+              model: modelName,
               contents,
               config: {
-                httpOptions: { timeout: 45000, ...(geminiAgentEnabled ? {retryOptions:{attempts:1}} : {}) },
+                httpOptions: { timeout: 45000, retryOptions: { attempts: 1 } },
+                toolConfig: askFirst
+                  ? { functionCallingConfig: { mode: FunctionCallingConfigMode.ANY, allowedFunctionNames: ['ask_inline_question'] } }
+                  : undefined,
                 systemInstruction: safeText(agentSystemInstruction),
-                thinkingConfig: mName.includes('2.5')
+                thinkingConfig: modelName.includes('2.5')
                   ? { thinkingBudget: 512 }
                   : { thinkingLevel: ThinkingLevel.LOW },
-                tools: !finalOnly && agentTools.length ? [{ functionDeclarations: agentTools }] : undefined
+                tools: !finalOnly && declarations.length ? [{ functionDeclarations: declarations }] : undefined
               }
             });
-
-          const stream = await makeGeminiStream(activeGeminiModel).catch(async (gErr: any) => {
-            if (!geminiAgentEnabled && step === 0) {
-              const gCls = classifyAiApiError(gErr, gErr?.status);
-              if (gCls.isModelUnsupported || gCls.isRateLimit) {
-                const altModel =
-                  activeGeminiModel !== 'gemini-2.5-flash'
-                    ? 'gemini-2.5-flash'
-                    : 'gemini-2.5-pro';
-                activeGeminiModel = altModel;
-                return makeGeminiStream(altModel).catch((altErr: any) => {
-                  if (!gCls.isHardQuota && typeof altErr === 'object' && altErr) {
-                    altErr._chainHadNonHardQuota = true;
-                  }
-                  throw altErr;
-                });
-              }
-            }
-            throw gErr;
-          });
 
           const collectedParts: any[] = [];
           const functionCalls: any[] = [];
@@ -3079,6 +3073,7 @@ export async function runMultiProviderAgentTurn(params: {
           let emittedWriting = false;
 
           for await (const chunk of stream) {
+            firstChunkAt ||= Date.now();
             const parts = chunk.candidates?.[0]?.content?.parts || [];
             for (const part of parts) {
               if (
@@ -3117,6 +3112,8 @@ export async function runMultiProviderAgentTurn(params: {
             }
           }
 
+          console.info('[ai] provider=gemini step=' + (step + 1) + ' firstChunkMs=' +
+            (firstChunkAt ? firstChunkAt - startedAt : -1) + ' responseMs=' + (Date.now() - startedAt));
           if (functionCalls.length > 0 && collectedParts.length > 0) {
             contents.push({ role: 'model', parts: collectedParts });
             const fnResponses = [];
@@ -3134,8 +3131,8 @@ export async function runMultiProviderAgentTurn(params: {
                 functionResponse: {
                   id: fc.id,
                   name: fc.name,
-                  response: { result: geminiAgentEnabled ? JSON.parse(JSON.stringify(resultObj,
-                    (_key,value) => typeof value === 'string' ? safeText(value) : value)) : resultObj }
+                  response: { result: JSON.parse(JSON.stringify(resultObj,
+                    (_key,value) => typeof value === 'string' ? safeText(value) : value)) }
                 }
               });
             }
@@ -3486,12 +3483,13 @@ export async function runMultiProviderAgentTurn(params: {
     } catch (err: any) {
       if (stopped || params.isCancelled?.()) break;
       const cls = classifyAiApiError(err, err?.status);
-      if (geminiAgentEnabled) {
+      if (cred.provider === 'gemini') {
         if (cls.isRateLimit || cls.isHardQuota || err?.status === 429) geminiFailure = 'Gemini ব্যবহারের সীমায় পৌঁছেছেন। পরে আবার চেষ্টা করুন।';
-        else if (cls.isAuth) geminiFailure = 'Gemini API key যাচাই হয়নি। VPS থেকে আবার সেটআপ করুন।';
-        break;
+        else if (cls.isAuth) geminiFailure = 'Gemini API key যাচাই হয়নি। AI সেটিংস দেখুন।';
+        else if (cls.isModelUnsupported) geminiFailure = 'সেট করা Gemini মডেলটি পাওয়া যায়নি। AI সেটিংস দেখুন।';
+        if (cred.id === 'agent:gemini') break;
       }
-      if (!localAiModel() && (cls.isTransient || cls.isRateLimit)) {
+      if (cred.provider !== 'gemini' && !localAiModel() && (cls.isTransient || cls.isRateLimit)) {
         retryable.add(cred.id);
         if (cls.isRateLimit) backoffMs = Math.min(5000, Math.max(backoffMs, cls.cooldownMs));
       }
