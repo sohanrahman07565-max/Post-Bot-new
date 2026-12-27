@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 const temp = fs.mkdtempSync(path.join(os.tmpdir(),'ai-local-'));
+process.env.HOME = temp;
 process.env.DB_PATH = path.join(temp,'test.db');
 process.env.LOCAL_AI_MODEL = 'qwen3:4b';
 process.env.OPENAI_API_KEY = 'never-use-this';

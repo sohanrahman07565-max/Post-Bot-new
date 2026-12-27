@@ -9,13 +9,20 @@ export const linkFile = path.join(os.homedir(), '.config', 'dark-post-bot', proj
 export const boxModel = 'qwen3:4b';
 
 export function parsePrivateLink(link: string) {
+  // Mobile terminals sometimes copy a visually wrapped link as several lines.
+  const clean = link.replace(/[\s\u200B-\u200F\u2060\uFEFF]/gu, '').replace(/^["'<]|["'>]$/g, '');
+  if (!clean) throw Error('Nothing pasted. Paste the full private link and press Enter.');
   let url: URL;
-  try { url = new URL(link.trim()); } catch { throw Error('Invalid private link'); }
-  const token = url.searchParams.get('_token') || '';
+  try { url = new URL(clean); } catch { throw Error('Paste the entire URL beginning with https://11435-'); }
   if (url.protocol !== 'https:' || url.port || url.username || url.password ||
       !/^11435-[a-z0-9-]+\.instabox\.(tech|sh)$/i.test(url.hostname) ||
-      url.pathname !== '/' || !/^ibp_[a-zA-Z0-9_-]+$/.test(token)) {
-    throw Error('Expected the private InstaBox port 11435 link including _token.');
+      url.pathname !== '/' || url.hash) {
+    throw Error('Expected the original HTTPS link for InstaBox port 11435.');
+  }
+  const token = url.searchParams.get('_token');
+  if (!token) throw Error('Missing ?_token=. Copy the private link from the terminal, including the last line.');
+  if (url.searchParams.size !== 1 || !/^ibp_[a-zA-Z0-9_-]+$/.test(token)) {
+    throw Error('Invalid port token format. Copy only the private link.');
   }
   return { endpoint: url.origin + '/v1/chat/completions', token };
 }

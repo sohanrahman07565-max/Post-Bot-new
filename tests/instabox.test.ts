@@ -42,3 +42,11 @@ test('use the private chat route, then fail without external retries while pause
     assert.doesNotMatch(init.body,/ibp_mock/);
   }
 });
+
+test('accept wrapped mobile links and diagnose missing private tokens without exposing input',()=>{
+  const input = host.replace('example','exa\nmple')+'/?_\n token=ibp_aB-\u200b\nCd_2';
+  assert.deepEqual(parsePrivateLink(input),{endpoint:host+'/v1/chat/completions',token:'ibp_aB-Cd_2'});
+  assert.throws(()=>parsePrivateLink(host+'/?_'),/Missing/);
+  assert.throws(()=>parsePrivateLink(''),/Nothing pasted/);
+  assert.throws(()=>parsePrivateLink(host+'/?_token=ibp_sensitive!'),err=>!String(err).includes('sensitive'));
+});
