@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { sandboxPlan, launchSandbox, removeSandbox, safePath } from './sandbox.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
@@ -1561,6 +1562,14 @@ function runShellCommand(
 
   let child: ChildProcess;
   try {
+    if (actor.source === 'ai_agent') {
+      // A foreground test launch can steal updates from a running Telegram poller.
+      const launch = /\b(?:npm|yarn|pnpm|bun)\s+(?:run\s+)?(?:start|dev|serve)\b|\b(?:node|tsx|ts-node|bun|python[23]?)\s+(?:--?\S+\s+)*["']?(?:[\w./-]+\/)?(?:index|main|bot|app|server)\.(?:[cm]?[jt]s|py)\b|\b(?:ba)?sh\s+["']?(?:\.\/)?(?:start|run|bot)\.sh\b|(?:^|\s)\.\/(?:start|run|bot)\.sh\b/i;
+      if (/getUpdates\b/i.test(execCmd) && /api\.telegram\.org|curl|wget|fetch\s*\(|\.getUpdates\s*\(/i.test(execCmd))
+        throw Error('Do not poll getUpdates to check health. Use manage_user_bot list and logs.');
+      if (launch.test(execCmd) && !/^\s*node\s+(?:--check|-c)\s+[\w./-]+\s*$/.test(execCmd))
+        throw Error('Use manage_user_bot list and start for bot entry points, never a second terminal launch.');
+    }
     child = launchSandbox(sandboxPlan(TERM_HOME, effectiveCwd, execCmd, false));
   } catch (error) {
     session.mode = 'idle';
@@ -2109,6 +2118,7 @@ export function manageIsolatedProjectFile(opts: {
 }
 
 interface ManagedBotProcess {
+  identities: string[];
   owner: string;
   projectKey: string;
   cwd: string;
@@ -2123,6 +2133,38 @@ interface ManagedBotProcess {
 
 const managedBotProcesses = new Map<string, ManagedBotProcess>();
 const MAX_MANAGED_LOGS = 100;
+
+function alive(proc: ManagedBotProcess) {
+  if (proc.status !== 'running' || !proc.pid || !proc.child ||
+      proc.child.exitCode !== null || proc.child.signalCode !== null) return false;
+  try { process.kill(proc.pid, 0); return true; } catch { return false; }
+}
+
+// Keep only fingerprints in memory. Never return credentials in process listings.
+function botIdentities(env: NodeJS.ProcessEnv) {
+  return [...new Set(['BOT_TOKEN','TELEGRAM_BOT_TOKEN','TOKEN']
+    .map(k => env[k]?.trim()).filter((v): v is string => !!v)
+    .map(token => createHash('sha256').update(token).digest('hex')))];
+}
+
+export function runningTokenOwner(owner: string, token: string) {
+  const [id] = botIdentities({BOT_TOKEN:token});
+  for (const proc of managedBotProcesses.values()) {
+    if (proc.status === 'running' && proc.identities.includes(id))
+      return proc.owner === owner && alive(proc) ? 'own' : 'busy';
+  }
+  return null;
+}
+
+function currentRun(proc: ManagedBotProcess, acquiredSlot?: string) {
+  const slot = proc.owner + ':' + proc.projectKey;
+  if (!alive(proc) || (slot !== acquiredSlot && changingProjects.has(slot))) {
+    return {ok:false, error:'Bot is starting or stopping. Check status shortly; do not start another copy.'};
+  }
+  return {ok:true, alreadyRunning:true, status:'running', projectKey:proc.projectKey,
+    pid:proc.pid, cwd:formatShortCwd(proc.cwd), command:redactSecrets(proc.command),
+    logs:proc.logs.slice(-8)};
+}
 
 function pushManagedLog(proc: ManagedBotProcess, line: string): void {
   const safe = redactSecrets(String(line || '').slice(0,4096).trimEnd());
@@ -2148,7 +2190,7 @@ export function listManagedBotProcesses(owner?: string): Array<{
     cwd: formatShortCwd(p.cwd),
     command: redactSecrets(p.command),
     pid: p.pid,
-    status: p.status,
+    status: p.status === 'running' && !alive(p) ? 'crashed' : p.status,
     exitCode: p.exitCode,
     startedAt: p.startedAt
   }));
@@ -2247,6 +2289,7 @@ export async function manageUserBotProcess(opts: {
   cwd?: string;
   logs?: string[];
   exitCode?: number | null;
+  alreadyRunning?: boolean;
   processes?: ReturnType<typeof listManagedBotProcesses>;
 }> {
   const owner = sanitizeSegment(opts.targetUserId || opts.actor.id, 'shared');
@@ -2264,10 +2307,12 @@ export async function manageUserBotProcess(opts: {
 
   if (opts.action === 'logs') {
     if (!existing) return { ok: false, error: `No managed process found for "${key}".` };
-    return { ok: true, projectKey: key, status: existing.status, pid: existing.pid, exitCode: existing.exitCode,
+    return { ok: true, projectKey: key, status: existing.status === 'running' && !alive(existing) ? 'crashed' : existing.status, pid: existing.pid, exitCode: existing.exitCode,
       cwd: formatShortCwd(existing.cwd), logs: existing.logs.slice(-60) };
   }
 
+  if (opts.action === 'start' && existing?.status === 'running' && !opts.projectFolder)
+    return currentRun(existing);
   if (changingProjects.has(slot)) return { ok: false, error: 'Project is already starting or stopping.' };
   changingProjects.add(slot);
   try {
@@ -2310,6 +2355,12 @@ export async function manageUserBotProcess(opts: {
     if (!targetCwd || !fs.existsSync(targetCwd)) {
       return { ok: false, error: `Project folder not found for "${key}".` };
     }
+    const findProject = () => [...managedBotProcesses.values()].find(p =>
+      p.owner === owner && p.cwd === targetCwd && p.status === 'running');
+    if (existing?.status === 'running' && existing.cwd !== targetCwd)
+      return {ok:false,error:'Project key belongs to another running folder. List bots first.'};
+    const active = findProject();
+    if (active && opts.action === 'start') return currentRun(active, slot);
     if (!runCmd) {
       return { ok: false, error: 'Please specify the command to run this bot (e.g. "node index.js" or "python3 bot.py").' };
     }
@@ -2330,18 +2381,25 @@ export async function manageUserBotProcess(opts: {
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
-    if ([...managedBotProcesses.values()].some(p => p !== existing && p.cwd === targetCwd && p.status === 'running')) {
-      return { ok:false, error:'This project is already running under a different key.' };
-    }
+    const identities = botIdentities(plan.env);
+    const conflict = () => [...managedBotProcesses.values()].some(p => p !== existing &&
+      p.status === 'running' && p.identities.some(id => identities.includes(id)));
+    const duplicate = {ok:false, error:'This bot token is already active. Do not start a second polling process.'};
+    const sameFolder = findProject();
+    if (sameFolder && opts.action === 'start') return currentRun(sameFolder, slot);
+    if (sameFolder && sameFolder !== existing)
+      return {ok:false, error:'Project already running. Use its existing key for an explicit restart.'};
+    if (conflict()) return duplicate;
     const folderPath = path.relative(getUserWorkspaceDir(owner), targetCwd) || '.';
     const launch = encryptAiApiKey(JSON.stringify({
       owner, key, folder: folderPath, command: runCmd, extraEnv: opts.extraEnv
     }));
     if (!decryptAiApiKey(launch)) return {ok:false, error:'Cannot persist bot launch settings.'};
     if (existing?.status === 'running') {
-      if (opts.action === 'start') return { ok: false, error: 'Already running. Use restart.' };
+      if (opts.action === 'start') return currentRun(existing, slot);
       forgetManagedRun(slot);
       await stopManagedBotInternal(existing);
+      if (conflict() || findProject()) return duplicate;
     }
     let child: ChildProcess;
     try {
@@ -2355,7 +2413,7 @@ export async function manageUserBotProcess(opts: {
     });
 
     const proc: ManagedBotProcess = {
-      owner,
+      identities, owner,
       projectKey: key,
       cwd: targetCwd,
       command: runCmd,

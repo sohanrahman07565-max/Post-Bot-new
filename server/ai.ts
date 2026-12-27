@@ -2741,7 +2741,7 @@ export async function runMultiProviderAgentTurn(params: {
       stdout:tail(result?.stdout || (!result?.stderr ? result?.output : ''),1350),
       stderr:tail(result?.stderr,1100)
     } : name === 'manage_user_bot' && !result?.processes ? {
-      ok:result?.ok, projectKey:result?.projectKey, cwd:result?.cwd, status:result?.status,
+      ok:result?.ok, alreadyRunning:result?.alreadyRunning, projectKey:result?.projectKey, cwd:result?.cwd, status:result?.status,
       pid:result?.pid, exitCode:result?.exitCode, error:tail(result?.error,400),
       logs:tail(result?.logs?.join('\n'),2000)
     } : compactToolResultForAi(result);

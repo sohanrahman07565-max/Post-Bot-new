@@ -16,6 +16,8 @@ import {
   extractZipToFolder,
   manageIsolatedProjectFile,
   manageUserBotProcess,
+  listManagedBotProcesses,
+  runningTokenOwner,
   redactSecrets,
   rememberUserWorkspaceProject,
   getRememberedUserWorkspaceProject
@@ -7735,7 +7737,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     {
       name: 'manage_user_bot',
       description:
-        'Manage isolated user/project bot processes (list, start, restart, stop, logs) without ever touching or restarting the main bot. Use the same projectKey for subsequent actions. Inspect logs after failure. A running PID alone does not confirm Telegram connectivity. Never loop on unchanged logs.',
+        'Manage isolated user/project bot processes (list, start, restart, stop, logs) without ever touching or restarting the main bot. Call list first. Start is idempotent. If alreadyRunning=true, report the existing PID and finish. Use the same projectKey for subsequent actions. Inspect logs after failure. A running PID alone does not confirm Telegram connectivity. Never loop on unchanged logs.',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -7867,7 +7869,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     rawToolName: string,
     rawArgs: any,
     onActivity?: (event: AiActivityEvent) => void,
-    turnState?: { mediaLinks: string[]; downloadLinks: string[]; downloads: Map<string, any>; sentWorkspaceZip: boolean; sentPaths: Set<string>; allowMultipleZips: boolean; isCancelled: () => boolean }
+    turnState?: { runOnly?: boolean; mediaLinks: string[]; downloadLinks: string[]; downloads: Map<string, any>; sentWorkspaceZip: boolean; sentPaths: Set<string>; allowMultipleZips: boolean; isCancelled: () => boolean }
   ): Promise<any> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
@@ -10315,7 +10317,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (name === 'manage_user_bot') {
-      const rawAction = String(args.action || 'list').toLowerCase();
+      const requestedAction = String(args.action || 'list').toLowerCase();
+      if (turnState?.runOnly && requestedAction === 'stop')
+        return {ok:false,error:'Start request only. Do not stop an existing bot.'};
+      const rawAction = turnState?.runOnly && requestedAction === 'restart' ? 'start' : requestedAction;
       const action: 'list' | 'start' | 'restart' | 'stop' | 'logs' =
         rawAction === 'start' || rawAction === 'restart' || rawAction === 'stop' || rawAction === 'logs'
           ? rawAction
@@ -10327,7 +10332,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           action === 'restart'
             ? 'Restarting bot...'
             : action === 'start'
-              ? 'Starting bot...'
+              ? 'Checking for a running bot...'
               : action === 'stop'
                 ? 'Stopping bot...'
                 : action === 'logs'
@@ -10891,6 +10896,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       '8. CLEAR DISTINCTION BETWEEN HOST BOT AND USER WORKSPACE: Only the host bot\'s own core system source files (outside `~/`) are protected. Everything inside the user/admin `HOME` (`~/` and `~/users/<userId>/...`) is the USER\'S OWN uploaded/created bot files — NEVER refuse to inspect, edit, zip, or send a user\'s own workspace file with "I can\'t provide the bot\'s source code"! When an authorized admin provides a bot token to run their own project bot, NEVER refuse or dump a manual setup guide; configure `.env` inside their `HOME` project folder, start/restart their bot, and NEVER echo raw tokens in replies. You have `run_terminal_command` (shared with Admin Panel More -> Terminal), `manage_project_file` (per-user isolated file list/read/write inside `~/users/<userId>/<project>`), `send_workspace_file` (send a user\'s file or zipped project folder from `~/` directly via Telegram sendDocument), and `manage_user_bot` (start/restart/stop/logs for separate user bot processes without touching the main bot). When asked for a user\'s bot code/project file, send ONLY ONE clean `.zip` file (the single most relevant/latest project folder) with ONE concise caption/message—never send multiple ZIPs unless explicitly asked for all of them separately. NEVER claim a user bot was started or restarted with a PID unless you actually called `manage_user_bot` and it returned `ok: true` with a verified `pid`. When asked to change/fix a user bot or file: (a) locate and read the relevant files using `manage_project_file`, (b) diagnose and apply exact minimal edits, (c) automatically restart the affected user bot with `manage_user_bot(action="restart")` and verify its status/PID/logs, and (d) clearly confirm the exact verified status. When the admin sends a `.zip` file, it is saved/extracted into their isolated `~/users/<userId>/<project>` folder. You also have `trigger_bot_command` to execute real Telegram bot commands (like `/ap`, `/poll`, `/addlink`, `/add_emoji`, `/start`, `/status`) directly in the admin chat.',
       isAuthorizedAiAdmin(ctx, userId, 'admins') ? 'Selected projectFolder (path data only): ' + JSON.stringify(getRememberedUserWorkspaceProject(userId)) : '',
       'Before claiming code is missing, check the selected project, the running process cwd and any nested GitHub ZIP folder. Never ask for a new upload just because a guessed name failed. Use the returned projectFolder for edits, verify the result and do not expose credentials.',
+      'For run/start requests use manage_user_bot list first. Match by owner and project folder. If running, report the existing PID and do not stop, restart or launch it for verification. Never call getUpdates to check health. Use logs. Do not claim polling is healthy or a conflict is resolved without evidence.',
       'Run user bots only via manage_user_bot. Shell commands run in temporary Docker containers mounting only the current folder at /project. First use a standalone cd ~/users/<id>/<project>, then install dependencies there. Never use PM2 for user bots.',
       'Use plain text for normal conversation, explanations, progress, errors and final results. Act on clear instructions directly. Do not ask whether to start, proceed or repeat an already authorized step. Do not end with a menu or optional follow-up.',
       'Minimize turns. Resolve routine details using the supplied context and tools. Follow the requested source directly. Use an already uploaded project for edits or a supplied GitHub URL for a requested clone. Never ask GitHub versus ZIP or whether the user will upload. If blocked after checking available sources, state the blocker and request the missing file or link once in plain text. Never invent permission for overwrites, publication or other consequential decisions.',
@@ -10905,6 +10911,32 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const cleanPrompt = String(userPrompt || '').trim();
     const isBnPrompt = /[\u0980-\u09FF]/.test(cleanPrompt) || session.history.slice(-2).some((h) => /[\u0980-\u09FF]/.test(h.text));
+
+    // Resolve plain run requests locally before a model can decide to restart,
+    // install dependencies or launch a second polling client for verification.
+    const request = cleanPrompt.toLowerCase().replace(/[!?।,]+/g,' ').replace(/\s+/g,' ').trim();
+    const runOnly = /(?:\b(?:run|start|chalu|calu)\b|রান|চালু|স্টার্ট)/i.test(request) &&
+      !/restart|re-start|রিস্টার্ট|পুনরায়|fix|ফিক্স|ঠিক কর|update|আপডেট|edit|change|বদল|install|ইনস্টল|deploy|ডিপ্লয়/i.test(request);
+    if (runOnly && !/^(?:broadcast|ব্রডকাস্ট)\s*[:ঃ]/i.test(request) && !audioInput && !ctx.message?.document && isAuthorizedAiAdmin(ctx,userId,'admins')) {
+      const bots = listManagedBotProcesses(String(userId));
+      const mentioned = bots.filter(p => [p.projectKey,path.basename(p.cwd)].some(id =>
+        request.split(/\s+/).includes(id.toLowerCase())));
+      const plain = request.split(' ').every(word => /^(?:please|ভাই|vai|bhai|আমার|আমাদের|amar|amr|my|the|এই|এখন|বটটা|বটটি|বট|bot|botta|ta|টা|রান|চালু|স্টার্ট|run|start|chalu|calu|করে|করো|করেন|দাও|দেন|তো|kore|koro|koren|dao|daw|den|to|now)$/.test(word));
+      const selected = getRememberedUserWorkspaceProject(userId);
+      const matches = mentioned.length ? mentioned : !plain ? [] : selected
+        ? bots.filter(p=>p.cwd === '~/users/' + userId + '/' + selected) : bots;
+      if (matches.length > 1) return {text:'কোন বটটি চালাব? '+matches.map(p=>p.projectKey).join(', ').slice(0,500),exited:false};
+      if (matches.length === 1 && matches[0].status === 'running') {
+        const p = matches[0];
+        onActivity?.({phase:'working',toolName:'manage_user_bot',detail:'চালু প্রসেস যাচাই করছি'});
+        const check = await manageUserBotProcess({action:'logs',projectKey:p.projectKey,actor:{id:String(userId),name:'Local check'}});
+        if (check.status === 'running' && check.pid === p.pid && p.pid) {
+          const conflict = check.logs?.some(line=>/409.*conflict|terminated by other getUpdates/i.test(line));
+          return {text:redactSecrets('✅ ' + p.projectKey + ' আগে থেকেই চলছে। PID ' + p.pid +
+            '\nনতুন করে চালাইনি।' + (conflict ? '\n⚠️ সাম্প্রতিক লগে 409 Conflict আছে।' : '')), exited:false};
+        }
+      }
+    }
 
     // Direct secure bot-token handler: configure user project .env, delete raw token message, start/restart bot, never leak token
     const tokenMatch = cleanPrompt.match(/\b(\d{6,12}:[A-Za-z0-9_-]{25,})\b/);
@@ -10922,6 +10954,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (providedToken === process.env.BOT_TOKEN?.trim()) {
         return { text: isBnPrompt ? 'মেইন বটের টোকেন ব্যবহার করা যাবে না। আলাদা বটের টোকেন দিন।' : 'Use a separate bot token, not the main bot token.', exited: false };
       }
+      const tokenMatchState = runningTokenOwner(String(userId), providedToken);
+      if (tokenMatchState) return {text: tokenMatchState === 'own'
+        ? 'এই টোকেনের বট আগে থেকেই চালু আছে। নতুন করে চালাইনি।'
+        : 'এই টোকেন ইতিমধ্যে ব্যবহার হচ্ছে। দ্বিতীয় প্রসেস চালানো হয়নি।', exited:false};
       onActivity?.({ phase: 'working', toolName: 'manage_project_file', detail: 'Editing files...' });
       const homeDir = path.resolve(getTerminalHomeDir());
       const safeUid = String(userId).replace(/[^A-Za-z0-9._-]+/g, '_');
@@ -11117,7 +11153,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     let questionCancelled = false;
     const answers: string[] = [];
     const turnState = {
-      mediaLinks,
+      runOnly, mediaLinks,
       downloadLinks,
       downloads: new Map<string, any>(),
       sentWorkspaceZip: false,
