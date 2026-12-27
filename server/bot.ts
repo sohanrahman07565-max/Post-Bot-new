@@ -1,5 +1,5 @@
 import { pendingWake, wakeInstaBox } from './instabox.ts';
-import { automate, parseFormatAnswer, type MediaChoice } from './automation.ts';
+import { automate, botIntent, parseFormatAnswer, type MediaChoice } from './automation.ts';
 import { safePath } from './sandbox.ts';
 import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
 import { createDownloader, downloaderHelp } from './downloader.js';
@@ -10819,7 +10819,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       const plain = Boolean(instaBox) && !automationEnabled && !audio && !zip && !ctx.message?.document &&
         !ctx.message?.reply_to_message && isAuthorizedAiAdmin(ctx,userId);
       const reply = plain && quickBoxReply(prompt);
-      const lookup = plain && !session.media && quickBoxLookup(prompt);
+      const action = !audio && !zip && !ctx.message?.document && isAuthorizedAiAdmin(ctx,userId)
+        ? botIntent(prompt) : undefined;
+      // First-time setup still needs the agent to inspect the project and choose an entry point.
+      const managed = action && (action === 'stop' || !isAuthorizedAiAdmin(ctx,userId,'admins') ||
+        listManagedBotProcesses(String(userId)).length > 0);
+      const lookup = managed || (plain && !session.media && quickBoxLookup(prompt));
       let unavailable = false;
       if (!automationEnabled && instaBox?.control && isAuthorizedAiAdmin(ctx, userId)) {
         const waking = activate ? wakeInstaBox(instaBox, !reply && !lookup) : pendingWake(instaBox);
@@ -10948,7 +10953,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const request = cleanPrompt.toLowerCase().replace(/[!?।,]+/g,' ').replace(/\s+/g,' ').trim();
     const runOnly = /(?:\b(?:run|start|chalu|calu)\b|রান|চালু|স্টার্ট)/i.test(request) &&
       !/restart|re-start|রিস্টার্ট|পুনরায়|fix|ফিক্স|ঠিক কর|update|আপডেট|edit|change|বদল|install|ইনস্টল|deploy|ডিপ্লয়/i.test(request);
-    if (runOnly && !/^(?:broadcast|ব্রডকাস্ট)\s*[:ঃ]/i.test(request) && !audioInput && !ctx.message?.document && isAuthorizedAiAdmin(ctx,userId,'admins')) {
+    if (runOnly && !botIntent(cleanPrompt) && !/^(?:broadcast|ব্রডকাস্ট)\s*[:ঃ]/i.test(request) && !audioInput && !ctx.message?.document && isAuthorizedAiAdmin(ctx,userId,'admins')) {
       const bots = listManagedBotProcesses(String(userId));
       const mentioned = bots.filter(p => [p.projectKey,path.basename(p.cwd)].some(id =>
         request.split(/\s+/).includes(id.toLowerCase())));
@@ -11208,6 +11213,13 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         pendingFormat: pending && pending.chatId === ctx.chat.id && Date.now() - pending.at < 300_000
           ? pending.mode : undefined,
         rememberFormat: mode => { session.media = {chatId:ctx.chat.id, at:Date.now(), mode}; },
+        chooseBot: async (action,keys) => {
+          const question = action === 'stop' ? 'কোন বটটি বন্ধ করব?' :
+            action === 'restart' ? 'কোন বটটি রিস্টার্ট করব?' : 'কোন বটটি চালু করব?';
+          const answer = await askInlineQuestion(ctx,userId,{question,options:keys},session,onActivity);
+          if (turnState.isCancelled() || !('answer' in answer)) return;
+          return answer.answer.trim();
+        },
         chooseFormat: async () => {
           const answer = await askInlineQuestion(ctx, userId, {
             question:'কোনটা ডাউনলোড করব?', options:['🎬 ভিডিও', '🎵 অডিও (MP3)']

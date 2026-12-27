@@ -112,12 +112,12 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   await send(111);
   await send(111);
   assert.equal(checks,1);
-  for (const text of ['হাই!', 'Hello 👋', '/ai হ্যালো ভাই', 'user koto','মোট ইউজার কত আছে?','uptime']) {
+  for (const text of ['হাই!', 'Hello 👋', '/ai হ্যালো ভাই', 'user koto','মোট ইউজার কত আছে?','uptime','আমার বটটা অফ করো']) {
     const before=sent.length;
     await send(111,text);
     await new Promise(r=>setTimeout(r,20));
     assert.ok(sent.length>before);
-    assert.match(sent.at(-1) || '', /Hello!|হ্যালো!|মোট ইউজার/);
+    assert.match(sent.at(-1) || '', /Hello!|হ্যালো!|মোট ইউজার|বন্ধ করার মতো/);
   }
   release();
   assert.equal(requests.length,1);

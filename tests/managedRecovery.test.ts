@@ -84,20 +84,34 @@ test('restore verified user bots once, preserve isolation and respect stop acros
   assert.ok(!JSON.stringify(conflict).includes('test-secret'));
   assert.equal(children.length,1);
   assert.equal(first.listManagedBotProcesses('123')[0].pid,start.pid);
+  const send = async (text:string,expected:RegExp) => {
+    const offset = replies.length;
+    await bot.handleUpdate({update_id:++n,message:{message_id:n,date:123,
+      chat:{id:123,type:'private',first_name:'Admin'},from:{id:123,is_bot:false,first_name:'Admin'},text}});
+    for(let i=0;i<200 && !replies.slice(offset).some(r=>expected.test(r));i++)
+      await new Promise(resolve=>setTimeout(resolve,20));
+    assert.ok(replies.slice(offset).some(r=>expected.test(r)),replies.slice(offset).join(' '));
+    await new Promise(resolve=>setImmediate(resolve));
+  };
+  await send('আমার বটটা অফ করো',/demo বন্ধ/);
+  assert.equal(first.listManagedBotProcesses('123')[0].status,'stopped');
+  await send('Amar bot ta run koro',/demo চলছে। PID/);
+  await send('Amar bot ta run koro',/আগে থেকেই চলছে/);
+  assert.equal(children.length,2);
   first.prepareManagedBotShutdown();
-  children[0].stdin?.end();
-  await new Promise(resolve => children[0].once('close', resolve));
+  children[1].stdin?.end();
+  await new Promise(resolve => children[1].once('close', resolve));
   // Fresh module has no process map. Only SQLite survives.
   const fresh = (suffix:string):Promise<typeof first> => import('../server/terminal.ts?' + suffix);
   const second = await fresh('second');
   await second.restoreManagedBots();
   await second.restoreManagedBots();
-  assert.equal(children.length, 2);
+  assert.equal(children.length, 3);
   assert.equal(second.listManagedBotProcesses('123')[0].status, 'running');
   assert.equal(second.listManagedBotProcesses('456').length, 0);
   assert.ok((await second.manageUserBotProcess({action:'stop', actor, projectKey:'demo'})).ok);
   const third = await fresh('third');
   await third.restoreManagedBots();
-  assert.equal(children.length, 2);
+  assert.equal(children.length, 3);
   assert.equal(third.listManagedBotProcesses().length, 0);
 });

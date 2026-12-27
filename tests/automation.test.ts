@@ -105,3 +105,24 @@ test('natural requests, link follow-up and typed or tapped answers', async()=>{
   await automate('https://example.org/next',{...ctx,chooseFormat:async()=>undefined});
   assert.equal(calls.length,8);
 });
+
+test('plain Bangla, English and Banglish bot requests resolve exact owner keys only', async()=>{
+  const {botIntent}=await import('../server/automation.ts');
+  for (const input of ['আমার বটটা অফ করো','আমার বটটা বন্ধ করে দাও','amar bot ta off koro','turn off my bot','stop my bot'])
+    assert.equal(botIntent(input),'stop');
+  for(const input of ['Amar bot ta run koro','আমার বটটা চালু করো','start my bot','bot ta on kore daw'])
+    assert.equal(botIntent(input),'start');
+  for(const input of ['বন্ধ করো','stop','আমার বটটা বন্ধ করো না','amar bot ta off koro na','bot off?','stop my bot and delete files','main bot off koro'])
+    assert.equal(botIntent(input),undefined);
+  const actions:any[]=[];
+  const ctx={hasLink:false,canBroadcast:false,confirm:async()=>false,run:async(name:string,args:any)=>{
+    assert.equal(name,'manage_user_bot');
+    if(args.action==='list') return {ok:true,processes:[{projectKey:'First'},{projectKey:'Demo'}]};
+    actions.push(args);
+    return {ok:true,status:'stopped'};
+  }};
+  await automate('আমার বটটা বন্ধ করো',{...ctx,chooseBot:async()=> 'not-listed'});
+  assert.equal(actions.length,0);
+  await automate('আমার বটটা অফ করো',{...ctx,chooseBot:async()=> 'Demo'});
+  assert.deepEqual(actions,[{action:'stop',projectKey:'Demo'}]);
+});

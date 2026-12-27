@@ -21,6 +21,7 @@ type Context = {
   pendingFormat?: MediaChoice;
   rememberFormat?: (mode: MediaChoice) => void;
   chooseFormat?: () => Promise<Format | undefined>;
+  chooseBot?: (action: BotAction, keys: string[]) => Promise<string | undefined>;
   canBroadcast: boolean;
 };
 const digits = (s: string) => s.replace(/[০-৯]/g, c => String('০১২৩৪৫৬৭৮৯'.indexOf(c)));
@@ -62,8 +63,61 @@ function mediaRequest(raw: string, hasLink: boolean): MediaChoice | undefined {
       (hasLink && (!text || want || /^(?:এইটা|এটা|eta|this|link|লিংক)$/.test(text)))) return mode;
 }
 
+// Match complete commands only. A bare "stop" still exits AI mode.
+export function botIntent(input: string) {
+  const text = input.normalize('NFKC').toLowerCase().trim().replace(/\s+/g,' ')
+    .replace(/[!।.]+$/,'').replace(/^(?:(?:please|pls|ভাই|vai|bhai|এখন|now) )+/,'')
+    .replace(/ (?:please|তো|to)$/,'');
+  const verb = '(run|start|on|chalu|calu|চালু|রান|অন|স্টার্ট|off|stop|bondho|bandho|bondh|অফ|বন্ধ|স্টপ|restart|রিস্টার্ট)';
+  const target = '(?:(?:আমার|amar|amr|my|the|এই) )?(?:bot|বট)(?: ?(?:ta|ti|টা|টি))?';
+  const ending = '(?: (?:koro|kor|koren|kore (?:dao|daw|den|dio)|dao|daw|করো|কর|করেন|করে (?:দাও|দিন|দেন|দিও)|দাও|দিন))?';
+  const match = text.match(new RegExp('^'+target+' '+verb+ending+'$')) ||
+    text.match(new RegExp('^(?:turn )?'+verb+' '+target+'$')) ||
+    text.match(new RegExp('^turn '+target+' (on|off)$'));
+  if (!match) return;
+  if (/^(?:off|stop|bondho|bandho|bondh|অফ|বন্ধ|স্টপ)$/.test(match[1])) return 'stop';
+  if (/^(?:restart|রিস্টার্ট)$/.test(match[1])) return 'restart';
+  return 'start';
+}
+
+type BotAction = NonNullable<ReturnType<typeof botIntent>>;
+async function controlBot(action: BotAction, ctx: Context) {
+  const list = await ctx.run('manage_user_bot',{action:'list'});
+  if (!list.ok) return failure(list);
+  const bots = list.processes || [];
+  if (!bots.length) return action === 'stop' ? 'বন্ধ করার মতো কোনো ম্যানেজড বট পাওয়া যায়নি।'
+    : 'আগে চালানো কোনো বট পাওয়া যায়নি। প্রজেক্টের ফোল্ডারের নাম বা ZIP ফাইল পাঠান।';
+  let bot = bots[0];
+  if (bots.length > 1) {
+    const keys = bots.map((p:any)=>p.projectKey);
+    if (!ctx.chooseBot || keys.length > 8 || keys.some((key:string)=>key.length>64))
+      return 'বটের কী দিয়ে লিখুন। যেমন bot '+action+' '+keys[0]+'\n'+keys.join('\n');
+    const answer = await ctx.chooseBot(action,keys);
+    bot = bots.find((p:any)=>p.projectKey===answer);
+    if (!bot) return 'কোনো বট পরিবর্তন করা হয়নি।';
+  }
+  const projectKey = bot.projectKey;
+  if (action === 'start' && bot.status === 'running') {
+    const check = await ctx.run('manage_user_bot',{action:'logs',projectKey});
+    if (!check.ok) return failure(check);
+    if (check.status !== 'running' || !check.pid) return 'বটের অবস্থা বদলেছে। আবার স্ট্যাটাস দেখুন।';
+    const conflict = check.logs?.some((line:string)=>/409.*conflict|terminated by other getUpdates/i.test(line));
+    return '✅ '+projectKey+' আগে থেকেই চলছে। PID '+check.pid+
+      '\nনতুন করে চালাইনি।'+(conflict?'\n⚠️ সাম্প্রতিক লগে 409 Conflict আছে।':'');
+  }
+  if (action === 'stop' && bot.status === 'stopped') return projectKey+' আগে থেকেই বন্ধ আছে।';
+  const result = await ctx.run('manage_user_bot',{action,projectKey});
+  if (!result.ok) return failure(result);
+  if (action === 'stop' && result.status === 'stopped') return '✅ '+projectKey+' বন্ধ হয়েছে।';
+  if (action !== 'stop' && result.status === 'running' && result.pid)
+    return '✅ '+projectKey+(action === 'restart'?' রিস্টার্ট হয়েছে।':' চলছে।')+' PID '+result.pid;
+  return 'বটের বর্তমান অবস্থা নিশ্চিত করা যায়নি।';
+}
+
 // Only exact commands can change state. Never treat user text as shell code.
 export async function automate(input: string, ctx: Context): Promise<string> {
+  const intent = botIntent(input);
+  if (intent) return controlBot(intent,ctx);
   const raw = input.trim();
   const text = digits(raw.normalize('NFC')).toLowerCase().replace(/\s+/g,' ')
     .replace(/[?!।]+$/,'').replace(/^(?:please|ভাই|vai|bhai) /,'')

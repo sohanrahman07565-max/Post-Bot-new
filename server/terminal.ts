@@ -2118,6 +2118,7 @@ export function manageIsolatedProjectFile(opts: {
 }
 
 interface ManagedBotProcess {
+  encryptedLaunch: string;
   identities: string[];
   owner: string;
   projectKey: string;
@@ -2375,9 +2376,16 @@ export async function manageUserBotProcess(opts: {
       }
     }
 
+    // A manual stop removes auto-recovery. Reuse the encrypted launch environment
+    // only for the same owner's unchanged managed command and folder.
+    let extraEnv = opts.extraEnv;
     let plan: ReturnType<typeof sandboxPlan>;
     try {
-      plan = sandboxPlan(TERM_HOME, targetCwd, runCmd, true, opts.extraEnv);
+      if (!extraEnv && existing && !opts.command && !opts.projectFolder && existing.cwd === targetCwd) {
+        const saved = JSON.parse(decryptAiApiKey(existing.encryptedLaunch) || 'null');
+        if (saved?.owner === owner && saved.key === key && saved.command === runCmd) extraEnv = saved.extraEnv;
+      }
+      plan = sandboxPlan(TERM_HOME, targetCwd, runCmd, true, extraEnv);
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
@@ -2392,7 +2400,7 @@ export async function manageUserBotProcess(opts: {
     if (conflict()) return duplicate;
     const folderPath = path.relative(getUserWorkspaceDir(owner), targetCwd) || '.';
     const launch = encryptAiApiKey(JSON.stringify({
-      owner, key, folder: folderPath, command: runCmd, extraEnv: opts.extraEnv
+      owner, key, folder: folderPath, command: runCmd, extraEnv
     }));
     if (!decryptAiApiKey(launch)) return {ok:false, error:'Cannot persist bot launch settings.'};
     if (existing?.status === 'running') {
@@ -2413,6 +2421,7 @@ export async function manageUserBotProcess(opts: {
     });
 
     const proc: ManagedBotProcess = {
+      encryptedLaunch: launch,
       identities, owner,
       projectKey: key,
       cwd: targetCwd,
