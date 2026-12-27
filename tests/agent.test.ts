@@ -150,11 +150,15 @@ test('Telegram shows the specific tool while awaiting the next model request and
   bot.botInfo = { id: 42, username: 'testbot', first_name: 'test', is_bot: true } as any;
   configureBotHandlers(bot);
   const messages: string[] = [];
+  const edits:number[]=[];
+  const removed:number[]=[];
   const gate = signal();
   const evaluating = signal();
   const done = signal();
   let calls = 0;
   t.mock.method(Telegram.prototype, 'callApi', async (_method: string, payload: any) => {
+    if (_method==='editMessageText') edits.push(payload.message_id);
+    if (_method==='deleteMessage') removed.push(payload.message_id);
     if (payload.text) {
       const text = payload.text.normalize('NFKC');
       messages.push(text);
@@ -177,12 +181,18 @@ test('Telegram shows the specific tool while awaiting the next model request and
   try {
     await Promise.race([send(1), timeout]);
     await Promise.race([evaluating.promise, timeout]);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.ok(messages.at(-1)?.includes('ফল পেয়েছি'.normalize('NFKC')) && messages.at(-1)?.includes('get_bot_status'),messages.join('|'));
+    assert.ok(edits.length && edits.every(id=>id===5));
+    assert.ok(!removed.includes(5));
     await send(2);
     assert.equal(calls, 2);
     assert.ok(messages.some(text => text.includes('get_bot_status') && text.includes('how many users can receive your broadcast')), messages.join('\n'));
     assert.ok(messages.some(text => text.includes('আগের কাজটি')));
   } finally { gate.resolve(); }
   await Promise.race([done.promise, timeout]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(removed.includes(5));
 });
 
 test('AI waits for one owner answer, resumes the tool chain and cancels stale questions', async t => {
@@ -384,4 +394,33 @@ test('short activation, provider first, local fallback and recovery without repl
   assert.doesNotMatch(afterTool,/মোট ইউজার/);
   assert.match(afterTool,/get_bot_status/);
   assert.equal(calls,5);
+});
+
+test('a wait-only plan gets one corrective turn before execution',async t=>{
+  let calls=0;
+  let runs=0;
+  t.mock.method(globalThis,'fetch',async (_url:string,init:any)=>{
+    calls++;
+    if(calls===1) return Response.json({choices:[{message:{content:'File check kore nichchi. Ektu opekkha korun.'}}]});
+    if(calls===2){
+      assert.match(JSON.parse(init.body).messages.at(-1).content,/No tool ran/);
+      return reply('get_user_details',{id:5});
+    }
+    return reply();
+  });
+  const result=await runMultiProviderAgentTurn({...input,executeTool:async()=>{runs++;return {ok:true};}});
+  assert.equal(runs,1);
+  assert.equal(calls,3);
+  assert.equal(result.text,'All checks finished.');
+});
+
+test('a second wait-only promise cannot spin indefinitely',async t=>{
+  let calls=0;
+  t.mock.method(globalThis,'fetch',async()=>{
+    calls++;
+    return Response.json({choices:[{message:{content:'কাজ করছি। একটু অপেক্ষা করুন।'}}]});
+  });
+  const result=await runMultiProviderAgentTurn({...input,executeTool:async()=>assert.fail()});
+  assert.equal(calls,2);
+  assert.equal(result.allFailed,true);
 });

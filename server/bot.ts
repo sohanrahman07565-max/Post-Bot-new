@@ -109,6 +109,7 @@ import {
   type PollButtonStyle
 } from './db.ts';
 import {
+  describeAiToolAction,
   runMultiProviderInboxReply,
   runMultiProviderAgentTurn,
   buildProviderSafeStatusSummary,
@@ -10618,33 +10619,46 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       });
     };
 
+    let lastAction = '';
+    let lastLabel = '';
     const setPhase = (phase: AiActivityPhase, detail?: string, toolName?: string,
-      nextStep?: number, progressText?: string) => {
+      nextStep?: number, progressText?: string, outcome?: AiActivityEvent['outcome']) => {
       if (closed) return;
-      if (phase !== 'working') {
-        hide();
+      const resolvedDetail = detail || toolName || 'Analyzing request';
+      let rawStatusText: string;
+      if (phase === 'working') {
+        if (nextStep) {
+          step = nextStep;
+          narration = progressText && redactSecrets(progressText) === progressText ? progressText : '';
+        }
+        const label = toolName && /^[a-zA-Z_]{1,64}$/.test(toolName) ? ' · ' + toolName : '';
+        const count = toolName === 'broadcast_message' ? resolvedDetail.match(/\(\d+\/\d+\)/)?.[0] : '';
+        const action = narration ? narration + (count ? ' ' + count : '') : resolvedDetail;
+        lastLabel = resolvedDetail + label;
+        lastAction = (step ? 'Step ' + step + ' · ' : '') + action + label;
+        rawStatusText = '⚙️ ' + lastAction;
+      } else {
         if (phase === 'thinking' && detail !== 'Waiting for provider' && Date.now() - lastTypingAt >= 5000) {
           lastTypingAt = Date.now();
           ctx.telegram.sendChatAction(chatId, 'typing').catch(() => {});
         }
-        return;
+        if (detail === 'Analyzing request') {
+          lastAction = lastLabel = narration = '';
+        }
+        const heading = detail === 'Waiting for provider' ? 'পরের চেষ্টার জন্য অপেক্ষা করছি…'
+          : phase === 'writing' ? (detail === 'Summarizing broadcast' ? 'ব্রডকাস্টের হিসাব তৈরি করছি…' : 'উত্তর তৈরি করছি…')
+          : outcome === 'failed' ? 'টুলে সমস্যা হয়েছে। কারণ দেখছি…'
+          : outcome === 'uncertain' ? 'ফল নিশ্চিত হয়নি। যাচাই করছি…'
+          : outcome === 'ok' ? 'ফল পেয়েছি। পরের ধাপ দেখছি…'
+          : lastAction ? 'ফলাফল দেখছি…' : 'আপনার অনুরোধ দেখছি…';
+        rawStatusText = (lastAction ? '⚙️ ' + lastAction + '\n' : '') + heading;
       }
+      // A single editable status per request. No periodic typing or invented progress.
       clearTimeout(expiry);
-      expiry = setTimeout(hide, 60_000);
-      if (nextStep) {
-        step = nextStep;
-        narration = progressText && redactSecrets(progressText) === progressText ? progressText : '';
-      }
-      const resolvedDetail = detail || toolName || 'Analyzing request';
-      const label = toolName && /^[a-zA-Z_]{1,64}$/.test(toolName) ? ' · ' + toolName : '';
-      // Keep the model's sentence through tool-specific updates. Counts are
-      // supplied by the broadcast worker, never estimated by the model.
-      const count = toolName === 'broadcast_message' ? resolvedDetail.match(/\(\d+\/\d+\)/)?.[0] : '';
-      const action = narration ? narration + (count ? ' ' + count : '') : resolvedDetail;
-      const lastAction = (step ? 'Step ' + step + ' · ' : '') + action + label;
-      const rawStatusText = '⚙️ ' + lastAction;
+      expiry = setTimeout(hide, phase === 'working' ? 120_000 : 60_000);
       setLiveAiActivity({
-        owner, active: true, phase, label: resolvedDetail + label, detail: resolvedDetail, source: 'telegram_ai'
+        owner, active: true, phase, label: phase === 'working' ? lastLabel : resolvedDetail,
+        detail: resolvedDetail, source: 'telegram_ai'
       });
 
       if (desiredText === rawStatusText) return;
@@ -10706,10 +10720,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         if (closed) return;
         if (ev.waitingForAnswer) {
           hide();
-          narration = '';
+          narration = lastAction = lastLabel = '';
           return;
         }
-        setPhase(ev.phase, ev.detail, ev.toolName, ev.step, ev.progressText);
+        setPhase(ev.phase, ev.detail, ev.toolName, ev.step, ev.progressText, ev.outcome);
       },
       cleanup
     };
@@ -11116,6 +11130,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (audioInput && !cleanPrompt) return {text:'AI এখন ভয়েস বুঝতে পারছে না। লিখে পাঠান।', exited:false};
       const pending = session.media;
       delete session.media;
+      let localStep = 0;
       const text = await automate(cleanPrompt, {
         pendingFormat: pending && pending.chatId === ctx.chat.id && Date.now() - pending.at < 300_000
           ? pending.mode : undefined,
@@ -11138,6 +11153,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         },
         run: async (name, args) => {
           if (turnState.isCancelled()) return {ok:false, error:'বাতিল হয়েছে।'};
+          onActivity?.({phase:'working', toolName:name, step:++localStep, detail:describeAiToolAction(name)});
           return executeAdminAiTool(ctx, userId, name, args, onActivity, turnState);
         }
       });

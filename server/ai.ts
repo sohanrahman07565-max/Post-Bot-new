@@ -56,6 +56,7 @@ export interface AiActivityEvent {
   step?: number;
   progressText?: string;
   waitingForAnswer?: boolean;
+  outcome?: 'ok' | 'failed' | 'uncertain';
 }
 
 export interface LiveAiActivitySnapshot {
@@ -2581,6 +2582,7 @@ export async function runMultiProviderAgentTurn(params: {
       : '');
   const agentSystemInstruction = [
     params.systemInstruction,
+    'Never end with a plan or a request to wait. Execute authorized tasks with tools in this turn. Describe real work only in progress_text and give the verified result or blocker in your final answer.',
     params.toolDeclarations.some(t => t.name === 'run_terminal_command')
       ? 'For npm, inspect package.json, the lockfile and project setup scripts first. Follow the declared dependency ranges. Before pinning any other version verify it with npm view. On ETARGET inspect published versions and compatibility before retrying. Never guess a version. With exit 0, npm warn deprecated is a maintenance warning. Do not reinstall or downgrade just to clear warnings. Installation alone does not confirm the bot is running.'
       : '',
@@ -2768,13 +2770,32 @@ export async function runMultiProviderAgentTurn(params: {
     toolOutcomeLog.push({ tool: name, result: compact });
     return compact;
   };
+  // A promise to work later is not a completed turn. Give the model one
+  // correction only before any tool has run, so no action can be replayed.
+  let promptedForAction = false;
+  const actionReminder = 'No tool ran. For an explicitly requested action, call the appropriate tool now within your permissions. Otherwise give a direct answer, ask for required input or explain the blocker. Never ask the user to wait for work that has not started.';
+  function needsAction(text: string) {
+    if (!agentTools.length || toolOutcomeLog.length || !text || finalOnly) return false;
+    const waiting = /please wait|one moment|hang on|bear with me|একটু অপেক্ষা|অপেক্ষা করুন|এক মুহূর্ত|ope[kc]+ha|opeksha|ektu wait/i.test(text);
+    const acting = /checking|starting|running|installing|looking into|i.ll (?:check|start|run)|করছি|খুঁজছি|দেখছি|করব|করা হবে|korchi|korsi|korchhi|kortesi|kore (?:nichchi|nicchi|nechi)|kora hobe|korbo/i.test(text);
+    if (!waiting || !acting) return false;
+    if (promptedForAction) {
+      stopped = true;
+      throw new Error('No action started');
+    }
+    promptedForAction = true;
+    return true;
+  }
   const beforeInference = () => {
     askedThisRound = false;
     if (params.isCancelled?.() || stopped) {
       stopped = true;
       throw new Error('Agent stopped');
     }
-    params.onActivity?.({ phase: 'thinking', detail: toolOutcomeLog.length ? 'Evaluating results' : 'Analyzing request' });
+    const last = toolOutcomeLog.at(-1)?.result;
+    const outcome = !last ? undefined : last.uncertain || last.stillRunning || last.timedOut ? 'uncertain'
+      : last.ok === true ? 'ok' : last.ok === false ? 'failed' : 'uncertain';
+    params.onActivity?.({ phase: 'thinking', detail: last ? 'Evaluating results' : 'Analyzing request', outcome });
   };
 
   for (let pass = 0; pass < 2; pass++) {
@@ -2885,6 +2906,10 @@ export async function runMultiProviderAgentTurn(params: {
                 continue;
               }
 
+              if (needsAction(res.contentText)) {
+                messages.push({role:'assistant', content:res.contentText}, {role:'user', content:actionReminder});
+                continue;
+              }
               params.onActivity?.({ phase: 'writing', detail: 'Drafting reply' });
               finalReply = res.contentText;
               break;
@@ -3056,6 +3081,10 @@ export async function runMultiProviderAgentTurn(params: {
           }
 
           finalReply = textChunks.join('').trim();
+          if (needsAction(finalReply)) {
+            contents.push({role:'model',parts:[{text:finalReply}]},{role:'user',parts:[{text:actionReminder}]});
+            continue;
+          }
           break;
         }
 
@@ -3156,6 +3185,10 @@ export async function runMultiProviderAgentTurn(params: {
                 continue;
               }
 
+              if (needsAction(res.contentText)) {
+                messages.push({role:'assistant', content:res.contentText}, {role:'user', content:actionReminder});
+                continue;
+              }
               params.onActivity?.({ phase: 'writing', detail: 'Drafting reply' });
               finalReply = res.contentText;
               break;
@@ -3284,6 +3317,10 @@ export async function runMultiProviderAgentTurn(params: {
             continue;
           }
 
+          if (needsAction(res.contentText)) {
+            messages.push({role:'assistant', content:res.contentText}, {role:'user', content:actionReminder});
+            continue;
+          }
           params.onActivity?.({ phase: 'writing', detail: 'Drafting reply' });
           finalReply = res.contentText;
           break;
@@ -3347,6 +3384,10 @@ export async function runMultiProviderAgentTurn(params: {
             continue;
           }
 
+          if (needsAction(res.contentText)) {
+            messages.push({role:'assistant', content:res.contentText}, {role:'user', content:actionReminder});
+            continue;
+          }
           params.onActivity?.({ phase: 'writing', detail: 'Drafting reply' });
           finalReply = res.contentText;
           break;
