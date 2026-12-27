@@ -99,6 +99,8 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
     }
     requests.push({url,init});
     await pending;
+    if (requests.length===2) return Response.json({choices:[{message:{role:'assistant',content:'',
+      tool_calls:[{id:'expand',type:'function',function:{name:'load_more_tools',arguments:'{}'}}]}}]});
     return Response.json({choices:[{message:{role:'assistant',content:'OK'}}]});
   });
   let id=1;
@@ -110,7 +112,7 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   await send(111);
   await send(111);
   assert.equal(checks,1);
-  for (const text of ['হাই!', 'Hello 👋', '/ai হ্যালো ভাই', 'user koto']) {
+  for (const text of ['হাই!', 'Hello 👋', '/ai হ্যালো ভাই', 'user koto','মোট ইউজার কত আছে?','uptime']) {
     const before=sent.length;
     await send(111,text);
     await new Promise(r=>setTimeout(r,20));
@@ -123,9 +125,18 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   assert.equal(requests[0].init.headers.Authorization,'Bearer ibp_mock');
   assert.equal(JSON.parse(requests[0].init.body).max_tokens,1);
   await send(111,'হাই, বটের লগ দেখাও');
-  for(let i=0; i<50 && requests.length===1; i++) await new Promise(r=>setTimeout(r,10));
-  assert.ok(requests.length>1);
-  assert.ok(JSON.parse(requests[1].init.body).tools.length>0);
+  for(let i=0; i<80 && requests.length<3; i++) await new Promise(r=>setTimeout(r,10));
+  assert.equal(requests.length,3);
+  const first = JSON.parse(requests[1].init.body).tools;
+  const full = JSON.parse(requests[2].init.body).tools;
+  const names = first.map((tool:any)=>tool.function.name);
+  assert.ok(names.includes('manage_user_bot') && names.includes('load_more_tools'));
+  assert.ok(!names.includes('broadcast_message'));
+  assert.ok(full.some((tool:any)=>tool.function.name==='broadcast_message'));
+  assert.ok(!full.some((tool:any)=>tool.function.name==='load_more_tools'));
+  const sizes = [first,full].map(tools=>Buffer.byteLength(JSON.stringify(tools)));
+  console.log('Log lookup tool catalog, focused/full:',first.length,full.length,sizes);
+  assert.ok(sizes[0] < sizes[1]/2);
   assert.equal(JSON.parse(requests[1].init.body).reasoning_effort,'none');
 });
 

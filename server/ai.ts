@@ -2512,6 +2512,28 @@ function safeProgressText(value: unknown): string | undefined {
   return text;
 }
 
+// Smaller prompts for CPU inference. This is a presentation filter, never an
+// authorization check. The model can request the full catalog once per turn.
+function boxTools<T extends {function:{name?:string}}>(tools:T[], prompt:string) {
+  const names = new Set(['ask_inline_question','exit_ai_agent','get_bot_status','search_activity_logs']);
+  const add = (pattern:RegExp, list:string) => {
+    if (pattern.test(prompt)) for (const id of list.split(' ')) names.add(id);
+  };
+  add(/git|zip|project|terminal|shell|code|file|folder|install|debug|logs?|error|crash|run|start|stop|deploy|npm|python|docker|\.js\b|\.ts\b|\.py\b|বট|ফাইল|ফোল্ডার|কোড|চালু|বন্ধ|রান|লগ|টার্মিনাল|প্রজেক্ট|ইনস্টল|এরর|ঠিক কর|fix|chalu|bot/i,
+    'manage_project_file manage_user_bot run_terminal_command send_workspace_file');
+  add(/video|music|download|audio|mp3|song|gaan|ভিডিও|ডাউনলোড|অডিও|গান|https?:/i,'download_media');
+  add(/user|member|ban|ইউজার|সদস্য|ব্যান|ব্যবহারকারী|মেম্বার/i,'list_users get_user_details set_user_ban bulk_manage_users');
+  add(/admin|permission|অ্যাডমিন|এডমিন|পারমিশন/i,'manage_admins get_user_details');
+  add(/channel|group|force|subscri|চ্যানেল|গ্রুপ|ফোর্স|সাবস্ক্রাইব/i,'list_channels_groups add_channel_group remove_channel_group list_force_sub_chats add_force_sub_chat remove_force_sub_chat');
+  add(/poll|পোল|ভোট/i,'list_polls get_poll_details delete_poll');
+  add(/post|draft|emoji|template|button|পোস্ট|ড্রাফট|ইমোজি|বাটন|টেমপ্লেট/i,'get_post_draft prepare_post_draft clear_post_draft list_emoji_mappings delete_bot_emoji_mapping upsert_bot_emoji_mapping manage_post_emoji_mapping list_bot_templates update_bot_template');
+  add(/broadcast|send|message|ব্রডকাস্ট|পাঠা|মেসেজ|বার্তা|pathao/i,'send_bot_message broadcast_message list_channels_groups get_user_details');
+  add(/inbox|online|offline|owner|instruction|provider|\bai\b|ইনবক্স|অনলাইন|অফলাইন|এআই|নির্দেশ/i,'get_ai_config set_inbox_ai_enabled set_owner_presence list_ai_instructions update_ai_instruction clear_ai_cooldowns');
+  add(/config|setting|command|\/ap|কনফিগ|সেটিং|কমান্ড/i,'get_bot_settings set_bot_setting delete_bot_setting read_bot_config patch_bot_config trigger_bot_command get_ap_config set_ap_config clear_ap_config');
+  add(/history|recent|remember|আগের|ইতিহাস|মনে আছে/i,'recall_history');
+  return tools.filter(t => names.has(t.function.name || ''));
+}
+
 export async function runMultiProviderAgentTurn(params: {
   systemInstruction: string;
   history: Array<{ role: 'user' | 'model'; text: string }>;
@@ -3306,6 +3328,15 @@ export async function runMultiProviderAgentTurn(params: {
           { role: 'user', content: resumePrompt(nonGeminiPrompt) }
         ];
 
+        const compact = instaBox && cred.id === 'local:ollama' && openAiTools.length > 15;
+        const hint = cleanPrompt.length < 60 ? safeAgentHistory.at(-2)?.text || '' : '';
+        const selected = compact ? boxTools(openAiTools,cleanPrompt+' '+hint) : openAiTools;
+        const expand = 'load_more_tools';
+        let focused = selected.length < openAiTools.length;
+        const focusedTools = [...selected, {type:'function',function:{
+          name:expand,description:'Load all remaining admin, project, messaging, media, post and settings tools when needed.',
+          parameters:{type:'object',properties:{}}
+        }}];
         let finalReply = '';
         for (let step = 0; ; step++) {
           beforeInference();
@@ -3315,7 +3346,7 @@ export async function runMultiProviderAgentTurn(params: {
             model,
             provider: cred.provider,
             messages,
-            tools: finalOnly ? undefined : openAiTools,
+            tools: finalOnly ? undefined : focused ? focusedTools : openAiTools,
             toolSchemaMap,
             maxTokens: 2048,
             temperature: 0.3
@@ -3336,6 +3367,11 @@ export async function runMultiProviderAgentTurn(params: {
             });
 
             for (const tc of res.toolCalls) {
+              if (focused && !finalOnly && tc.name === expand) {
+                focused = false;
+                messages.push({role:'tool',tool_call_id:tc.id,content:'All tools are now available. Continue the original task without repeating actions.'});
+                continue;
+              }
               toolsExecutedInThisAttempt += 1;
               const resultObj = await runTool(tc.name, tc.args || {});
               if (resultObj?.broadcastJob) return handoff(resultObj.broadcastJob, cred.label);
