@@ -10775,6 +10775,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
   }
 
+  // Match only complete messages. Never swallow a task following a greeting.
+  function quickBoxReply(prompt: string) {
+    const text = prompt.normalize('NFKC').trim().toLowerCase()
+      .replace(/[\s!?,.।👋😊🙂🙏\uFE0F]+$/gu,'').replace(/\s+/g,' ');
+    if (/^(?:হাই|হ্যালো|হেলো|হাইই|হেই)(?: ভাই)?$/.test(text)) return 'হ্যালো! কীভাবে সাহায্য করব?';
+    if (/^(?:hi+|hey+|hello+|helo)(?: (?:there|bot|ai|bro|vai|bhai))?$/.test(text)) return 'Hello! How can I help?';
+    if (/^(?:সালাম|আসসালামু আলাইকুম|assalamu alaikum|assalamualaikum)$/.test(text)) return 'ওয়ালাইকুম আসসালাম! কীভাবে সাহায্য করব?';
+    if (/^(?:thanks|thank you)$/.test(text)) return 'You’re welcome!';
+    if (text === 'ধন্যবাদ') return 'স্বাগতম!';
+  }
+
+  function quickBoxLookup(prompt: string) {
+    return /^(?:bot status|status|স্ট্যাটাস|বটের অবস্থা|user count|user koto|users|মোট ইউজার|ইউজার কত|কতজন ইউজার|my bots|bots|bot list|আমার বট|বট লিস্ট|my channels|channels|আমার চ্যানেল|groups|আমার গ্রুপ|inbox status)[?!।]*$/i.test(prompt.trim());
+  }
+
   const busyReply = 'আগের কাজটি এখনো চলছে। শেষ হলে এখানেই উত্তর পাবেন।';
   function startAgentJob(ctx: any, userId: number, prompt: string,
     session: Parameters<typeof runAdminAiAgentTurn>[3],
@@ -10797,10 +10812,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
         prompt = prepared;
       }
+      const plain = Boolean(instaBox) && !automationEnabled && !audio && !zip && !ctx.message?.document &&
+        !ctx.message?.reply_to_message && isAuthorizedAiAdmin(ctx,userId);
+      const reply = plain && quickBoxReply(prompt);
+      const lookup = plain && !session.media && quickBoxLookup(prompt);
       let unavailable = false;
       if (!automationEnabled && instaBox?.control && isAuthorizedAiAdmin(ctx, userId)) {
-        const waking = activate ? wakeInstaBox(instaBox) : pendingWake(instaBox);
-        if (waking) {
+        const waking = activate ? wakeInstaBox(instaBox, !reply && !lookup) : pendingWake(instaBox);
+        if (waking && !reply && !lookup) {
           tracker.setPhase('working', 'InstaBox মেশিন আর AI মডেল যাচাই করছি…');
           const state = await waking;
           if (aiAgentSessions.get(userId) !== session) return;
@@ -10808,7 +10827,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           if (unavailable) await ctx.reply(boxProblem(state));
         }
       }
-      const result = await runAdminAiAgentTurn(ctx, userId, prompt, session, audio, tracker.onActivity, unavailable);
+      if (reply) {
+        tracker.cleanup();
+        if (aiAgentSessions.get(userId) !== session) return;
+        await sendApSetupMessage(ctx, ctx.chat.id, reply, buildMainKeyboard());
+        deleteMsgBackground(ctx, ctx.chat.id, ctx.message?.message_id);
+        return;
+      }
+      const result = await runAdminAiAgentTurn(ctx, userId, prompt, session, audio, tracker.onActivity, unavailable || lookup);
       if (result.deferred !== undefined) {
         if (!result.deferred) return;
         const summary = await result.deferred;
@@ -10857,7 +10883,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     session: AgentSession,
     audioInput: { mimeType: string; data: string } | null = null,
     onActivity?: (event: AiActivityEvent) => void,
-    unavailable = false
+    useAutomation = false
   ): Promise<{ text: string; exited: boolean; deferred?: Promise<string> | null }> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
@@ -11187,7 +11213,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       });
       return {text:redactSecrets(text).slice(0,3800), exited:false};
     };
-    if (unavailable || automationEnabled || !getOrderedActiveAiCredentials().available.length) return runFallback();
+    if (useAutomation || automationEnabled || !getOrderedActiveAiCredentials().available.length) return runFallback();
     // Once any tool has started, even a lost result must never replay its action.
     let toolStarted = false;
     const agentRes = await runMultiProviderAgentTurn({

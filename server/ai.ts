@@ -1517,6 +1517,8 @@ async function callOpenAiCompatibleChat(params: {
     }
     const box = local && localAiModel() ? instaBox : null;
     if (box && !box.token) throw Error('Private AI connection needs setup');
+    if (box) body.reasoning_effort = 'none';
+    const started = Date.now();
     const res = await fetch(box ? box.endpoint : params.endpoint, {
       method: 'POST',
       headers: {
@@ -1526,6 +1528,9 @@ async function callOpenAiCompatibleChat(params: {
       ...(local ? {redirect: 'error' as const} : {}),
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(local ? 120_000 : 45_000)
+    }).catch(error => {
+      if (box) console.warn('[InstaBox] inference failed ms=%d tools=%d', Date.now()-started,activeTools?.length || 0);
+      throw error;
     });
 
     const rawBody = await res.text().catch(() => '');
@@ -1537,6 +1542,9 @@ async function callOpenAiCompatibleChat(params: {
         data = { message: rawBody };
       }
     }
+    if (box) console.info('[InstaBox] inference ms=%d http=%d tools=%d inputTokens=%d outputTokens=%d',
+      Date.now()-started,res.status,activeTools?.length || 0,
+      Number(data?.usage?.prompt_tokens || 0),Number(data?.usage?.completion_tokens || 0));
     return { res, data };
   };
 

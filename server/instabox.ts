@@ -68,9 +68,10 @@ async function ensureRunning(control:Control) {
   const {id,key} = control;
   const deadline = Date.now()+90000;
   let requested = false;
+  let sawTransition = false;
   while (Date.now() < deadline) {
     const machine:Machine = await machineApi(key,'/'+id);
-    if (machine.state === 'running') return;
+    if (machine.state === 'running') return requested || sawTransition;
     if (['suspended','paused','stopped'].includes(machine.state)) {
       if (!requested) {
         requested = true;
@@ -83,6 +84,7 @@ async function ensureRunning(control:Control) {
     } else if (!['starting','resuming','suspending','stopping','creating'].includes(machine.state)) {
       throw Error('Machine unavailable');
     }
+    sawTransition = true;
     await pause(2000);
   }
   throw Error('Machine not ready');
@@ -165,14 +167,21 @@ async function waitForModel(box:Box):Promise<WakeState> {
 }
 
 const pending = new WeakMap<Box,Promise<WakeState>>();
-export function wakeInstaBox(box:Box):Promise<WakeState> {
+export function wakeInstaBox(box:Box, promptFollows = false):Promise<WakeState> {
   if (!box.token || !box.endpoint) return Promise.resolve('auth');
   const previous = pending.get(box);
   if (previous) return previous;
   const job = (async () => {
     if (!box.control) return checkModel(box);
-    await ensureRunning(box.control);
-    return waitForModel(box);
+    const started = Date.now();
+    const resumed = await ensureRunning(box.control);
+    console.info('[InstaBox] machine ready ms=%d resumed=%s',Date.now()-started,resumed);
+    // The actual prompt already exercises the model on a running VM.
+    if (promptFollows && !resumed) return 'ready' as const;
+    const probeStart = Date.now();
+    const result = await waitForModel(box);
+    console.info('[InstaBox] model probe ms=%d state=%s',Date.now()-probeStart,result);
+    return result;
   })().catch(failure).finally(()=>pending.delete(box));
   pending.set(box,job);
   return job;
@@ -185,7 +194,7 @@ async function checkModel(box: Box): Promise<WakeState> {
     const response = await fetch(box.endpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000),
       headers: {'Content-Type':'application/json', Authorization:'Bearer ' + box.token},
-      body: JSON.stringify({model:boxModel, stream:false, max_tokens:1,
+      body: JSON.stringify({model:boxModel, stream:false, max_tokens:1, reasoning_effort:"none",
         messages:[{role:'user',content:'Reply OK. /no_think'}]})
     });
     if (response.status === 401 || response.status === 403) return 'auth';

@@ -13,7 +13,7 @@ const {linkFile, parsePrivateLink} = await import('../server/instabox.ts');
 const host = 'https://11435-example.instabox.tech';
 fs.mkdirSync(path.dirname(linkFile), {recursive:true});
 fs.writeFileSync(linkFile,host+'/?_token=ibp_mock');
-const {db,getOrderedActiveAiCredentials} = await import('../server/db.ts');
+const {db,getOrderedActiveAiCredentials,instaBox} = await import('../server/db.ts');
 const {runMultiProviderAgentTurn} = await import('../server/ai.ts');
 test.after(()=>{db.close();fs.rmSync(home,{recursive:true,force:true});});
 
@@ -80,6 +80,10 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   const bot=new Telegraf<any>('fake');
   bot.botInfo={id:42,username:'testbot',first_name:'test',is_bot:true} as any;
   configureBotHandlers(bot);
+  const box = instaBox!;
+  box.control = {id:'m_example',key:'ibk_test'};
+  t.after(()=>{delete box.control;});
+  let checks=0;
   const requests:any[]=[];
   const sent:string[]=[];
   t.mock.method(Telegram.prototype,'callApi',async(method:string,p:any)=>{
@@ -89,24 +93,40 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   let release!:()=>void;
   const pending=new Promise<void>(done=>{release=done;});
   t.mock.method(globalThis,'fetch',async(url:string,init:any)=>{
+    if (url === 'https://api.instabox.sh/v1/machines/m_example') {
+      checks++;
+      return Response.json({state:'running'});
+    }
     requests.push({url,init});
     await pending;
     return Response.json({choices:[{message:{role:'assistant',content:'OK'}}]});
   });
   let id=1;
-  const send=(uid:number)=>bot.handleUpdate({update_id:++id,message:{message_id:id,date:123,
+  const send=(uid:number,text='/ai')=>bot.handleUpdate({update_id:++id,message:{message_id:id,date:123,
     chat:{id:uid,type:'private',first_name:'A'},from:{id:uid,is_bot:false,first_name:'A'},
-    text:'/ai',entities:[{offset:0,length:3,type:'bot_command'}]}});
+    text,entities:text.startsWith('/ai')?[{offset:0,length:3,type:'bot_command'}]:[]}});
   await send(999);
   assert.equal(requests.length,0);
   await send(111);
   await send(111);
+  assert.equal(checks,1);
+  for (const text of ['হাই!', 'Hello 👋', '/ai হ্যালো ভাই', 'user koto']) {
+    const before=sent.length;
+    await send(111,text);
+    await new Promise(r=>setTimeout(r,20));
+    assert.ok(sent.length>before);
+    assert.match(sent.at(-1) || '', /Hello!|হ্যালো!|মোট ইউজার/);
+  }
   release();
   assert.equal(requests.length,1);
   assert.equal(requests[0].url,host+'/v1/chat/completions');
   assert.equal(requests[0].init.headers.Authorization,'Bearer ibp_mock');
   assert.equal(JSON.parse(requests[0].init.body).max_tokens,1);
-  assert.equal(sent.at(-1),'AI mode on');
+  await send(111,'হাই, বটের লগ দেখাও');
+  for(let i=0; i<50 && requests.length===1; i++) await new Promise(r=>setTimeout(r,10));
+  assert.ok(requests.length>1);
+  assert.ok(JSON.parse(requests[1].init.body).tools.length>0);
+  assert.equal(JSON.parse(requests[1].init.body).reasoning_effort,'none');
 });
 
 test('machine API selects one VM, resumes it, provisions private access and starts only on demand',async t=>{
@@ -133,6 +153,10 @@ test('machine API selects one VM, resumes it, provisions private access and star
   assert.equal(box.control?.id,vm.id);
   assert.equal(fs.statSync(linkFile).mode & 0o777,0o600);
   assert.equal(await wakeInstaBox(box),'ready');
+  const before = calls.length;
+  assert.equal(await wakeInstaBox(box,true),'ready');
+  assert.equal(calls.length,before+1);
+  assert.equal(calls.at(-1).url,base+'/m_example');
   assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,1);
   vm.state='stopped';
   assert.deepEqual(await Promise.all([wakeInstaBox(box),wakeInstaBox(box)]),['ready','ready']);
