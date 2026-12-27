@@ -1,7 +1,7 @@
 import type { BroadcastJob } from './broadcast.ts';
 import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
 import {
-  LOCAL_AI_URL, localAiModel, localAiOnline,
+  automationEnabled, LOCAL_AI_URL, localAiModel, localAiOnline,
   getDefaultModelForProvider,
   getOrderedActiveAiCredentials,
   getSafeAiProviders,
@@ -3467,6 +3467,10 @@ export function buildProviderSafeStatusSummary(): {
   isConfirmedOnline: boolean;
 } {
   const { available, inCooldownCount, totalConfiguredCount } = getOrderedActiveAiCredentials();
+  if (automationEnabled) return {
+    hasAnyKey:false, availableCount:0, inCooldownCount:0, totalConfiguredCount:0,
+    primaryLabel:'Local automation', onlineProviderId:null, isConfirmedOnline:false
+  };
   if (localAiModel()) return {
     hasAnyKey:true, availableCount:1, inCooldownCount:0, totalConfiguredCount:1,
     primaryLabel:available[0].label, onlineProviderId:localAiOnline() ? available[0].id : null,

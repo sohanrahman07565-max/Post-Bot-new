@@ -1,3 +1,4 @@
+import { automate, automationHelp } from './automation.ts';
 import { safePath } from './sandbox.ts';
 import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
 import { createDownloader, downloaderHelp } from './downloader.js';
@@ -60,7 +61,7 @@ import {
   resetAiInstructionItems,
   upsertBusinessConnection,
   removeBusinessConnection,
-  localAiModel,
+  automationEnabled, localAiModel,
   getOrderedActiveAiCredentials,
   recordOwnerBusinessActivity,
   getOwnerPauseState,
@@ -6192,6 +6193,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   }
 
   const aiInboxHistory = new Map<string, Array<{ role: 'user' | 'assistant'; text: string }>>();
+  const lastAutoReply = new Map<string, number>();
   const businessMsgDedup = new Map<string, string>();
   const businessReplyQueues = new Map<string, Promise<unknown>>();
 
@@ -6608,7 +6610,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const items = cfg.instructionItems || [];
     const activeCount = items.filter((it) => it && it.enabled).length;
 
-    const engineStatus = !providerSummary.hasAnyKey
+    const engineStatus = automationEnabled ? '⚙️ Local automation' : !providerSummary.hasAnyKey
       ? '⚠️ কোনো AI API Key সেট করা নেই'
       : quota.paused
         ? `⏸️ সব Provider Quota শেষ (${Math.max(1, Math.ceil(quota.remainingSeconds / 60))}m)`
@@ -6674,8 +6676,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return sendPanelMessage(ctx, userId, lines.join('\n'), { reply_markup: kb }, { forceNew });
   }
 
-  const AI_MODE_STARTED_TEXT = '🤖 AI Mode চালু';
-  const AI_MODE_CLOSED_TEXT = '❌ AI Mode বন্ধ করা হয়েছে।';
+  const AI_MODE_STARTED_TEXT = automationEnabled ? automationHelp : '🤖 AI Mode চালু';
+  const AI_MODE_CLOSED_TEXT = automationEnabled ? 'লোকাল অটোমেশন বন্ধ হয়েছে।' : '❌ AI Mode বন্ধ করা হয়েছে।';
 
   function isAuthorizedAiAdmin(
     ctx: any,
@@ -10790,6 +10792,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         tracker.setPhase('working', 'Saving & extracting ZIP file');
         const prepared = await prepareZip(ctx, userId, session, prompt);
         if (!prepared || aiAgentSessions.get(userId) !== session) return;
+        if (automationEnabled) {
+          await ctx.reply('প্রজেক্ট সংরক্ষণ হয়েছে। লোকাল মোডে কোড লেখা বা প্যাকেজ ইনস্টল হয় না।');
+          return;
+        }
         prompt = prepared;
       }
       const result = await runAdminAiAgentTurn(ctx, userId, prompt, session, audio, tracker.onActivity);
@@ -10888,6 +10894,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     // Direct secure bot-token handler: configure user project .env, delete raw token message, start/restart bot, never leak token
     const tokenMatch = cleanPrompt.match(/\b(\d{6,12}:[A-Za-z0-9_-]{25,})\b/);
+    if (automationEnabled && tokenMatch && (tokenMatch[1] !== cleanPrompt ||
+        !isAuthorizedAiAdmin(ctx, userId, 'admins') || ctx.chat.type !== 'private')) {
+      return {text:'টোকেনসহ এই নির্দেশ চালানো হয়নি।', exited:false};
+    }
     if (tokenMatch && tokenMatch[1]) {
       const providedToken = tokenMatch[1];
       // Immediately clean up the user's raw token message from chat history
@@ -11101,6 +11111,24 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       allowMultipleZips,
       isCancelled: () => questionCancelled || aiAgentSessions.get(userId) !== session
     };
+    if (automationEnabled) {
+      const text = await automate(cleanPrompt, {
+        hasLink: incomingDownloadLinks.length > 0,
+        canBroadcast: isAuthorizedAiAdmin(ctx, userId, 'users'),
+        confirm: async question => {
+          const answer = await askInlineQuestion(ctx, userId, {
+            question, options:['পাঠান', 'না']
+          }, session, onActivity);
+          return !turnState.isCancelled() && 'answer' in answer &&
+            /^(?:পাঠান|হ্যাঁ|yes|send)$/i.test(answer.answer.trim());
+        },
+        run: async (name, args) => {
+          if (turnState.isCancelled()) return {ok:false, error:'বাতিল হয়েছে।'};
+          return executeAdminAiTool(ctx, userId, name, args, onActivity, turnState);
+        }
+      });
+      return {text:redactSecrets(text).slice(0,3800), exited:false};
+    }
     const agentRes = await runMultiProviderAgentTurn({
       systemInstruction,
       history: session.history.slice(-6),
@@ -11219,7 +11247,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const activeCount = items.filter((it) => it && it.enabled).length;
     const promptPreview = formatAiRulesListPreview(items, 500);
 
-    const engineLabel = !providerSummary.hasAnyKey
+    const engineLabel = automationEnabled ? '⚙️ Local automation' : !providerSummary.hasAnyKey
       ? '⚠️ API Key নেই'
       : quota.paused
         ? `⏸️ Quota Paused (~${Math.max(1, Math.ceil(quota.remainingSeconds / 60))}m)`
@@ -11436,6 +11464,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         const activeCfg = readAiInboxConfig();
         if (inboxBlocked(businessConnectionId)) return;
 
+        if (automationEnabled && Date.now() - (lastAutoReply.get(convKey) || 0) < 180_000) return;
         const owner = Symbol();
         const canGenerate = getOrderedActiveAiCredentials().available.length > 0 &&
           (!localAiModel() || Boolean(rawText));
@@ -11491,7 +11520,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
           if (inboxBlocked(businessConnectionId)) return;
           const usedFallback = generated.silentSkip || !String(generated.text || '').trim();
-          if (usedFallback) {
+          if (usedFallback && !automationEnabled) {
             try {
               const creds = getOrderedActiveAiCredentials();
               console.warn('[AI INBOX] Using fallback:', !creds.totalConfiguredCount ? 'no AI credentials'
@@ -11554,6 +11583,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             text: Array.from(replyText).slice(0, 4096).join(''),
             business_connection_id: businessConnectionId
           });
+        }
+        if (automationEnabled) {
+          lastAutoReply.delete(convKey);
+          lastAutoReply.set(convKey, Date.now());
+          if (lastAutoReply.size > 2000) lastAutoReply.delete(lastAutoReply.keys().next().value!);
+          logActivityEvent({actorRole:'system', actionType:'local_inbox_replied',
+            targetType:'business_chat', targetId:String(chatId), details:'Sent configured automatic reply'});
+          return;
         }
         console.info('[AI INBOX] Sent', usedFallback ? 'fallback' : 'AI reply');
 
@@ -15371,6 +15408,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           );
           deleteMsgBackground(ctx, chatId, msg.message_id);
           return res;
+        }
+        if (automationEnabled && (voiceOrAudio || (!rawAgentText && !isZipDoc))) {
+          return ctx.reply('লোকাল মোডে লিখে নির্দেশ দিন। কমান্ড দেখতে help লিখুন।');
         }
         if (!rawAgentText && !voiceOrAudio && !isZipDoc) {
           const res = await sendApSetupMessage(

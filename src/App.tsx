@@ -3660,6 +3660,7 @@ export default function App() {
                                   ? 'Paused · Owner online'
                                   : aiQuotaPause?.paused
                                     ? 'Paused · Quota limit'
+                                    : aiEnginePrimaryLabel === 'Local automation' ? aiEnginePrimaryLabel
                                     : aiHasAnyKey
                                       ? `${aiEngineConfirmedOnline ? 'Online' : 'Active'} · ${aiEnginePrimaryLabel || 'Ready'}`
                                       : 'No API key'}
@@ -3684,7 +3685,7 @@ export default function App() {
                         <div className="tx">
                           <b>All AI API</b>
                           <small>
-                            {aiHasAnyKey
+                            {aiEnginePrimaryLabel === 'Local automation' ? 'Local automation · AI disabled' : aiHasAnyKey
                               ? `${aiEngineConfirmedOnline ? 'Online · ' : ''}${aiEnginePrimaryLabel || 'Ready'} · ${aiEnginePrimaryLabel.startsWith('Local ·') ? 'No API key required' : aiProviders.length + ' keys'}`
                               : `${aiProviderCatalog.length} providers`}
                           </small>

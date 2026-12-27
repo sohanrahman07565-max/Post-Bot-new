@@ -1221,6 +1221,7 @@ export interface ResolvedAiCredential {
   source: 'panel' | 'env';
 }
 
+export const automationEnabled = process.env.BOT_AUTOMATION === '1';
 export const LOCAL_AI_URL = 'http://127.0.0.1:11434/v1';
 export function localAiModel() {
   return process.env.LOCAL_AI_MODEL?.trim() || '';
@@ -1234,6 +1235,9 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
   hardQuotaCooldownCount: number;
   totalConfiguredCount: number;
 } {
+  if (automationEnabled) return {
+    available: [], inCooldownCount: 0, hardQuotaCooldownCount: 0, totalConfiguredCount: 0
+  };
   // Use only the local OpenAI-compatible protocol. Never fall through to hosted keys.
   const model = localAiModel();
   if (model) return {
