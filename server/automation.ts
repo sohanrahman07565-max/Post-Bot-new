@@ -2,12 +2,12 @@ import type { BroadcastReport } from './broadcast.ts';
 
 export const automationHelp = [
   '⚙️ লোকাল অটোমেশন চালু',
-  'যেকোনো একটি নির্দেশ লিখুন',
+  'নিজের ভাষায় বলতে পারেন। যেমন',
   '• স্ট্যাটাস  /  user koto',
   '• user 123456  /  user @username',
   '• আমার চ্যানেল  /  groups',
   '• bots  /  bot restart KEY  /  bot stop KEY  /  bot start KEY',
-  '• video LINK  /  mp3 LINK',
+  '• ভিডিওটা ডাউনলোড করে দাও  /  গানটা পাঠাও',
   '• inbox status  /  inbox on  /  inbox off',
   '• owner online  /  owner offline  /  owner auto',
   '• broadcast: আপনার বার্তা',
@@ -18,6 +18,9 @@ type Context = {
   run: (tool: string, args: Record<string, unknown>) => Promise<any>;
   confirm: (question: string) => Promise<boolean>;
   hasLink: boolean;
+  pendingFormat?: MediaChoice;
+  rememberFormat?: (mode: MediaChoice) => void;
+  chooseFormat?: () => Promise<Format | undefined>;
   canBroadcast: boolean;
 };
 const digits = (s: string) => s.replace(/[০-৯]/g, c => String('০১২৩৪৫৬৭৮৯'.indexOf(c)));
@@ -25,14 +28,54 @@ const failure = (r: any) => r.error?.includes('Permission denied') ? '⛔ এই
   : r.error === 'User not found in database.' ? 'ইউজার পাওয়া যায়নি।'
   : '⚠️ কাজটি সম্পন্ন হয়নি। ' + String(r.error || '').slice(0, 240);
 
+type Format = 'audio' | 'video';
+export type MediaChoice = Format | 'ask';
+const words = (s: string) => digits(s.normalize('NFC')).toLowerCase()
+  .replace(/https?:\/\/\S+/gi,' ').replace(/[^\p{L}\p{M}\p{N}]+/gu,' ').trim();
+
+function formatOf(text: string): MediaChoice {
+  const audio = /(?:^| )(?:audio|odio|mp3|gaan|gan|song|music|অডিও|অডিয়ো|এমপি3|গান|সাউন্ড)(?:টা|টি|টাই|টুকু|ta|ti)?(?: |$)/u.test(text);
+  const video = /(?:^| )(?:video|vidio|vdo|mp4|ভিডিও|ভিডিয়ো|এমপি4)(?:টা|টি|টাই|টার|ta|ti|tar)?(?: |$)/u.test(text);
+  if (audio && video && /থেকে|theke|extract|convert to mp3/.test(text) && !/নাকি| naki | or /.test(text)) {
+    if (/(?:ভিডিও|video).*?(?:থেকে|theke|convert to).*?(?:গান|অডিও|audio|mp3)/.test(text)) return 'audio';
+  }
+  return audio === video ? 'ask' : audio ? 'audio' : 'video';
+}
+
+const negative = /(?:^| )(?:না|নাই|নেই|করোনা|চাইনা|লাগবেনা|বাদ|বাতিল|na|nai|koro na|korona|cancel|stop|not|never|don t|dont|no)(?: |$)/;
+export function parseFormatAnswer(answer: string): Format | undefined {
+  const text = words(answer);
+  if (negative.test(text)) return;
+  if (text === '1') return 'video';
+  if (text === '2') return 'audio';
+  const mode = formatOf(text);
+  if (mode !== 'ask') return mode;
+}
+
+function mediaRequest(raw: string, hasLink: boolean): MediaChoice | undefined {
+  const text = words(raw);
+  if (negative.test(text) || /কীভাবে|কিভাবে|কেন|(?:^| )(?:how|why|kivabe|keno|error|failed|problem|সমস্যা|পারছি)(?: |$)/.test(text)) return;
+  const mode = formatOf(text);
+  const download = /(?:^| )(?:ডাউনলোড|ডাউনলোডটা|ডাউনলোডের|download|downlod|ডাউনলোড করে|নামিয়ে|নামিয়ে|নামাও|নামাইয়া|namiye|namaiya|save)(?: |$)/.test(text);
+  const want = /(?:^| )(?:দাও|দিও|দেন|দিন|পাঠাও|পাঠান|চাই|লাগবে|করো|করেন|dao|daw|den|dio|chai|lagbe|pathao|koro|send|get|give)(?: |$)/.test(text);
+  if (download || (mode !== 'ask' && (want || hasLink || !text.includes(' '))) ||
+      (hasLink && (!text || want || /^(?:এইটা|এটা|eta|this|link|লিংক)$/.test(text)))) return mode;
+}
+
 // Only exact commands can change state. Never treat user text as shell code.
 export async function automate(input: string, ctx: Context): Promise<string> {
   const raw = input.trim();
   const text = digits(raw.normalize('NFC')).toLowerCase().replace(/\s+/g,' ')
     .replace(/[?!।]+$/,'').replace(/^(?:please|ভাই|vai|bhai) /,'')
     .replace(/ (?:দেখাও|দাও|dekhao|dekhaw|dao|daw)$/,'');
+  const query = words(raw);
+  const lookup = !negative.test(query) && !/https?:|^(?:broadcast|ব্রডকাস্ট)\s*[:ঃ]/i.test(raw);
+  const stats = lookup && (
+    /(?:ইউজার|ইউজারের|মেম্বার|users?|members?)/.test(query) &&
+      /কত|কয়জন|কয়জন|সংখ্যা|koto|koyjon|how many|count/.test(query) ||
+    /(?:বটের|bot|বট) (?:অবস্থা|স্ট্যাটাস|status|stats|কেমন চলছে|kemon cholche)/.test(query));
   if (/^(?:help|হেল্প|সাহায্য|hi|hello|হ্যালো|হাই|সালাম|আসসালামু আলাইকুম)$/.test(text)) return automationHelp;
-  if (/^(?:(?:bot|বট|check) )?(?:status|স্ট্যাটাস|stats|অবস্থা|বটের অবস্থা|users?|ইউজার|ইউজার সংখ্যা|কতজন ইউজার|কত ইউজার|koto user|user count|uptime|active users?)$/.test(text) ||
+  if (stats || /^(?:(?:bot|বট|check) )?(?:status|স্ট্যাটাস|stats|অবস্থা|বটের অবস্থা|users?|ইউজার|ইউজার সংখ্যা|কতজন ইউজার|কত ইউজার|koto user|user count|uptime|active users?)$/.test(text) ||
       /^(?:মোট |সক্রিয় |একটিভ |total |active |mot )?(?:ইউজার|ব্যবহারকারী|users?) (?:কত|কতজন|কয়জন|কয়জন|koto|koyjon)(?: আছে| ase| ache)?$/.test(text)) {
     const r = await ctx.run('get_bot_status',{});
     if (!r.ok) return failure(r);
@@ -46,12 +89,15 @@ export async function automate(input: string, ctx: Context): Promise<string> {
     return [r.name, 'ID '+r.userId, r.banned ? 'ব্যান করা আছে' : 'ব্যান করা নেই',
       'ব্যবহার '+r.uses, 'শেষ ব্যবহার (UTC) '+r.lastSeen].join('\n');
   }
-  if (/^(?:(?:আমার|my|amar|list) )?(?:channels?|চ্যানেল|groups?|গ্রুপ)(?: list| তালিকা)?$/.test(text)) {
+  const targets = lookup && /(?:চ্যানেল|গ্রুপ|channels?|groups?)/.test(query) &&
+    /তালিকা|লিস্ট|দেখা|কত|dekha|list|show|koto/.test(query);
+  if (targets || /^(?:(?:আমার|my|amar|list) )?(?:channels?|চ্যানেল|groups?|গ্রুপ)(?: list| তালিকা)?$/.test(text)) {
     const r = await ctx.run('list_channels_groups',{scope:'mine',chatType:/group|গ্রুপ/.test(text)?'group':'channel'});
     if (!r.ok) return failure(r);
     return ['মোট '+r.count,...r.items.slice(0,25).map((x:any)=>x.title+' · '+x.chatId)].join('\n');
   }
-  if (/^(?:bots|my bots|bot list|amar bot|আমার বট|বট লিস্ট|বটের তালিকা)$/.test(text)) {
+  if ((lookup && /(?:বট|bots?)/.test(query) && /কোন কোন|কোনগুলো|চলছে|লিস্ট|তালিকা|list|running|cholche|choltese/.test(query)) ||
+      /^(?:bots|my bots|bot list|amar bot|আমার বট|বট লিস্ট|বটের তালিকা)$/.test(text)) {
     const r = await ctx.run('manage_user_bot',{action:'list'});
     if (!r.ok) return failure(r);
     return r.processes.map((p:any)=>p.projectKey+' · '+p.status).join('\n') || 'কোনো ইউজার বট পাওয়া যায়নি।';
@@ -80,11 +126,6 @@ export async function automate(input: string, ctx: Context): Promise<string> {
     const r = await ctx.run('set_owner_presence',{manualStatus:mode});
     return r.ok ? 'Owner · '+r.ownerPresence.manualStatus : failure(r);
   }
-  if (/^(?:download|video|audio|mp3|ভিডিও|অডিও|গান|ডাউনলোড)(?:\s+(?:download|ডাউনলোড|করো|করে|দাও|koro|kore|dao|daw|https?:\/\/\S+))*$/i.test(raw) || /^https?:\/\/\S+$/i.test(raw)) {
-    if (!ctx.hasLink) return 'ভিডিওর লিংক দিন অথবা লিংকে রিপ্লাই করুন।';
-    const r = await ctx.run('download_media',{mode:/^(?:audio|mp3|অডিও|গান)/i.test(raw)?'audio':'video',link:1});
-    return r.ok && r.sent ? '✅ পাঠানো হয়েছে।' : failure(r);
-  }
   const broadcast = raw.match(/^(?:broadcast|ব্রডকাস্ট)\s*[:ঃ]\s*([\s\S]+)$/i);
   if (broadcast) {
     if (!ctx.canBroadcast) return '⛔ ব্রডকাস্টের অনুমতি নেই।';
@@ -98,6 +139,21 @@ export async function automate(input: string, ctx: Context): Promise<string> {
     const report: BroadcastReport = await r.broadcastJob.completion;
     return '📢 ব্রডকাস্ট শেষ। মোট '+report.totalTargeted+' · পাঠানো '+report.deliveredCount+
       ' · ব্যর্থ '+report.failedCount+' · অনিশ্চিত '+report.unknownCount;
+  }
+  const request = mediaRequest(raw,ctx.hasLink);
+  if (request) {
+    if (!ctx.hasLink) {
+      ctx.rememberFormat?.(request);
+      return 'লিংকটা পাঠান অথবা লিংকের মেসেজে রিপ্লাই করুন।';
+    }
+    let mode = request === 'ask' && !words(raw) ? ctx.pendingFormat || request : request;
+    if (mode === 'ask') {
+      const choice = await ctx.chooseFormat?.();
+      if (!choice) return 'ডাউনলোড করিনি। ভিডিও বা অডিও লিখে আবার বলুন।';
+      mode = choice;
+    }
+    const r = await ctx.run('download_media',{mode,link:1});
+    return r.ok && r.sent ? '✅ পাঠানো হয়েছে।' : failure(r);
   }
   return 'নির্দেশটি বুঝিনি।\n'+automationHelp;
 }

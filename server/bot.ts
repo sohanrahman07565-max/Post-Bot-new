@@ -1,4 +1,4 @@
-import { automate, automationHelp } from './automation.ts';
+import { automate, automationHelp, parseFormatAnswer, type MediaChoice } from './automation.ts';
 import { safePath } from './sandbox.ts';
 import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
 import { createDownloader, downloaderHelp } from './downloader.js';
@@ -6104,7 +6104,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return hadInstr || hadSub;
   }
 
-  type AgentSession = { active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> };
+  type AgentSession = { media?: {chatId:number; at:number; mode:MediaChoice}; active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> };
   type Answer = { answer: string; index?: number } | { cancelled: true; expired?: boolean };
   const pendingQuestions = new Map<number, {
     id: string; chatId: number; messageId: number; options: string[];
@@ -11112,7 +11112,19 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       isCancelled: () => questionCancelled || aiAgentSessions.get(userId) !== session
     };
     if (automationEnabled) {
+      const pending = session.media;
+      delete session.media;
       const text = await automate(cleanPrompt, {
+        pendingFormat: pending && pending.chatId === ctx.chat.id && Date.now() - pending.at < 300_000
+          ? pending.mode : undefined,
+        rememberFormat: mode => { session.media = {chatId:ctx.chat.id, at:Date.now(), mode}; },
+        chooseFormat: async () => {
+          const answer = await askInlineQuestion(ctx, userId, {
+            question:'কোনটা ডাউনলোড করব?', options:['🎬 ভিডিও', '🎵 অডিও (MP3)']
+          }, session, onActivity);
+          if (turnState.isCancelled() || !('answer' in answer)) return;
+          return parseFormatAnswer(answer.answer);
+        },
         hasLink: incomingDownloadLinks.length > 0,
         canBroadcast: isAuthorizedAiAdmin(ctx, userId, 'users'),
         confirm: async question => {

@@ -78,3 +78,27 @@ test('Telegram commands and paused/offline inbox use no AI even with credentials
   assert.equal(actions.includes('sendChatAction'),false);
   assert.equal(calls.mock.callCount(),0);
 });
+
+test('natural requests, link follow-up and typed or tapped answers', async()=>{
+  const {parseFormatAnswer}=await import('../server/automation.ts');
+  const calls:string[]=[];
+  let questions=0;
+  const ctx={hasLink:true,canBroadcast:false,confirm:async()=>false,
+    chooseFormat:async()=>{questions++;return parseFormatAnswer('গানটা দাও');},
+    run:async(tool:string,args:any)=>{calls.push(args.mode || tool);return {ok:true,sent:true};}};
+  for(const msg of ['ভাই এই ভিডিওটা ডাউনলোড করে দাও','vai ei video ta download kore daw','এই ভিডিওটা থেকে অডিওটা দাও','গানটা পাঠাও','https://example.org/v','এটা ডাউনলোড করে দাও','ডাউনলোড করো না','ভিডিও ডাউনলোড হচ্ছে না কেন?','আমাদের বটে মোট কতজন ইউজার আছে বলো তো'])await automate(msg,ctx);
+  assert.deepEqual(calls,['video','video','audio','audio','audio','audio','get_bot_status']);
+  assert.equal(questions,2);
+  assert.equal(parseFormatAnswer('🎬 ভিডিও'),'video');
+  assert.equal(parseFormatAnswer('🎵 অডিও (MP3)'),'audio');
+  assert.equal(parseFormatAnswer('২'),'audio');
+  assert.equal(parseFormatAnswer('থাক লাগবে না'),undefined);
+  let saved:any;
+  await automate('ভিডিওটা ডাউনলোড করে দাও',{...ctx,hasLink:false,rememberFormat:m=>saved=m});
+  assert.equal(saved,'video');
+  await automate('https://example.org/next',{...ctx,pendingFormat:saved});
+  assert.equal(calls.at(-1),'video');
+  assert.equal(questions,2);
+  await automate('https://example.org/next',{...ctx,chooseFormat:async()=>undefined});
+  assert.equal(calls.length,8);
+});
