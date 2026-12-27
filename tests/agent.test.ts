@@ -112,7 +112,7 @@ test('repeated writes stop without a false success message', async t => {
     ...input, executeTool: async () => { sends++; return { ok: false, error: 'private detail' }; }
   });
   assert.equal(sends, 1);
-  assert.match(result.text, /Stopped.*\n.*\n❌ send_bot_message/);
+  assert.match(result.text, /Stopped.*\n.*\n❌ Sending message/);
   assert.doesNotMatch(result.text, /private detail/);
 });
 
@@ -182,12 +182,12 @@ test('Telegram shows the specific tool while awaiting the next model request and
     await Promise.race([send(1), timeout]);
     await Promise.race([evaluating.promise, timeout]);
     await new Promise(resolve=>setImmediate(resolve));
-    assert.ok(messages.at(-1)?.includes('ফল পেয়েছি'.normalize('NFKC')) && messages.at(-1)?.includes('get_bot_status'),messages.join('|'));
+    assert.ok(messages.at(-1)?.includes('ফল পেয়েছি'.normalize('NFKC')) && messages.at(-1)?.includes('how many users can receive your broadcast'),messages.join('|'));
     assert.ok(edits.length && edits.every(id=>id===5));
     assert.ok(!removed.includes(5));
     await send(2);
     assert.equal(calls, 2);
-    assert.ok(messages.some(text => text.includes('get_bot_status') && text.includes('how many users can receive your broadcast')), messages.join('\n'));
+    assert.doesNotMatch(messages.join('\n'), /get_bot_status|Step 1 ·/);
     assert.ok(messages.some(text => text.includes('আগের কাজটি')));
   } finally { gate.resolve(); }
   await Promise.race([done.promise, timeout]);
@@ -392,7 +392,8 @@ test('short activation, provider first, local fallback and recovery without repl
   assert.match(await send('/ai user koto'),/All checks finished/);
   const afterTool=await send('/ai user koto');
   assert.doesNotMatch(afterTool,/মোট ইউজার/);
-  assert.match(afterTool,/get_bot_status/);
+  assert.match(afterTool,/Checking bot status/);
+  assert.doesNotMatch(afterTool,/get_bot_status/);
   assert.equal(calls,5);
 });
 
@@ -423,4 +424,25 @@ test('a second wait-only promise cannot spin indefinitely',async t=>{
   const result=await runMultiProviderAgentTurn({...input,executeTool:async()=>assert.fail()});
   assert.equal(calls,2);
   assert.equal(result.allFailed,true);
+});
+
+test('terminal progress uses natural narration or a purpose-specific safe fallback', async t => {
+  const steps: string[] = [];
+  const actions = [
+    ['unzip -l upload.zip', 'run_terminal_command'],
+    ['cat package.json', 'Inspecting settings -pc'],
+    ['npm ci', 'Installing the libraries for your bot']
+  ];
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    const next = actions[calls++];
+    return next ? reply('run_terminal_command', { command: next[0], progress_text: next[1] }) : reply();
+  });
+  await runMultiProviderAgentTurn({
+    ...input, toolDeclarations: [{ name: 'run_terminal_command' }],
+    onActivity: ev => { if (ev.step) steps.push(ev.progressText || ev.detail || ''); },
+    executeTool: async () => ({ ok: true })
+  });
+  assert.deepEqual(steps, ['Inspecting ZIP file', 'Inspecting project settings', 'Installing the libraries for your bot']);
+  assert.equal(calls, 4);
 });

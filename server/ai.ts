@@ -74,7 +74,28 @@ export function formatAiActivityLabel(phase: AiActivityPhase): string {
   return '🧠 Thinking...';
 }
 
-export function describeAiToolAction(toolName?: string): string {
+// Never interpolate command arguments or paths into public status labels.
+function describeCommand(command: string): string {
+  const cmd = command.toLowerCase();
+  if (/\bgit\s+clone\b/.test(cmd)) return 'Cloning the repository';
+  if (/\bgit\s+pull\b/.test(cmd)) return 'Fetching project updates';
+  if (/\bgit\s+push\b/.test(cmd)) return 'Publishing Git changes';
+  if (/\b(?:npm|yarn|pnpm|pip3?|pkg|apt(?:-get)?)\s+(?:install|ci|i|add)\b/.test(cmd)) return 'Installing dependencies';
+  if (/\b(?:pkg|apt(?:-get)?)\s+(?:update|upgrade)\b/.test(cmd)) return 'Updating packages';
+  if (/\b(?:unzip|zipfile)\s+-[a-z]*[ltv]\b|\bzipinfo\b/.test(cmd)) return 'Inspecting ZIP file';
+  if (/\b(?:unzip|zipfile|tar\s+-?\w*x)\b/.test(cmd)) return 'Extracting project files';
+  if (/\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|\bpytest\b|--test\b/.test(cmd)) return 'Running project tests';
+  if (/\b(?:py_compile|compileall)\b|node\s+(?:--check|-c)\b/.test(cmd)) return 'Checking code syntax';
+  if (/\b(?:npm|pnpm|yarn)\s+(?:run\s+)?build\b/.test(cmd)) return 'Building the project';
+  if (/\b(?:tlog|logs)\b|\.log\b/.test(cmd)) return 'Reviewing project logs';
+  if (/\b(?:ps|pgrep)\b/.test(cmd)) return 'Checking running processes';
+  if (/\b(?:package\.json|tsconfig\.json|pyproject\.toml|requirements\.txt|config\.\w+)\b/.test(cmd)) return 'Inspecting project settings';
+  if (/\b(?:ls|find|tree|pwd|cd)\b/.test(cmd)) return 'Checking the project folder';
+  if (/\b(?:cat|head|tail|grep|rg)\b/.test(cmd)) return 'Inspecting project files';
+  return 'Working on the project';
+}
+
+export function describeAiToolAction(toolName?: string, args: Record<string, unknown> = {}): string {
   switch (String(toolName || '').trim()) {
     case 'ask_inline_question': return 'Preparing answer choices';
     case 'download_media': return 'Downloading media';
@@ -87,7 +108,10 @@ export function describeAiToolAction(toolName?: string): string {
     case 'remove_channel_group': return 'Removing channel or group';
     case 'send_bot_message': return 'Sending message';
     case 'send_workspace_file': return 'Sending file';
-    case 'manage_project_file': return 'Checking project files';
+    case 'manage_project_file':
+      if (args.action === 'write' || args.action === 'patch') return 'Editing project files';
+      if (args.action === 'read') return describeCommand('cat ' + String(args.filePath || ''));
+      return 'Checking project files';
     case 'manage_user_bot': return 'Checking bot status';
     case 'list_polls': return 'Listing polls';
     case 'exit_ai_agent': return 'Closing AI mode';
@@ -118,7 +142,7 @@ export function describeAiToolAction(toolName?: string): string {
       return 'Deleting poll';
     case 'run_terminal_command':
     case 'runTerminalCommand':
-      return 'Running terminal command';
+      return describeCommand(String(args.command || args.cmd || ''));
     case 'trigger_bot_command':
     case 'triggerBotCommand':
       return 'Executing bot command';
@@ -162,7 +186,7 @@ export function describeAiToolAction(toolName?: string): string {
     case 'manage_post_emoji_mapping':
       return 'Updating bot configuration';
     default:
-      return toolName ? `Running ${toolName}` : 'Executing action';
+      return 'Working on your request';
   }
 }
 
@@ -2462,7 +2486,7 @@ function withProgressText(tool: FunctionDeclaration): FunctionDeclaration {
       ...parameters,
       properties: {
         ...parameters.properties,
-        progress_text: { type: Type.STRING, description: 'Short live status in the admin’s language.' }
+        progress_text: { type: Type.STRING, description: 'Describe the current task in the user’s language, without tool names or shell syntax.' }
       },
       required: [...(parameters.required || []), 'progress_text']
     }
@@ -2474,6 +2498,7 @@ function safeProgressText(value: unknown): string | undefined {
   const text = value.trim();
   if (!text || text.length > 160 || /[\p{Cc}\p{Cf}<>@`|$]/u.test(text)) return;
   if (/https?:|www\.|tg:|\d{6}|[A-Za-z0-9_-]{24,}|\b(?:password|secret|bearer|api[_ -]?key|token)\s*[:=]/i.test(text)) return;
+  if (/[_/\\]|(?:^|[\s("'])-{1,2}[a-z]|\b(?:npm|pnpm|pip3?|yarn|git|bash|python3?|node|unzip|cat|grep|ls)\s+\S|running (?:a )?terminal command/i.test(text)) return;
   return text;
 }
 
@@ -2586,7 +2611,7 @@ export async function runMultiProviderAgentTurn(params: {
     params.toolDeclarations.some(t => t.name === 'run_terminal_command')
       ? 'For npm, inspect package.json, the lockfile and project setup scripts first. Follow the declared dependency ranges. Before pinning any other version verify it with npm view. On ETARGET inspect published versions and compatibility before retrying. Never guess a version. With exit 0, npm warn deprecated is a maintenance warning. Do not reinstall or downgrade just to clear warnings. Installation alone does not confirm the bot is running.'
       : '',
-    params.toolDeclarations.length ? 'For every tool call write progress_text yourself. In one short first-person sentence in the admin’s language, say what you are doing right now for their specific request. Use the actual action and verified prior results. Example for a Bengali request: “বটের কোন ফাইলে ডাউনলোডের সমস্যা হচ্ছে তা খুঁজছি।” Do not copy this example. No plans, reasoning, commands, private data, IDs, URLs, credentials, message contents or claims of success. Never put progress_text in the final reply.' : '',
+    params.toolDeclarations.length ? 'For every tool call write progress_text yourself. Describe the purpose of this step in one short natural phrase in the user’s language. For example, “Inspecting project settings” when reading package.json, or “বটটি আগে থেকেই চলছে কি না দেখছি” when checking processes. Adapt each phrase to the actual action and verified results. Never include step numbers, tool identifiers, command flags or paths. No plans, reasoning, commands, private data, IDs, URLs, credentials, message contents or claims of success. Never put progress_text in the final reply.' : '',
     'Use one tool at a time. Wait for its result before deciding the next action. Never repeat a completed action. A stillRunning, timedOut or uncertain result does not confirm completion.',
     'TOOL RESULT TRUTH: Never claim a download, upload, admin change, file edit, bot operation or other action succeeded unless its tool result explicitly confirms success. If a tool returns ok=false, report its exact error, stage and diagnostic in the admin’s language. Do not invent a cause, hide the failure, or claim completion.',
     hasBengaliScript(cleanPrompt)
@@ -2718,7 +2743,7 @@ export async function runMultiProviderAgentTurn(params: {
     repeats = 0;
     params.onActivity?.({
       phase: 'working', step: toolOutcomeLog.length + 1, toolName: name,
-      detail: describeAiToolAction(name),
+      detail: describeAiToolAction(name, args),
       progressText: toolSchemaMap.has(name) ? safeProgressText(progress_text) : undefined
     });
     let result;
@@ -3462,7 +3487,7 @@ export async function runMultiProviderAgentTurn(params: {
           : (bn ? 'টার্মিনাল কমান্ড ব্যর্থ হয়েছে' : 'Terminal command failed');
         return icon + ' ' + cause + (Number.isInteger(result.exitCode) ? ' (exit ' + result.exitCode + ')' : '');
       }
-      return icon + ' ' + tool;
+      return icon + ' ' + describeAiToolAction(tool);
     });
     const reason = stopped
       ? (bn ? 'পুনরাবৃত্তি বা ধাপের সীমায় থেমেছি।' : 'Stopped at the repeat or step limit.')

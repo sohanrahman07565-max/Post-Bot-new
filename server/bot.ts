@@ -10057,26 +10057,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (!cmd) {
         return { ok: false, error: 'Please provide a command to run.' };
       }
-      const lowerCmd = cmd.toLowerCase();
-      let statusLabel = 'Running command...';
-      if (/\bgit\s+clone\b/.test(lowerCmd)) {
-        statusLabel = /github\.com/i.test(cmd) ? 'Cloning GitHub repository' : 'Cloning Git repository';
-      } else if (/\bgit\s+pull\b/.test(lowerCmd)) {
-        statusLabel = 'Pulling Git updates';
-      } else if (/\bgit\s+push\b/.test(lowerCmd)) {
-        statusLabel = 'Pushing Git changes';
-      } else if (/\b(npm|yarn|pnpm|pip|pip3|pkg|apt|apt-get)\s+(install|i|add)\b/.test(lowerCmd)) {
-        statusLabel = 'Installing package...';
-      } else if (/\b(pkg|apt|apt-get)\s+(update|upgrade)\b/.test(lowerCmd)) {
-        statusLabel = 'Updating packages...';
-      } else if (/\b(unzip|tar|zipfile)\b/.test(lowerCmd)) {
-        statusLabel = 'Extracting archive...';
-      } else if (/\btlog\b/.test(lowerCmd)) {
-        statusLabel = 'Reading live logs...';
-      } else if (/\b(cat|head|tail|ls|find|grep)\b/.test(lowerCmd)) {
-        statusLabel = 'Reading files...';
-      }
-      onActivity?.({ phase: 'working', toolName: name, detail: statusLabel });
+      onActivity?.({ phase: 'working', toolName: name, detail: describeAiToolAction(name, args) });
       const res = await runTerminalCommandSafe(
         cmd,
         {
@@ -10110,7 +10091,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       onActivity?.({
         phase: 'working',
         toolName: name,
-        detail: action === 'write' || action === 'patch' ? 'Editing file...' : action === 'read' ? 'Reading file...' : 'Checking files...'
+        detail: describeAiToolAction(name, args)
       });
       const targetUserId = args.targetUserId ? String(args.targetUserId).trim() : String(userId);
       return manageIsolatedProjectFile({
@@ -10601,7 +10582,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     let closed = false;
     let lastTypingAt = 0;
     let narration = '';
-    let step = 0;
     const owner = Symbol();
     let expiry: NodeJS.Timeout | undefined;
     let queue: Promise<void> = Promise.resolve();
@@ -10629,18 +10609,16 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const setPhase = (phase: AiActivityPhase, detail?: string, toolName?: string,
       nextStep?: number, progressText?: string, outcome?: AiActivityEvent['outcome']) => {
       if (closed) return;
-      const resolvedDetail = detail || toolName || 'Analyzing request';
+      const resolvedDetail = detail || (toolName ? describeAiToolAction(toolName) : 'Analyzing request');
       let rawStatusText: string;
       if (phase === 'working') {
         if (nextStep) {
-          step = nextStep;
           narration = progressText && redactSecrets(progressText) === progressText ? progressText : '';
         }
-        const label = toolName && /^[a-zA-Z_]{1,64}$/.test(toolName) ? ' · ' + toolName : '';
         const count = toolName === 'broadcast_message' ? resolvedDetail.match(/\(\d+\/\d+\)/)?.[0] : '';
         const action = narration ? narration + (count ? ' ' + count : '') : resolvedDetail;
-        lastLabel = resolvedDetail + label;
-        lastAction = (step ? 'Step ' + step + ' · ' : '') + action + label;
+        lastLabel = resolvedDetail;
+        lastAction = action;
         rawStatusText = '⚙️ ' + lastAction;
       } else {
         if (phase === 'thinking' && detail !== 'Waiting for provider' && Date.now() - lastTypingAt >= 5000) {
@@ -10752,7 +10730,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     startAgentJob(ctx, userId, caption || job.request || '', session, null, createTelegramAiStatusTracker(ctx, ctx.chat.id), true);
   }
 
-  async function prepareZip(ctx: any, userId: number, session: AgentSession, caption: string) {
+  async function prepareZip(ctx: any, userId: number, session: AgentSession, caption: string, progress: (text: string) => void) {
     if (!isAuthorizedAiAdmin(ctx, userId, 'admins')) {
       await ctx.reply('⛔ ZIP খোলার জন্য Terminal অনুমতি প্রয়োজন।');
       return;
@@ -10775,6 +10753,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       fs.mkdirSync(uploads, { recursive: true });
       fs.writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600 });
       failure = 'ZIP খোলা যায়নি। আর্কাইভের ফাইল ও পাথ পরীক্ষা করুন।';
+      progress('Inspecting and extracting ZIP files');
       const extracted = await extractZipToFolder(tmp, folder, String(userId));
       if (!current()) return;
       if (!extracted.ok || !extracted.folderName) throw new Error();
@@ -10808,8 +10787,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     stopAgentStatus.set(userId, tracker.cleanup);
     void (async () => {
       if (zip) {
-        tracker.setPhase('working', 'Saving & extracting ZIP file');
-        const prepared = await prepareZip(ctx, userId, session, prompt);
+        tracker.setPhase('working', 'Downloading ZIP file');
+        const prepared = await prepareZip(ctx, userId, session, prompt, text => tracker.setPhase('working', text));
         if (!prepared || aiAgentSessions.get(userId) !== session) return;
         if (automationEnabled) {
           await ctx.reply('প্রজেক্ট সংরক্ষণ হয়েছে। লোকাল মোডে কোড লেখা বা প্যাকেজ ইনস্টল হয় না।');
@@ -11189,7 +11168,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         },
         run: async (name, args) => {
           if (turnState.isCancelled()) return {ok:false, error:'বাতিল হয়েছে।'};
-          onActivity?.({phase:'working', toolName:name, step:++localStep, detail:describeAiToolAction(name)});
+          onActivity?.({phase:'working', toolName:name, step:++localStep, detail:describeAiToolAction(name, args)});
           return executeAdminAiTool(ctx, userId, name, args, onActivity, turnState);
         }
       });
