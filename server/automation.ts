@@ -15,6 +15,7 @@ export const automationHelp = [
 ].join('\n');
 
 type Context = {
+  unavailableText?: string;
   run: (tool: string, args: Record<string, unknown>) => Promise<any>;
   confirm: (question: string) => Promise<boolean>;
   hasLink: boolean;
@@ -210,5 +211,5 @@ export async function automate(input: string, ctx: Context): Promise<string> {
     const r = await ctx.run('download_media',{mode,link:1});
     return r.ok && r.sent ? '✅ পাঠানো হয়েছে।' : failure(r);
   }
-  return 'নির্দেশটি বুঝিনি। কমান্ড দেখতে help লিখুন।';
+  return ctx.unavailableText || 'লোকাল অটোমেশনে এই কাজটি নেই। কমান্ড দেখতে help লিখুন।';
 }

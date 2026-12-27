@@ -67,7 +67,7 @@ test('Telegram commands and paused/offline inbox use no AI even with credentials
   await message('/ai user koto');
   assert.ok(replies.some(s=>s.includes('মোট ইউজার')),replies.join(' '));
   await message('/ai do anything');
-  assert.ok(replies.some(s=>s.includes('নির্দেশটি বুঝিনি')));
+  assert.ok(replies.some(s=>s.includes('লোকাল অটোমেশনে এই কাজটি নেই')));
   assert.ok(!replies.some(s=>s.includes('broadcast:')));
   saveAiInboxConfig({enabled:true,fallbackMessage:'configured reply'});
   await send({business_connection:{user:{id:111},is_enabled:true,id:'abc',rights:{can_reply:true}}});

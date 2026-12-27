@@ -1,7 +1,8 @@
+import { maskAdminSecrets } from './adminGemini.ts';
 import type { BroadcastJob } from './broadcast.ts';
 import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
 import {
-  automationEnabled, instaBox, LOCAL_AI_URL, localAiModel, localAiOnline,
+  agentCredentials, geminiAgentEnabled, automationEnabled, instaBox, LOCAL_AI_URL, localAiModel, localAiOnline,
   getDefaultModelForProvider,
   getOrderedActiveAiCredentials,
   getSafeAiProviders,
@@ -600,7 +601,8 @@ const RE_CJK_HANZI_SCRIPT = /[\u4E00-\u9FFF\u3400-\u4DBF]/;
 const RE_JAPANESE_KANA_SCRIPT = /[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF]/;
 const RE_CYRILLIC_SCRIPT = /[\u0400-\u04FF]/;
 const RE_THAI_SCRIPT = /[\u0E00-\u0E7F]/;
-const RE_DEVANAGARI_SCRIPT = /[\u0900-\u097F]/;
+// Bengali also uses the shared danda punctuation (। and ॥).
+const RE_DEVANAGARI_SCRIPT = /\p{Script=Devanagari}/u;
 
 export function hasBengaliScript(text: unknown): boolean {
   return RE_BENGALI_SCRIPT.test(String(text || ''));
@@ -2599,7 +2601,7 @@ export async function runMultiProviderAgentTurn(params: {
     return Array.isArray(prompt) ? [...prompt, { type: 'text', text: extra }] : prompt + extra;
   }
 
-  const { available, hardQuotaCooldownCount, totalConfiguredCount } = getOrderedActiveAiCredentials();
+  const { available, hardQuotaCooldownCount, totalConfiguredCount } = agentCredentials();
   if (available.length === 0) {
     if (totalConfiguredCount > 0 && hardQuotaCooldownCount >= totalConfiguredCount) {
       recordAllQuotaPausedAudit('agent');
@@ -2620,7 +2622,7 @@ export async function runMultiProviderAgentTurn(params: {
     };
   }
 
-  if (localAiModel() && params.audioInput?.data && !params.userPrompt?.trim()) {
+  if (!geminiAgentEnabled && localAiModel() && params.audioInput?.data && !params.userPrompt?.trim()) {
     return {text:'লোকাল AI মোডে ভয়েস সাপোর্ট নেই। লিখে পাঠান।', exited:false,
       providerUsed:null, allFailed:true, allQuotaExhausted:false};
   }
@@ -2639,6 +2641,7 @@ export async function runMultiProviderAgentTurn(params: {
       : '');
   const agentSystemInstruction = [
     params.systemInstruction,
+    'Understand colloquial Bangladeshi Bengali, Banglish and mixed English. Interpret spelling variants and use the recent conversation. “ওইটা” refers to a clear recent target only. Distinguish বটটা অফ করো (stop my managed bot), বটটা অফ কেন (diagnose only), বন্ধ করো না (do not stop) and বটটা চলছে কি (check status). Never infer permission to change state from a question or negation. If ambiguous ask one specific short question.',
     'Never end with a plan or a request to wait. Execute authorized tasks with tools in this turn. Describe real work only in progress_text and give the verified result or blocker in your final answer.',
     params.toolDeclarations.some(t => t.name === 'run_terminal_command')
       ? 'For npm, inspect package.json, the lockfile and project setup scripts first. Follow the declared dependency ranges. Before pinning any other version verify it with npm view. On ETARGET inspect published versions and compatibility before retrying. Never guess a version. With exit 0, npm warn deprecated is a maintenance warning. Do not reinstall or downgrade just to clear warnings. Installation alone does not confirm the bot is running.'
@@ -2687,6 +2690,7 @@ export async function runMultiProviderAgentTurn(params: {
   const openAiKeyForWhisper = available.find((c) => c.provider === 'openai')?.apiKey || null;
   const groqKeyForWhisper = available.find((c) => c.provider === 'groq')?.apiKey || null;
   let hardQuotaHitCount = 0;
+  let geminiFailure = 'Gemini থেকে উত্তর আসেনি। একটু পরে আবার চেষ্টা করুন।';
   const retryable = new Set<string>();
   let backoffMs = 1500;
 
@@ -3021,11 +3025,12 @@ export async function runMultiProviderAgentTurn(params: {
       if (cred.provider === 'gemini') {
         const ai = getGeminiClientForKey(cred.apiKey);
         const modelName = cred.model || getDefaultModelForProvider('gemini', 'agent');
-        const currentParts = buildGeminiParts(resumePrompt(effectiveText), params.audioInput);
+        const safeText = (text:string) => geminiAgentEnabled ? maskAdminSecrets(text) : text;
+        const currentParts = buildGeminiParts(safeText(resumePrompt(effectiveText)), params.audioInput);
         const contents: any[] = [
           ...safeAgentHistory.map((turn) => ({
             role: turn.role,
-            parts: [{ text: turn.text }]
+            parts: [{ text: safeText(turn.text) }]
           })),
           { role: 'user', parts: currentParts }
         ];
@@ -3039,8 +3044,8 @@ export async function runMultiProviderAgentTurn(params: {
               model: mName,
               contents,
               config: {
-                httpOptions: { timeout: 45000 },
-                systemInstruction: agentSystemInstruction,
+                httpOptions: { timeout: 45000, ...(geminiAgentEnabled ? {retryOptions:{attempts:1}} : {}) },
+                systemInstruction: safeText(agentSystemInstruction),
                 thinkingConfig: mName.includes('2.5')
                   ? { thinkingBudget: 512 }
                   : { thinkingLevel: ThinkingLevel.LOW },
@@ -3049,7 +3054,7 @@ export async function runMultiProviderAgentTurn(params: {
             });
 
           const stream = await makeGeminiStream(activeGeminiModel).catch(async (gErr: any) => {
-            if (step === 0) {
+            if (!geminiAgentEnabled && step === 0) {
               const gCls = classifyAiApiError(gErr, gErr?.status);
               if (gCls.isModelUnsupported || gCls.isRateLimit) {
                 const altModel =
@@ -3129,7 +3134,8 @@ export async function runMultiProviderAgentTurn(params: {
                 functionResponse: {
                   id: fc.id,
                   name: fc.name,
-                  response: { result: resultObj }
+                  response: { result: geminiAgentEnabled ? JSON.parse(JSON.stringify(resultObj,
+                    (_key,value) => typeof value === 'string' ? safeText(value) : value)) : resultObj }
                 }
               });
             }
@@ -3480,6 +3486,11 @@ export async function runMultiProviderAgentTurn(params: {
     } catch (err: any) {
       if (stopped || params.isCancelled?.()) break;
       const cls = classifyAiApiError(err, err?.status);
+      if (geminiAgentEnabled) {
+        if (cls.isRateLimit || cls.isHardQuota || err?.status === 429) geminiFailure = 'Gemini ব্যবহারের সীমায় পৌঁছেছেন। পরে আবার চেষ্টা করুন।';
+        else if (cls.isAuth) geminiFailure = 'Gemini API key যাচাই হয়নি। VPS থেকে আবার সেটআপ করুন।';
+        break;
+      }
       if (!localAiModel() && (cls.isTransient || cls.isRateLimit)) {
         retryable.add(cred.id);
         if (cls.isRateLimit) backoffMs = Math.min(5000, Math.max(backoffMs, cls.cooldownMs));
@@ -3544,6 +3555,7 @@ export async function runMultiProviderAgentTurn(params: {
     };
   }
 
+  if (geminiAgentEnabled) return {text:geminiFailure,exited:false,providerUsed:null,allFailed:true,allQuotaExhausted:false};
   if (localAiModel()) return {
     text:'লোকাল AI উত্তর দিতে পারেনি। VPS-এ docker logs --tail 20 dark-local-ai দেখুন।',
     exited:false, providerUsed:null, allFailed:true, allQuotaExhausted:false

@@ -1,3 +1,4 @@
+import { readAdminGemini } from './adminGemini.ts';
 import { boxModel, loadBox } from './instabox.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1223,6 +1224,14 @@ export interface ResolvedAiCredential {
 }
 
 export const automationEnabled = process.env.BOT_AUTOMATION === '1';
+const adminGemini = automationEnabled ? null : readAdminGemini();
+export const geminiAgentEnabled = Boolean(adminGemini);
+export function agentCredentials(): ReturnType<typeof getOrderedActiveAiCredentials> {
+  if (!adminGemini) return getOrderedActiveAiCredentials();
+  return {available:[{id:'agent:gemini',provider:'gemini',label:adminGemini.model,
+    model:adminGemini.model,apiKey:adminGemini.apiKey,source:'env'}],
+    inCooldownCount:0,hardQuotaCooldownCount:0,totalConfiguredCount:1};
+}
 export const instaBox = loadBox();
 export const LOCAL_AI_URL = 'http://127.0.0.1:11434/v1';
 export function localAiModel() {
@@ -1559,6 +1568,7 @@ export function markAiProviderExecutionResult(
     errorSummary?: string;
   }
 ): void {
+  if (credId === 'agent:gemini') return;
   if (credId === 'local:ollama') {
     localOnline = result.ok;
     return;
