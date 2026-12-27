@@ -9,7 +9,7 @@ try {
 }
 if (!process.argv.includes('--setup-only')) {
   await import('dotenv/config');
-  // Lightweight default. Set BOT_AUTOMATION=0 in .env to re-enable the model agent.
-  process.env.BOT_AUTOMATION ??= '1';
+  // Prefer providers on each turn. BOT_AUTOMATION=1 explicitly forces offline automation.
+  process.env.BOT_AUTOMATION ??= 'auto';
   await import('./server/app.ts');
 }

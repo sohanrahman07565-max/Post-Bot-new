@@ -1,4 +1,4 @@
-import { automate, automationHelp, parseFormatAnswer, type MediaChoice } from './automation.ts';
+import { automate, parseFormatAnswer, type MediaChoice } from './automation.ts';
 import { safePath } from './sandbox.ts';
 import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
 import { createDownloader, downloaderHelp } from './downloader.js';
@@ -6676,8 +6676,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return sendPanelMessage(ctx, userId, lines.join('\n'), { reply_markup: kb }, { forceNew });
   }
 
-  const AI_MODE_STARTED_TEXT = automationEnabled ? automationHelp : '🤖 AI Mode চালু';
-  const AI_MODE_CLOSED_TEXT = automationEnabled ? 'লোকাল অটোমেশন বন্ধ হয়েছে।' : '❌ AI Mode বন্ধ করা হয়েছে।';
+  const AI_MODE_STARTED_TEXT = 'AI mode on';
+  const AI_MODE_CLOSED_TEXT = 'AI mode off';
 
   function isAuthorizedAiAdmin(
     ctx: any,
@@ -11111,7 +11111,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       allowMultipleZips,
       isCancelled: () => questionCancelled || aiAgentSessions.get(userId) !== session
     };
-    if (automationEnabled) {
+    const runFallback = async () => {
+      if (ctx.message?.document) return {text:'ZIP সংরক্ষণ হয়েছে। AI এখন উত্তর দিতে পারছে না।', exited:false};
+      if (audioInput && !cleanPrompt) return {text:'AI এখন ভয়েস বুঝতে পারছে না। লিখে পাঠান।', exited:false};
       const pending = session.media;
       delete session.media;
       const text = await automate(cleanPrompt, {
@@ -11140,7 +11142,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
       });
       return {text:redactSecrets(text).slice(0,3800), exited:false};
-    }
+    };
+    if (automationEnabled || !getOrderedActiveAiCredentials().available.length) return runFallback();
+    // Once any tool has started, even a lost result must never replay its action.
+    let toolStarted = false;
     const agentRes = await runMultiProviderAgentTurn({
       systemInstruction,
       history: session.history.slice(-6),
@@ -11155,6 +11160,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       toolDeclarations: aiAgentToolDeclarations,
       isCancelled: turnState.isCancelled,
       executeTool: async (name, args) => {
+        toolStarted = true;
         if (name !== 'ask_inline_question') return executeAdminAiTool(ctx, userId, name, args, onActivity, turnState);
         const result = await askInlineQuestion(ctx, userId, args, session, onActivity);
         if ('cancelled' in result) questionCancelled = true;
@@ -11162,8 +11168,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         return result;
       },
       onActivity
+    }).catch((err) => {
+      if (toolStarted) throw err;
+      return null;
     });
 
+    if (!agentRes) {
+      if (turnState.isCancelled()) return {text:'', exited:false, deferred:null};
+      return runFallback();
+    }
     if (questionCancelled) {
       const upload = zipQueues.get(userId)?.[0];
       if (upload && upload.session === session && upload.ctx.chat.id === ctx.chat.id && !ctx.message?.document) {
@@ -11197,6 +11210,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       };
     }
 
+    if (!toolStarted && !turnState.isCancelled() && (agentRes.allFailed || !agentRes.text?.trim())) {
+      return runFallback();
+    }
+    delete session.media;
     let finalReply = redactSecrets(agentRes.text || '');
     if (!finalReply) {
       finalReply = '⚠️ AI Mode থেকে কোনো উত্তর পাওয়া যায়নি। আবার চেষ্টা করুন অথবা "বন্ধ করো" লিখে বের হন।';
@@ -11476,7 +11493,6 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         const activeCfg = readAiInboxConfig();
         if (inboxBlocked(businessConnectionId)) return;
 
-        if (automationEnabled && Date.now() - (lastAutoReply.get(convKey) || 0) < 180_000) return;
         const owner = Symbol();
         const canGenerate = getOrderedActiveAiCredentials().available.length > 0 &&
           (!localAiModel() || Boolean(rawText));
@@ -11532,6 +11548,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
           if (inboxBlocked(businessConnectionId)) return;
           const usedFallback = generated.silentSkip || !String(generated.text || '').trim();
+          // Throttle only canned replies. A recovered provider can answer immediately.
+          if (usedFallback && Date.now() - (lastAutoReply.get(convKey) || 0) < 180_000) return;
           if (usedFallback && !automationEnabled) {
             try {
               const creds = getOrderedActiveAiCredentials();
@@ -11596,13 +11614,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
             business_connection_id: businessConnectionId
           });
         }
-        if (automationEnabled) {
+        if (usedFallback) {
           lastAutoReply.delete(convKey);
           lastAutoReply.set(convKey, Date.now());
           if (lastAutoReply.size > 2000) lastAutoReply.delete(lastAutoReply.keys().next().value!);
-          logActivityEvent({actorRole:'system', actionType:'local_inbox_replied',
-            targetType:'business_chat', targetId:String(chatId), details:'Sent configured automatic reply'});
-          return;
+          if (automationEnabled) {
+            logActivityEvent({actorRole:'system', actionType:'local_inbox_replied',
+              targetType:'business_chat', targetId:String(chatId), details:'Sent configured automatic reply'});
+            return;
+          }
         }
         console.info('[AI INBOX] Sent', usedFallback ? 'fallback' : 'AI reply');
 

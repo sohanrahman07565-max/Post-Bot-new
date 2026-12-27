@@ -1,7 +1,7 @@
 import type { BroadcastReport } from './broadcast.ts';
 
 export const automationHelp = [
-  '⚙️ লোকাল অটোমেশন চালু',
+  '⚙️ লোকাল কমান্ড',
   'নিজের ভাষায় বলতে পারেন। যেমন',
   '• স্ট্যাটাস  /  user koto',
   '• user 123456  /  user @username',
@@ -74,7 +74,8 @@ export async function automate(input: string, ctx: Context): Promise<string> {
     /(?:ইউজার|ইউজারের|মেম্বার|users?|members?)/.test(query) &&
       /কত|কয়জন|কয়জন|সংখ্যা|koto|koyjon|how many|count/.test(query) ||
     /(?:বটের|bot|বট) (?:অবস্থা|স্ট্যাটাস|status|stats|কেমন চলছে|kemon cholche)/.test(query));
-  if (/^(?:help|হেল্প|সাহায্য|hi|hello|হ্যালো|হাই|সালাম|আসসালামু আলাইকুম)$/.test(text)) return automationHelp;
+  if (/^(?:help|হেল্প|সাহায্য)$/.test(text)) return automationHelp;
+  if (/^(?:hi|hello|হ্যালো|হাই|সালাম|আসসালামু আলাইকুম)$/.test(text)) return 'হ্যালো! কী করতে চান?';
   if (stats || /^(?:(?:bot|বট|check) )?(?:status|স্ট্যাটাস|stats|অবস্থা|বটের অবস্থা|users?|ইউজার|ইউজার সংখ্যা|কতজন ইউজার|কত ইউজার|koto user|user count|uptime|active users?)$/.test(text) ||
       /^(?:মোট |সক্রিয় |একটিভ |total |active |mot )?(?:ইউজার|ব্যবহারকারী|users?) (?:কত|কতজন|কয়জন|কয়জন|koto|koyjon)(?: আছে| ase| ache)?$/.test(text)) {
     const r = await ctx.run('get_bot_status',{});
@@ -155,5 +156,5 @@ export async function automate(input: string, ctx: Context): Promise<string> {
     const r = await ctx.run('download_media',{mode,link:1});
     return r.ok && r.sent ? '✅ পাঠানো হয়েছে।' : failure(r);
   }
-  return 'নির্দেশটি বুঝিনি।\n'+automationHelp;
+  return 'নির্দেশটি বুঝিনি। কমান্ড দেখতে help লিখুন।';
 }

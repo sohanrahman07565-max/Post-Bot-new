@@ -62,10 +62,13 @@ test('Telegram commands and paused/offline inbox use no AI even with credentials
   };
   const message=(text:string)=>send({message:{message_id:id+1,date:123,chat:{id:111,type:'private'},
     from:{id:111,first_name:'Admin'},text,entities:[{type:'bot_command',offset:0,length:3}]}});
+  await message('/ai');
+  assert.equal(replies.at(-1),'AI mode on');
   await message('/ai user koto');
   assert.ok(replies.some(s=>s.includes('মোট ইউজার')),replies.join(' '));
   await message('/ai do anything');
   assert.ok(replies.some(s=>s.includes('নির্দেশটি বুঝিনি')));
+  assert.ok(!replies.some(s=>s.includes('broadcast:')));
   saveAiInboxConfig({enabled:true,fallbackMessage:'configured reply'});
   await send({business_connection:{user:{id:111},is_enabled:true,id:'abc',rights:{can_reply:true}}});
   const incoming=()=>send({business_message:{chat:{id:222,type:'private'},from:{id:222},message_id:id+1,business_connection_id:'abc',text:'hi'}});

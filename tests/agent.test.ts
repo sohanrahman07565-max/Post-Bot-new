@@ -348,3 +348,40 @@ test('failed command keeps its error tail and retries after a fix',async t=>{
   assert.match(first.stderr,/missing module$/);
   assert.equal(runs,2);
 });
+
+test('short activation, provider first, local fallback and recovery without replay',async t=>{
+  const { Telegraf, Telegram } = await import('telegraf');
+  const { configureBotHandlers } = await import('../server/bot.ts');
+  const bot=new Telegraf<any>('fake');
+  bot.botInfo={id:42,username:'testbot',first_name:'test',is_bot:true} as any;
+  configureBotHandlers(bot);
+  const messages:string[]=[];
+  let calls=0, id=0;
+  t.mock.method(Telegram.prototype,'callApi',async(method:string,p:any)=>{
+    if (method==='sendMessage') messages.push(p.text.normalize('NFKC'));
+    return {message_id:123};
+  });
+  t.mock.method(globalThis,'fetch',async()=>{
+    calls++;
+    if(calls===2 || calls===5) return Response.json({error:{message:'Bad request'}},{status:400});
+    if(calls===4) return reply('get_bot_status');
+    return reply();
+  });
+  const send=async(text:string)=>{
+    const offset=messages.length;
+    await bot.handleUpdate({update_id:++id,message:{message_id:id,date:123,chat:{id:111,type:'private',first_name:'Admin'},
+      from:{id:111,is_bot:false,first_name:'Admin'},text,entities:[{offset:0,length:3,type:'bot_command'}]}});
+    for(let i=0;i<100 && messages.length===offset;i++) await new Promise(r=>setTimeout(r,10));
+    await new Promise(r=>setImmediate(r));
+    return messages.slice(offset).join('\n');
+  };
+  assert.equal(await send('/ai'),'AI mode on');
+  assert.equal(calls,0);
+  assert.match(await send('/ai user koto'),/All checks finished/);
+  assert.match(await send('/ai user koto'),/মোট ইউজার/);
+  assert.match(await send('/ai user koto'),/All checks finished/);
+  const afterTool=await send('/ai user koto');
+  assert.doesNotMatch(afterTool,/মোট ইউজার/);
+  assert.match(afterTool,/get_bot_status/);
+  assert.equal(calls,5);
+});
