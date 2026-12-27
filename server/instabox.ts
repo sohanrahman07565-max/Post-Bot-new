@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 // Keep the private link out of the worktree, child process environment and provider list.
 const project = createHash('sha256').update(process.cwd()).digest('hex').slice(0, 16);
@@ -30,29 +30,155 @@ export function parsePrivateLink(link: string) {
   return { endpoint: url.origin + '/v1/chat/completions', token };
 }
 
-export function loadBox() {
+type Machine = {id:string; name:string; state:string};
+type Control = {id:string; key:string};
+type Box = ReturnType<typeof parsePrivateLink> & { control?: Control };
+type WakeState = 'ready' | 'auth' | 'offline' | 'api-auth' | 'limited' | 'machine';
+const pause = (ms:number) => new Promise<void>(resolve => setTimeout(resolve,ms));
+
+class ApiError extends Error {
+  status: number;
+  constructor(status:number) {
+    super('InstaBox HTTP ' + status);
+    this.status = status;
+  }
+}
+
+// Never forward the workspace credential to the model, a redirect or a user-supplied URL.
+async function machineApi(key:string, suffix:string, body?:object) {
+  const response = await fetch('https://api.instabox.sh/v1/machines' + suffix, {
+    method:body ? 'POST' : 'GET', redirect:'error', signal:AbortSignal.timeout(15000),
+    headers:{'X-API-Key':key,...(body ? {
+      'Content-Type':'application/json','Idempotency-Key':randomUUID()
+    } : {})},
+    body:body ? JSON.stringify(body) : undefined
+  });
+  if (!response.ok) throw new ApiError(response.status);
+  return response.status === 204 ? {} : response.json();
+}
+
+function validateControl(control:Control) {
+  if (!/^m_[a-z0-9_-]+$/i.test(control?.id || '') || !/^ibk_[^\s]+$/.test(control?.key || '')) {
+    throw Error('Invalid machine ID or API key');
+  }
+}
+
+async function ensureRunning(control:Control) {
+  validateControl(control);
+  const {id,key} = control;
+  const deadline = Date.now()+90000;
+  let requested = false;
+  while (Date.now() < deadline) {
+    const machine:Machine = await machineApi(key,'/'+id);
+    if (machine.state === 'running') return;
+    if (['suspended','paused','stopped'].includes(machine.state)) {
+      if (!requested) {
+        requested = true;
+        // /start resumes a suspended VM and boots a stopped one.
+        try { await machineApi(key,'/'+id+'/start',{}); }
+        catch (err) {
+          if (!(err instanceof ApiError && err.status === 409)) throw err;
+        }
+      }
+    } else if (!['starting','resuming','suspending','stopping','creating'].includes(machine.state)) {
+      throw Error('Machine unavailable');
+    }
+    await pause(2000);
+  }
+  throw Error('Machine not ready');
+}
+
+function failure(err:unknown):WakeState {
+  if (err instanceof ApiError) {
+    if ([401,403].includes(err.status)) return 'api-auth';
+    if ([429,503].includes(err.status)) return 'limited';
+  }
+  return 'machine';
+}
+
+export function loadBox(): Box | null {
   try {
-    return parsePrivateLink(fs.readFileSync(linkFile, 'utf8'));
+    const saved = fs.readFileSync(linkFile, 'utf8').trim();
+    if (!saved.startsWith('{')) return parsePrivateLink(saved);
+    const {link,control} = JSON.parse(saved);
+    validateControl(control);
+    return {...parsePrivateLink(link),control};
   } catch (err: any) {
     if (err.code === 'ENOENT') return null;
-    console.error('Cannot read private InstaBox link. Reconnect using connect-instabox.sh.');
-    // Never route a broken private configuration to hosted providers.
+    console.error('Cannot read InstaBox settings. Reconnect using connect-instabox.sh.');
     return { endpoint: '', token: '' };
   }
 }
 
-// The private port wakes an idle VM. A single token loads the model without
-// sending user data, invoking tools or needing a workspace management key.
-type Box = ReturnType<typeof parsePrivateLink>;
-type WakeState = 'ready' | 'auth' | 'offline';
-let waking: Promise<WakeState> | undefined;
-export function wakeInstaBox(box: Box): Promise<WakeState> {
-  if (!box.token || !box.endpoint) return Promise.resolve('auth');
-  if (!waking) {
-    waking = checkModel(box).finally(() => { waking = undefined; });
+export async function configureMachine(raw:string, target:string) {
+  const key = raw.trim();
+  if (!/^ibk_[^\s]+$/.test(key)) throw Error('Use the ibk_ API key from InstaBox API Keys.');
+  let stage = 'Finding machine';
+  try {
+    const list = /^m_[a-z0-9_-]+$/i.test(target)
+      ? [await machineApi(key,'/'+target)] : await machineApi(key,'');
+    const machines:Machine[] = Array.isArray(list) ? list : list.machines ?? list.items ?? list.sandboxes ?? list.data?.machines ?? list.data;
+    if (!Array.isArray(machines)) throw Error();
+    const matches = machines.filter(m => m.state !== 'deleted' && (!target || m.name === target || m.id === target));
+    if (matches.length !== 1) {
+      stage = 'Specify exactly one machine using bash connect-instabox.sh --api MACHINE_NAME';
+      throw Error();
+    }
+    const control = {key,id:matches[0].id};
+    stage = 'Starting or resuming machine';
+    console.log(stage);
+    await ensureRunning(control);
+    stage = 'Connecting private port 11435';
+    console.log(stage);
+    fs.mkdirSync(path.dirname(linkFile),{recursive:true,mode:0o700});
+    const port = await machineApi(key,'/'+control.id+'/ports',{port:11435,access:'private',rotateToken:true});
+    if (port.access !== 'private' || port.machineId !== control.id || port.port !== 11435) throw Error();
+    const box = parsePrivateLink(port.tokenUrl);
+    // Rotation invalidates the old token. Keep the new one even during a cold boot.
+    stage = 'Saving private connection';
+    const tmp = linkFile+'.'+randomUUID();
+    fs.writeFileSync(tmp,JSON.stringify({control,link:port.tokenUrl}),{mode:0o600,flag:'wx'});
+    fs.renameSync(tmp,linkFile);
+    console.log('API configured. Checking Qwen3...');
+    const result = await waitForModel(box);
+    if (result !== 'ready') {
+      console.error('API saved but the model is not ready. Check dark-box-ollama and dark-box-chat on InstaBox.');
+      process.exitCode=1;
+      return;
+    }
+    console.log('InstaBox connected. Restart the bot.');
+  } catch (err) {
+    const hint = failure(err);
+    const message = hint === 'api-auth' ? ' Check API key and machines:write permission.'
+      : hint === 'limited' ? ' Check plan limits and machine capacity.' : '';
+    throw Error(stage + ' failed.' + (err instanceof ApiError ? ' HTTP '+err.status : '') + message);
   }
-  return waking;
 }
+
+async function waitForModel(box:Box):Promise<WakeState> {
+  const deadline = Date.now()+30000;
+  for (;;) {
+    const state = await checkModel(box);
+    if (state !== 'offline' || Date.now() >= deadline) return state;
+    await pause(3000);
+  }
+}
+
+const pending = new WeakMap<Box,Promise<WakeState>>();
+export function wakeInstaBox(box:Box):Promise<WakeState> {
+  if (!box.token || !box.endpoint) return Promise.resolve('auth');
+  const previous = pending.get(box);
+  if (previous) return previous;
+  const job = (async () => {
+    if (!box.control) return checkModel(box);
+    await ensureRunning(box.control);
+    return waitForModel(box);
+  })().catch(failure).finally(()=>pending.delete(box));
+  pending.set(box,job);
+  return job;
+}
+
+export function pendingWake(box:Box) { return pending.get(box); }
 
 async function checkModel(box: Box): Promise<WakeState> {
   try {

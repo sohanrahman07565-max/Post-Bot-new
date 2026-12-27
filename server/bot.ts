@@ -1,4 +1,4 @@
-import { wakeInstaBox } from './instabox.ts';
+import { pendingWake, wakeInstaBox } from './instabox.ts';
 import { automate, parseFormatAnswer, type MediaChoice } from './automation.ts';
 import { safePath } from './sandbox.ts';
 import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
@@ -10779,7 +10779,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   function startAgentJob(ctx: any, userId: number, prompt: string,
     session: Parameters<typeof runAdminAiAgentTurn>[3],
     audio: Parameters<typeof runAdminAiAgentTurn>[4],
-    tracker: ReturnType<typeof createTelegramAiStatusTracker>, zip = false) {
+    tracker: ReturnType<typeof createTelegramAiStatusTracker>, zip = false, activate = false) {
     if (activeTurns.has(userId)) {
       tracker.cleanup();
       return ctx.reply(busyReply);
@@ -10797,7 +10797,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
         prompt = prepared;
       }
-      const result = await runAdminAiAgentTurn(ctx, userId, prompt, session, audio, tracker.onActivity);
+      let unavailable = false;
+      if (!automationEnabled && instaBox?.control && isAuthorizedAiAdmin(ctx, userId)) {
+        const waking = activate ? wakeInstaBox(instaBox) : pendingWake(instaBox);
+        if (waking) {
+          tracker.setPhase('working', 'InstaBox মেশিন আর AI মডেল যাচাই করছি…');
+          const state = await waking;
+          if (aiAgentSessions.get(userId) !== session) return;
+          unavailable = state !== 'ready';
+          if (unavailable) await ctx.reply(boxProblem(state));
+        }
+      }
+      const result = await runAdminAiAgentTurn(ctx, userId, prompt, session, audio, tracker.onActivity, unavailable);
       if (result.deferred !== undefined) {
         if (!result.deferred) return;
         const summary = await result.deferred;
@@ -10845,7 +10856,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     userPrompt: string,
     session: AgentSession,
     audioInput: { mimeType: string; data: string } | null = null,
-    onActivity?: (event: AiActivityEvent) => void
+    onActivity?: (event: AiActivityEvent) => void,
+    unavailable = false
   ): Promise<{ text: string; exited: boolean; deferred?: Promise<string> | null }> {
     if (!isAuthorizedAiAdmin(ctx, userId)) {
       aiAgentSessions.delete(Number(userId));
@@ -11175,7 +11187,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       });
       return {text:redactSecrets(text).slice(0,3800), exited:false};
     };
-    if (automationEnabled || !getOrderedActiveAiCredentials().available.length) return runFallback();
+    if (unavailable || automationEnabled || !getOrderedActiveAiCredentials().available.length) return runFallback();
     // Once any tool has started, even a lost result must never replay its action.
     let toolStarted = false;
     const agentRes = await runMultiProviderAgentTurn({
@@ -12670,6 +12682,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
   });
 
 
+  function boxProblem(state: string) {
+    if (state === 'api-auth') return 'InstaBox API key বা মেশিনের অনুমতি যাচাই করুন।';
+    if (state === 'limited') return 'InstaBox এখন মেশিন চালু করতে পারছে না। কিছুক্ষণ পরে /ai দিন।';
+    if (state === 'machine') return 'InstaBox মেশিন চালু হয়েছে কি না নিশ্চিত করা যায়নি।';
+    if (state === 'auth') return 'InstaBox-এর প্রাইভেট পোর্ট যাচাই হয়নি। VPS থেকে আবার সংযোগ দিন।';
+    return 'InstaBox মডেলের উত্তর পাওয়া যায়নি। আপাতত লোকাল অটোমেশন ব্যবহার করতে পারবেন।';
+  }
+
   async function activateAiMode(ctx: any, chatId: number) {
     if (automationEnabled || !instaBox) {
       return sendApSetupMessage(ctx, chatId, AI_MODE_STARTED_TEXT, buildMainKeyboard());
@@ -12677,14 +12697,22 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const uid = Number(ctx.from.id);
     const session = aiAgentSessions.get(uid);
     const wake = wakeInstaBox(instaBox);
+    if (instaBox.control) {
+      const sent = await ctx.telegram.sendMessage(chatId,'InstaBox মেশিন আর AI মডেল যাচাই করছি…');
+      void wake.then(async state => {
+        if (aiAgentSessions.get(uid) !== session) {
+          deleteMsgBackground(ctx, chatId, sent.message_id);
+          return;
+        }
+        const text = state === 'ready' ? AI_MODE_STARTED_TEXT : boxProblem(state);
+        await ctx.telegram.editMessageText(chatId,sent.message_id,undefined,text);
+      }).catch(()=>{});
+      return sent;
+    }
     const sent = await sendApSetupMessage(ctx, chatId, AI_MODE_STARTED_TEXT, buildMainKeyboard());
-    // Don't block Telegram polling while the VM resumes. A prompt already
-    // includes its own authenticated model request and needs no extra probe.
     void wake.then(async state => {
       if (state === 'ready' || aiAgentSessions.get(uid) !== session || activeTurns.has(uid)) return;
-      await ctx.telegram.sendMessage(chatId, state === 'auth'
-        ? 'InstaBox লিংক যাচাই হয়নি। VPS-এ নতুন প্রাইভেট লিংক দিয়ে আবার সংযোগ দিন।'
-        : 'InstaBox থেকে উত্তর আসেনি। নিজে Pause বা Stop করে থাকলে Resume বা Start করুন। আপাতত লোকাল অটোমেশন ব্যবহার করতে পারবেন।');
+      await ctx.telegram.sendMessage(chatId,boxProblem(state));
     }).catch(() => {});
     return sent;
   }
@@ -12742,7 +12770,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return sent;
     }
 
-    return startAgentJob(ctx, userId, rawArgs, session, null, createTelegramAiStatusTracker(ctx, chatId));
+    return startAgentJob(ctx, userId, rawArgs, session, null, createTelegramAiStatusTracker(ctx, chatId), false, true);
   });
 
   bot.command(['exit', 'stop'], async (ctx: any) => {

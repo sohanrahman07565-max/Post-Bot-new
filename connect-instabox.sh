@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-if [[ "$@" == "--disconnect" ]]; then
+if [[ "${1:-}" == "--disconnect" ]]; then
   node --input-type=module -e "import {linkFile} from './server/instabox.ts'; import fs from 'node:fs'; fs.rmSync(linkFile,{force:true})"
   echo 'Previous AI settings will apply after restarting the bot.'
   exit
@@ -25,6 +25,17 @@ read_hidden() {
   done
   echo
 }
+if [[ "${1:-}" == "--api" ]]; then
+  echo 'This may start the selected machine and replaces its private port 11435 token.'
+  read_hidden 'Paste InstaBox API key (ibk_, hidden): '
+  printf '%s' "$REPLY" | node --input-type=module -e '
+    import {configureMachine} from "./server/instabox.ts";
+    import fs from "node:fs";
+    try { await configureMachine(fs.readFileSync(0,"utf8"),process.argv[1] || ""); }
+    catch (err) { console.error(err.message); process.exitCode=1; }
+  ' -- "${2:-}"
+  exit
+fi
 read_hidden 'Paste full private link or BOX code once (hidden): '
 link="$REPLY"
 # A mobile terminal can wrap at ?_ or copy just the clickable origin.

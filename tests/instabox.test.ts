@@ -108,3 +108,53 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   assert.equal(JSON.parse(requests[0].init.body).max_tokens,1);
   assert.equal(sent.at(-1),'AI mode on');
 });
+
+test('machine API selects one VM, resumes it, provisions private access and starts only on demand',async t=>{
+  const {configureMachine,loadBox,wakeInstaBox} = await import('../server/instabox.ts');
+  const base = 'https://api.instabox.sh/v1/machines';
+  const vm = {id:'m_example',name:'demo',state:'suspended'};
+  const calls:any[]=[];
+  t.mock.method(globalThis,'fetch',async(url:string,init:any)=>{
+    calls.push({url,init});
+    if(url===base) return Response.json({machines:[vm]});
+    if(url===base+'/m_example') return Response.json(vm);
+    if(url===base+'/m_example/start'){
+      vm.state='running';
+      return Response.json({state:'queued'},{status:202});
+    }
+    if(url===base+'/m_example/ports') return Response.json({machineId:vm.id,port:11435,access:'private',tokenUrl:host+'/?_token=ibp_demo'});
+    if(url===host+'/v1/chat/completions') return Response.json({choices:[{message:{role:'assistant'}}]});
+    throw Error('Unexpected URL');
+  });
+  await assert.rejects(configureMachine('ibk_test','wrong'));
+  assert.equal(calls.length,1);
+  await configureMachine('ibk_test','demo');
+  const box = loadBox()!;
+  assert.equal(box.control?.id,vm.id);
+  assert.equal(fs.statSync(linkFile).mode & 0o777,0o600);
+  assert.equal(await wakeInstaBox(box),'ready');
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,1);
+  vm.state='stopped';
+  assert.deepEqual(await Promise.all([wakeInstaBox(box),wakeInstaBox(box)]),['ready','ready']);
+  assert.equal(calls.filter(c=>c.url.endsWith('/start')).length,2);
+  const ports = calls.filter(c=>c.url.endsWith('/ports'));
+  assert.equal(ports.length,1);
+  assert.deepEqual(JSON.parse(ports[0].init.body),{port:11435,access:'private',rotateToken:true});
+  for(const {url,init} of calls){
+    assert.equal(init.redirect,'error');
+    if(url.startsWith(base)){
+      assert.equal(init.headers['X-API-Key'],'ibk_test');
+      if(init.method==='POST') assert.ok(init.headers['Idempotency-Key']);
+    } else {
+      assert.equal(init.headers.Authorization,'Bearer ibp_demo');
+      assert.doesNotMatch(JSON.stringify(init),/ibk_test/);
+    }
+  }
+});
+
+test('API rejects unauthorized requests without falling through to the model',async t=>{
+  const {wakeInstaBox} = await import('../server/instabox.ts');
+  const mock=t.mock.method(globalThis,'fetch',async()=>new Response('',{status:403}));
+  assert.equal(await wakeInstaBox({endpoint:host,token:'ibp_demo',control:{key:'ibk_test',id:'m_example'}}),'api-auth');
+  assert.equal(mock.mock.callCount(),1);
+});
