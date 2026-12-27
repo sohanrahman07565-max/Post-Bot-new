@@ -50,3 +50,25 @@ test('accept wrapped mobile links and diagnose missing private tokens without ex
   assert.throws(()=>parsePrivateLink(''),/Nothing pasted/);
   assert.throws(()=>parsePrivateLink(host+'/?_token=ibp_sensitive!'),err=>!String(err).includes('sensitive'));
 });
+
+test('connector accepts address and token separately without printing the token',async()=>{
+  const {spawnSync} = await import('node:child_process');
+  const mock = path.join(home,'connector.mjs');
+  fs.writeFileSync(mock,`
+    globalThis.fetch = async (url,init) => {
+      if (url !== 'https://11435-example.instabox.tech/v1/chat/completions') throw Error();
+      if (!init.headers) return new Response('',{status:401});
+      if (init.headers.Authorization !== 'Bearer ibp_fake-test') throw Error();
+      return Response.json({choices:[{message:{content:'OK'}}]});
+    };`);
+  for (const input of [host+'\nibp_fake-test',host+'/?_\ntoken=ibp_fake-test',host+'/?_token=ibp_fake-test']) {
+    const res=spawnSync('bash',['connect-instabox.sh'],{
+      input:input+'\n',encoding:'utf8',timeout:8000,
+      env:{...process.env,BOT_AUTOMATION:'auto',NODE_OPTIONS:'--import='+mock}
+    });
+    assert.equal(res.status,0);
+    assert.match(res.stdout,/InstaBox connected/);
+    assert.doesNotMatch(res.stdout+res.stderr,/ibp_fake-test/);
+    assert.equal(fs.readFileSync(linkFile,'utf8'),host+'/?_token=ibp_fake-test');
+  }
+});

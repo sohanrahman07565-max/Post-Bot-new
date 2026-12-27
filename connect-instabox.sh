@@ -10,14 +10,37 @@ if node --import dotenv/config -e "process.exit(process.env.BOT_AUTOMATION === '
   echo 'Set BOT_AUTOMATION=auto in .env before connecting.'
   exit 1
 fi
-link=""
-IFS= read -rsp 'Paste the full private InstaBox link (hidden): ' link || true
-# Consume any extra lines from the same paste without echoing the private token.
-while IFS= read -rs -t 0.4 more || [[ -n "$more" ]]; do
-  link+="$more"
-  more=""
-done
-echo
+# Keep both inputs out of the command line, logs and environment.
+set +x
+read_hidden() {
+  local part=""
+  REPLY=""
+  IFS= read -rsp "$1" REPLY || true
+  if [[ -t 0 ]]; then
+    while IFS= read -rs -t 0.4 part || [[ -n "$part" ]]; do
+      REPLY+="$part"
+      part=""
+    done
+  fi
+  echo
+}
+read_hidden 'Paste the InstaBox URL or full private link (hidden): '
+link="$REPLY"
+# A mobile terminal can wrap at ?_ or copy just the clickable origin.
+# Only prompt for a separate secret for a recognized InstaBox origin.
+flat=$(printf '%s' "$link" | tr -d '[:space:]')
+if [[ "$flat" =~ ^(https://11435-[a-zA-Z0-9-]+\.instabox\.(tech|sh))/?(\?[a-zA-Z_=]*)?$ && "$flat" != *ibp_* ]]; then
+  origin="${BASH_REMATCH[1]}"
+  read_hidden 'Paste the private port token starting with ibp_ (hidden): '
+  key=$(printf '%s' "$REPLY" | tr -d '[:space:]')
+  case "$key" in
+    ibp_*|_token=ibp_*|\?_token=ibp_*|token=ibp_*) ;;
+    *) echo 'Expected the port token beginning with ibp_. Settings unchanged.'; exit 1 ;;
+  esac
+  link="$origin/?_token=${key#*=}"
+
+fi
+unset REPLY key flat
 printf '%s' "$link" | node --input-type=module -e '
 import {linkFile, boxModel, parsePrivateLink} from "./server/instabox.ts";
 import fs from "node:fs";
