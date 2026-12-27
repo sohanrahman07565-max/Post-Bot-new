@@ -1,7 +1,7 @@
 import type { BroadcastJob } from './broadcast.ts';
 import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
 import {
-  automationEnabled, LOCAL_AI_URL, localAiModel, localAiOnline,
+  automationEnabled, instaBox, LOCAL_AI_URL, localAiModel, localAiOnline,
   getDefaultModelForProvider,
   getOrderedActiveAiCredentials,
   getSafeAiProviders,
@@ -1515,11 +1515,13 @@ async function callOpenAiCompatibleChat(params: {
       body.messages = messagesPayload.map(m => m.role === 'system'
         ? {...m, content: m.content + '\n/no_think'} : m);
     }
-    const res = await fetch(params.endpoint, {
+    const box = local && localAiModel() ? instaBox : null;
+    if (box && !box.token) throw Error('Private AI connection needs setup');
+    const res = await fetch(box ? box.endpoint : params.endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(local ? {} : {Authorization: `Bearer ${params.apiKey}`})
+        ...(box ? {Authorization: 'Bearer ' + box.token} : local ? {} : {Authorization: `Bearer ${params.apiKey}`})
       },
       ...(local ? {redirect: 'error' as const} : {}),
       body: JSON.stringify(body),

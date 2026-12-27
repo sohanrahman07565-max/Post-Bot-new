@@ -1,3 +1,4 @@
+import { boxModel, loadBox } from './instabox.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -1222,8 +1223,10 @@ export interface ResolvedAiCredential {
 }
 
 export const automationEnabled = process.env.BOT_AUTOMATION === '1';
+export const instaBox = loadBox();
 export const LOCAL_AI_URL = 'http://127.0.0.1:11434/v1';
 export function localAiModel() {
+  if (instaBox) return boxModel;
   return process.env.LOCAL_AI_MODEL?.trim() || '';
 }
 let localOnline = false;
@@ -1241,7 +1244,7 @@ export function getOrderedActiveAiCredentials(nowMs = Date.now()): {
   // Use only the local OpenAI-compatible protocol. Never fall through to hosted keys.
   const model = localAiModel();
   if (model) return {
-    available: [{ id: 'local:ollama', provider: 'openai', label: 'Local · ' + model,
+    available: [{ id: 'local:ollama', provider: 'openai', label: (instaBox ? 'InstaBox · ' : 'Local · ') + model,
       model, baseUrl: LOCAL_AI_URL, apiKey: '', source: 'env' }],
     inCooldownCount: 0, hardQuotaCooldownCount: 0, totalConfiguredCount: 1
   };
