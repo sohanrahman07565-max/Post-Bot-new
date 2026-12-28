@@ -11297,6 +11297,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       },
       onActivity
     }).catch((err) => {
+      console.error('[AI Agent] request failed before tool execution:', String(err?.message || err).slice(0, 240));
       if (toolStarted) throw err;
       return null;
     });
@@ -12777,7 +12778,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     if (state === 'limited') return 'InstaBox cannot start right now. Try /ai later.';
     if (state === 'machine') return 'Could not confirm that InstaBox is running.';
     if (state === 'auth') return 'Could not verify the private InstaBox connection.';
-    return 'AI model unavailable. Local automation is still available.';
+    return 'InstaBox AI model is not responding. Check the InstaBox model service and try again.';
   }
 
   async function activateAiMode(ctx: any, chatId: number) {
