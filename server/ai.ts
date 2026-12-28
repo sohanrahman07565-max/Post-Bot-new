@@ -2520,15 +2520,15 @@ function safeProgressText(value: unknown): string | undefined {
 
 // Smaller prompts for CPU inference. This is a presentation filter, never an
 // authorization check. The model can request the full catalog once per turn.
-function boxTools<T extends {function:{name?:string}}>(tools:T[], prompt:string) {
+export function boxTools<T extends {function:{name?:string}}>(tools:T[], prompt:string) {
   const names = new Set(['ask_inline_question','exit_ai_agent','get_bot_status','search_activity_logs']);
   const add = (pattern:RegExp, list:string) => {
     if (pattern.test(prompt)) for (const id of list.split(' ')) names.add(id);
   };
-  add(/git|zip|project|terminal|shell|code|file|folder|install|debug|logs?|error|crash|run|start|stop|deploy|npm|python|docker|\.js\b|\.ts\b|\.py\b|বট|ফাইল|ফোল্ডার|কোড|চালু|বন্ধ|রান|লগ|টার্মিনাল|প্রজেক্ট|ইনস্টল|এরর|ঠিক কর|fix|chalu|bot/i,
+  add(/git|zip|project|terminal|shell|code|file|folder|install|debug|logs?|error|crash|run|start|stop|deploy|npm|python|docker|delete|remove|erase|unlink|\brm\b|\.js\b|\.ts\b|\.py\b|বট|ফাইল|ফোল্ডার|কোড|চালু|বন্ধ|রান|লগ|টার্মিনাল|প্রজেক্ট|ইনস্টল|এরর|ঠিক কর|ডিলিট|মুছে|মুছ|সরাও|সরিয়ে|fix|chalu|bot/i,
     'manage_project_file manage_user_bot run_terminal_command send_workspace_file');
   add(/video|music|download|audio|mp3|song|gaan|ভিডিও|ডাউনলোড|অডিও|গান|https?:/i,'download_media');
-  add(/user|member|ban|ইউজার|সদস্য|ব্যান|ব্যবহারকারী|মেম্বার/i,'list_users get_user_details set_user_ban bulk_manage_users');
+  add(/user|member|ban|how many|count|total|koyjon|koijon|koto|kotogula|kotogulo|ইউজার|সদস্য|ব্যান|ব্যবহারকারী|মেম্বার|কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|সংখ্যা/i,'list_users get_user_details set_user_ban bulk_manage_users');
   add(/admin|permission|অ্যাডমিন|এডমিন|পারমিশন/i,'manage_admins get_user_details');
   add(/channel|group|force|subscri|চ্যানেল|গ্রুপ|ফোর্স|সাবস্ক্রাইব/i,'list_channels_groups add_channel_group remove_channel_group list_force_sub_chats add_force_sub_chat remove_force_sub_chat');
   add(/poll|পোল|ভোট/i,'list_polls get_poll_details delete_poll');
@@ -2647,6 +2647,9 @@ export async function runMultiProviderAgentTurn(params: {
   const agentSystemInstruction = [
     params.systemInstruction,
     'Understand colloquial Bangladeshi Bengali, Banglish and mixed English. Interpret spelling variants and use the recent conversation. “ওইটা” refers to a clear recent target only. Distinguish বটটা অফ করো (stop my managed bot), বটটা অফ কেন (diagnose only), বন্ধ করো না (do not stop) and বটটা চলছে কি (check status). Never infer permission to change state from a question or negation. If ambiguous ask one specific short question.',
+    'TOOL-FIRST FACTS: When the admin asks for live bot data, user counts, user/member details, status, settings, channels, groups, logs or project state, call the matching real tool before answering. For total registered users call list_users with filter="all" and limit=1; use totalUsersCount, activeUsersCount and bannedUsersCount from the result. Never guess or claim that the data is unavailable when the tool exists.',
+    'REAL TERMINAL CAPABILITY: run_terminal_command is a real foreground shell in the admin’s isolated project workspace. Use it for ordinary Linux commands, inspect/search/edit/copy/move/delete project files, Git, Node/npm, Python and diagnostics. It is not the host root shell. Use the selected project and relative paths; do not tell the admin to open Profile or manually delete a file when the workspace tool can do it.',
+    'FILE OPERATIONS: Do not refuse normal operations on files inside the admin’s own isolated workspace. For a requested file deletion, identify the exact project-relative target first, then ask one concise confirmation for irreversible deletion using ask_inline_question; after confirmation run rm -- with the exact single-file path and verify that it no longer exists. Never use a broad wildcard or blind recursive deletion. Main bot source, host .env, database and paths outside the isolated workspace remain protected by the runtime; explain that specific boundary rather than giving a generic refusal.',
     'Never end with a plan or a request to wait. Execute authorized tasks with tools in this turn. Describe real work only in progress_text and give the verified result or blocker in your final answer.',
     params.toolDeclarations.some(t => t.name === 'run_terminal_command')
       ? 'For npm, inspect package.json, the lockfile and project setup scripts first. Follow the declared dependency ranges. Before pinning any other version verify it with npm view. On ETARGET inspect published versions and compatibility before retrying. Never guess a version. With exit 0, npm warn deprecated is a maintenance warning. Do not reinstall or downgrade just to clear warnings. Installation alone does not confirm the bot is running.'
@@ -2844,11 +2847,20 @@ export async function runMultiProviderAgentTurn(params: {
   // A promise to work later is not a completed turn. Give the model one
   // correction only before any tool has run, so no action can be replayed.
   let promptedForAction = false;
-  const actionReminder = 'No tool ran. For an explicitly requested action, call the appropriate tool now within your permissions. Otherwise give a direct answer, ask for required input or explain the blocker. Never ask the user to wait for work that has not started.';
+  const actionReminder = 'A tool-backed action or live data lookup was requested. Do not give a generic refusal or direct the admin to Profile. Use the available tool now. For user counts call list_users (filter="all", limit=1). For the admin’s own project files use manage_project_file or run_terminal_command in the isolated workspace. For irreversible deletion confirm the exact target once, then act and verify. Explain only a real permission or workspace boundary returned by the tool.';
   function needsAction(text: string) {
     if (!agentTools.length || toolOutcomeLog.length || !text || finalOnly) return false;
     const waiting = /please wait|one moment|hang on|bear with me|একটু অপেক্ষা|অপেক্ষা করুন|এক মুহূর্ত|ope[kc]+ha|opeksha|ektu wait/i.test(text);
     const acting = /checking|starting|running|installing|looking into|i.ll (?:check|start|run)|করছি|খুঁজছি|দেখছি|করব|করা হবে|korchi|korsi|korchhi|kortesi|kore (?:nichchi|nicchi|nechi)|kora hobe|korbo/i.test(text);
+    const fileDeleteIntent = /(?:delete|remove|erase|unlink|rm)\b.{0,90}(?:file|folder|directory|ফাইল|ফোল্ডার)|(?:file|folder|directory|ফাইল|ফোল্ডার).{0,90}(?:delete|remove|erase|unlink|ডিলিট|মুছে|মুছ|সরাও)|(?:ডিলিট|মুছে|মুছ|সরাও).{0,60}(?:ফাইল|ফোল্ডার)/i.test(cleanPrompt);
+    const userCountIntent = /(?:how many|count|total|number of).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
+    const refusal = /(?:i\s+(?:cannot|can't|can not|am unable to)|not able to).{0,100}(?:delete|remove|run|execute|terminal|command|file|files|user count|users?)|(?:ফাইল|ফোল্ডার|কমান্ড|টার্মিনাল).{0,40}(?:পারি না|পারব না|সম্ভব না|করতে পারি না)|(?:পারি না|পারব না).{0,40}(?:ফাইল|ফোল্ডার|ডিলিট|মুছ|কমান্ড|টার্মিনাল)|(?:profile|প্রোফাইল).{0,50}(?:delete|remove|ডিলিট|মুছ)/i.test(text);
+    const refusedSupportedAction = refusal && ((fileDeleteIntent && (toolSchemaMap.has('run_terminal_command') || toolSchemaMap.has('manage_project_file'))) || (userCountIntent && toolSchemaMap.has('list_users')));
+    if (refusedSupportedAction) {
+      if (promptedForAction) { stopped = true; throw new Error('Model refused a supported tool action'); }
+      promptedForAction = true;
+      return true;
+    }
     if (!waiting || !acting) return false;
     if (promptedForAction) {
       stopped = true;
@@ -2868,6 +2880,13 @@ export async function runMultiProviderAgentTurn(params: {
       : last.ok === true ? 'ok' : last.ok === false ? 'failed' : 'uncertain';
     params.onActivity?.({ phase: 'thinking', detail: last ? 'Evaluating results' : 'Analyzing request', outcome });
   };
+
+  // Resolve the most common factual count request deterministically. This prevents
+  // small local models from answering with guesses or claiming the database is hidden.
+  const asksUserCount = /(?:how many|count|total|number of).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
+  if (asksUserCount && toolSchemaMap.has('list_users')) {
+    await runTool('list_users', { filter: 'all', limit: 1 });
+  }
 
   for (let pass = 0; pass < 2; pass++) {
     if (pass === 1) {
