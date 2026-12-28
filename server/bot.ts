@@ -10841,7 +10841,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
           const state = await waking;
           if (aiAgentSessions.get(userId) !== session) return;
           unavailable = state !== 'ready';
-          if (unavailable) await ctx.reply(boxProblem(state));
+          if (unavailable) {
+            await ctx.reply(boxProblem(state));
+            return;
+          }
         }
       }
       if (reply) {
@@ -11263,7 +11266,12 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       return {text:redactSecrets(text).slice(0,3800), exited:false};
     };
     if (directMedia || useAutomation || automationEnabled) return runFallback();
-    if (!agentCredentials().available.length) return runFallback('AI এখন সংযুক্ত নেই। লোকাল অটোমেশন এই কাজটি করতে পারছে না।');
+    if (!agentCredentials().available.length) {
+      return {
+        text: '⚠️ Admin AI Agent is not connected. Check the InstaBox private connection and restart the bot. Business Chat AI settings are separate.',
+        exited: false
+      };
+    }
     // Once any tool has started, even a lost result must never replay its action.
     let toolStarted = false;
     const agentRes = await runMultiProviderAgentTurn({
@@ -11295,7 +11303,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     if (!agentRes) {
       if (turnState.isCancelled()) return {text:'', exited:false, deferred:null};
-      return runFallback('AI থেকে উত্তর আসেনি। একটু পরে আবার চেষ্টা করুন।');
+      return {
+        text: '⚠️ AI Agent did not return a response. Check PM2 logs for the InstaBox inference error, then try again.',
+        exited: false
+      };
     }
     if (questionCancelled) {
       const upload = zipQueues.get(userId)?.[0];
@@ -11331,7 +11342,10 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (!toolStarted && !turnState.isCancelled() && (agentRes.allFailed || !agentRes.text?.trim())) {
-      return runFallback(geminiAgentEnabled() ? agentRes.text : 'AI থেকে উত্তর আসেনি। লোকাল অটোমেশন এই কাজটি করতে পারছে না।');
+      return {
+        text: agentRes.text?.trim() || '⚠️ AI Agent returned an empty response. Check the InstaBox inference logs.',
+        exited: false
+      };
     }
     delete session.media;
     let finalReply = redactSecrets(agentRes.text || '');
