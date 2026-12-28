@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { sandboxPlan, launchSandbox, removeSandbox, safePath } from './sandbox.ts';
+import { workerEnabled, workerAction, sandboxPlan, launchSandbox, removeSandbox, safePath } from './sandbox.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -2197,7 +2197,7 @@ export function listManagedBotProcesses(owner?: string): Array<{
   }));
 }
 
-async function stopManagedBotInternal(proc: ManagedBotProcess): Promise<void> {
+async function stopManagedBotInternal(proc: ManagedBotProcess, alreadyRemoved = false): Promise<void> {
   if (!proc.child || proc.status !== 'running') {
     proc.child = null;
     proc.pid = null;
@@ -2205,14 +2205,15 @@ async function stopManagedBotInternal(proc: ManagedBotProcess): Promise<void> {
     return;
   }
   const child = proc.child;
-  await removeSandbox(child);
+  if (!workerEnabled() || !alreadyRemoved) await removeSandbox(child);
   await new Promise<void>((resolve) => {
     const start = Date.now();
     const t = setInterval(() => {
       if (proc.child !== child || proc.status !== 'running' || Date.now() - start > 1500) {
         clearInterval(t);
         if (proc.child === child && proc.status === 'running') {
-          killChildTree(child, 'SIGKILL');
+          if (workerEnabled() && alreadyRemoved) child.kill('SIGKILL');
+          else killChildTree(child, 'SIGKILL');
         }
         resolve();
       }
@@ -2241,14 +2242,38 @@ function forgetManagedRun(slot: string) {
 }
 
 // Restore only verified launches, never infer a command from arbitrary project files.
-export async function restoreManagedBots() {
+export async function restoreManagedBots(explicit = false) {
+  if (workerEnabled() && !explicit) {
+    // A main-bot restart must not wake a sleeping machine.
+    try { await workerAction('online'); } catch { return; }
+  }
   ensureManagedRuns();
   const rows = db.prepare('SELECT slot, launch FROM managed_bot_runs').all();
+  const failures:string[] = [];
   await Promise.all(rows.map(async ({slot, launch}) => {
     try {
       const {owner, key, folder, command, extraEnv} = JSON.parse(decryptAiApiKey(launch) || 'null');
       if (slot !== owner + ':' + key || sanitizeSegment(owner, '') !== owner ||
           sanitizeSegment(key, '') !== key || !owner || !key || !folder || !command) throw Error();
+      if (workerEnabled()) {
+        const home = getUserWorkspaceDir(owner);
+        const local = path.resolve(home,folder);
+        if (!safePath(home,local)) throw Error('Invalid saved project');
+        const relative = path.relative(TERM_HOME,local);
+        const previous = managedBotProcesses.get(slot);
+        if (explicit && previous?.status === 'running' && !changingProjects.has(slot)) {
+          const state = await workerAction('check','dark-bot-'+createHash('sha256').update(relative).digest('hex').slice(0,24));
+          if (state !== 'running' || !alive(previous)) {
+            previous.status = 'stopped';
+            if (previous.child) killChildTree(previous.child,'SIGTERM');
+            previous.child = null;
+          }
+        }
+        if (!fs.existsSync(local) || !fs.readdirSync(local).length) {
+          fs.mkdirSync(local,{recursive:true});
+          await workerAction('recover',relative,local);
+        }
+      }
       for (const delay of [0, 2000, 5000, 10000]) {
         if (delay) await new Promise(r => setTimeout(r, delay));
         if (supervisorClosing || changingProjects.has(slot) ||
@@ -2268,8 +2293,20 @@ export async function restoreManagedBots() {
     } catch {
       // Do not expose commands or credentials in the main bot log.
     }
+    failures.push(slot);
     console.warn('[USER BOT] Restore failed', slot, '- check project logs and Docker');
   }));
+  return {total:rows.length, failed:failures.length};
+}
+
+let waking:Promise<string>|undefined;
+export function resumeUserWorker() {
+  if (!waking) waking = (async () => {
+    await workerAction('wake');
+    const result = await restoreManagedBots(true);
+    return 'InstaBox worker চালু আছে। সংরক্ষিত বট ' + (result?.total || 0) + 'টি। চালু করতে সমস্যা হয়েছে ' + (result?.failed || 0) + 'টির।';
+  })().finally(()=>{waking=undefined;});
+  return waking;
 }
 
 export async function manageUserBotProcess(opts: {
@@ -2319,10 +2356,20 @@ export async function manageUserBotProcess(opts: {
   try {
     ensureManagedRuns();
     if (opts.action === 'stop') {
+      if (workerEnabled()) {
+        const row = db.prepare('SELECT launch FROM managed_bot_runs WHERE slot = ?').get(slot);
+        if (row || existing) {
+          const saved = row && JSON.parse(decryptAiApiKey(row.launch) || 'null');
+          if (row && (saved?.owner !== owner || saved?.key !== key)) return {ok:false,error:'Invalid saved launch'};
+          const rel = existing ? path.relative(TERM_HOME,existing.cwd) : path.join('users',owner,saved.folder);
+          try { await workerAction('remove','dark-bot-'+createHash('sha256').update(rel).digest('hex').slice(0,24)); }
+          catch (e) { return {ok:false,error:(e as Error).message}; }
+        }
+      }
       const removed = forgetManagedRun(slot);
       if (!existing && removed) return { ok: true, projectKey: key, status: 'stopped', pid: null };
       if (!existing) return { ok: false, error: `No managed process found for "${key}".` };
-      await stopManagedBotInternal(existing);
+      await stopManagedBotInternal(existing,workerEnabled());
       pushManagedLog(existing, '[Process stopped cleanly]');
       logActivityEvent({
         actorRole: 'ai',
@@ -2403,10 +2450,14 @@ export async function manageUserBotProcess(opts: {
       owner, key, folder: folderPath, command: runCmd, extraEnv
     }));
     if (!decryptAiApiKey(launch)) return {ok:false, error:'Cannot persist bot launch settings.'};
+    if (workerEnabled() && opts.action === 'restart') {
+      try { await workerAction('remove',plan.name); }
+      catch (e) { return {ok:false,error:(e as Error).message}; }
+    }
     if (existing?.status === 'running') {
       if (opts.action === 'start') return currentRun(existing, slot);
       forgetManagedRun(slot);
-      await stopManagedBotInternal(existing);
+      await stopManagedBotInternal(existing,workerEnabled());
       if (conflict() || findProject()) return duplicate;
     }
     let child: ChildProcess;
@@ -2457,7 +2508,7 @@ export async function manageUserBotProcess(opts: {
         if (proc.status === 'running') {
           proc.status = code === 0 ? 'stopped' : 'crashed';
         }
-        if (persisted && !supervisorClosing) {
+        if (persisted && !supervisorClosing && !workerEnabled()) {
           try {
             db.prepare('DELETE FROM managed_bot_runs WHERE slot = ? AND launch = ?').run(slot, launch);
           } catch { console.warn('[USER BOT] Failed to clear launch', slot); }
@@ -2467,7 +2518,7 @@ export async function manageUserBotProcess(opts: {
     });
 
     // Brief startup verification so immediate crashes/missing deps are reported clearly
-    for (let i = 0; i < 100 && !ready && proc.status === 'running'; i++) {
+    for (let i = 0; i < (workerEnabled() ? 1800 : 100) && !ready && proc.status === 'running'; i++) {
       await new Promise(r => setTimeout(r, 100));
     }
     // runner-ready confirms Docker only. Allow setup scripts to finish and
@@ -2482,7 +2533,7 @@ export async function manageUserBotProcess(opts: {
       await new Promise(r => setTimeout(r, 200));
     }
     if (!ready && proc.status === 'running') {
-      await removeSandbox(child);
+      if (!workerEnabled()) await removeSandbox(child);
       killChildTree(child, 'SIGTERM');
       proc.status = 'crashed';
       pushManagedLog(proc, 'Docker startup timed out');

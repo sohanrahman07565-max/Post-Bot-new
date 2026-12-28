@@ -1,6 +1,6 @@
 import { pendingWake, wakeInstaBox } from './instabox.ts';
 import { automate, botIntent, parseFormatAnswer, type MediaChoice } from './automation.ts';
-import { safePath } from './sandbox.ts';
+import { safePath, workerEnabled } from './sandbox.ts';
 import { buttonHint, IN_TEXT, inTextButton, findButtonMatches, parseInText, richPost } from './inTextButtons.ts';
 import { createDownloader, downloaderHelp } from './downloader.js';
 import { startBroadcast, type BroadcastReport } from './broadcast.ts';
@@ -12,6 +12,7 @@ import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import axios from 'axios';
 import {
+  resumeUserWorker,
   runTerminalCommandSafe,
   getTerminalHomeDir,
   extractZipToFolder,
@@ -10814,6 +10815,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       console.info('[ai] updateAgeMs=' + lag + ' workMs=' + (sentAt - received) + ' telegramSendMs=' + (Date.now() - sentAt));
     };
     void (async () => {
+      if (workerEnabled() && !audio && !zip && ctx.chat.type === 'private' && ADMIN_IDS.has(userId) &&
+          /^(?:\/runner|(?:আমার |আমাদের )?(?:ইউজার বট|ইনস্টাবক্স|রানার|worker|runner|user bots?|instabox)(?:টা|গুলো)? (?:আবার )?(?:চালু|রিজিউম|resume|start|on)(?: করে)?(?: করো| করুন| দাও| koro| kore dao)?|(?:resume|start) (?:the )?(?:worker|runner|user bots?|instabox))[.!। ]*$/i.test(prompt.trim())) {
+        tracker.setPhase('working','Checking user bot worker…');
+        const answer = await resumeUserWorker().catch((e:Error)=>e.message);
+        tracker.cleanup();
+        const sent = await ctx.reply(answer);
+        if (sent?.message_id) deleteMsgBackground(ctx,ctx.chat.id,ctx.message?.message_id);
+        return;
+      }
       if (zip) {
         tracker.setPhase('working', 'Downloading ZIP file');
         const prepared = await prepareZip(ctx, userId, session, prompt, text => tracker.setPhase('working', text));
@@ -11343,6 +11353,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     if (!toolStarted && !turnState.isCancelled() && (agentRes.allFailed || !agentRes.text?.trim())) {
+      if (quickBoxLookup(cleanPrompt) && !audioInput && !ctx.message?.document)
+        return runFallback(agentRes.text?.trim());
       return {
         text: agentRes.text?.trim() || '⚠️ AI Agent returned an empty response. Check the InstaBox inference logs.',
         exited: false
@@ -12815,6 +12827,15 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }).catch(() => {});
     return sent;
   }
+
+  bot.command('runner', async (ctx:any) => {
+    if (ctx.chat?.type !== 'private' || !ADMIN_IDS.has(ctx.from?.id)) return;
+    if (!workerEnabled()) return ctx.reply('InstaBox worker সেটআপ করা হয়নি।');
+    const msg = await ctx.reply('Checking user bot worker…');
+    const answer = await resumeUserWorker().catch((e:Error)=>e.message);
+    await ctx.telegram.editMessageText(ctx.chat.id,msg.message_id,undefined,answer).catch(()=>ctx.reply(answer));
+    deleteMsgBackground(ctx,ctx.chat.id,ctx.message.message_id);
+  });
 
   bot.command('ai', async (ctx: any) => {
     const userId = ctx.from?.id;

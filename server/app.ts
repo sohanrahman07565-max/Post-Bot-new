@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import {execFile as runBackup} from 'node:child_process';
+import {workerEnabled} from './sandbox.ts';
 import express from 'express';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -2577,6 +2579,17 @@ async function createServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     restoreManagedBots().catch(() => console.error('[USER BOT] Cannot read saved launches'));
+    if (workerEnabled() && process.env.WORKER_BACKUPS === '1') {
+      const tick = () => runBackup('python3',['server/workerBackup.py','scheduled'],
+        {timeout:900000}, (err,out) => {
+          if (err) console.error('[BACKUP] Snapshot failed. Run bash worker.sh save for diagnostics.');
+          else if (out.trim()) console.info('[BACKUP]',out.trim());
+        });
+      tick();
+      const timer = setInterval(tick, 30*60*1000);
+      timer.unref();
+      server.once('close',()=>clearInterval(timer));
+    }
     pruneInactiveBotUsers();
     const cleanup = setInterval(pruneInactiveBotUsers, 60 * 60 * 1000);
     cleanup.unref();

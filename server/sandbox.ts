@@ -1,8 +1,27 @@
+import os from 'node:os';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parse } from 'dotenv';
+
+export function workerEnabled() {
+  return process.env.USER_BOT_BACKEND === 'instabox';
+}
+
+function workerEnv() {
+  return {PATH: '/usr/local/bin:/usr/bin:/bin:' + path.join(os.homedir(), '.local/bin'), HOME:os.homedir()};
+}
+
+export function workerAction(...args: string[]):Promise<string> {
+  return new Promise((resolve,reject) => {
+    execFile('python3', ['server/worker.py', ...args], {env:workerEnv(),timeout:150000}, (error,stdout,stderr) => {
+      if (!error) return resolve(stdout.trim());
+      const cooldown = stderr.match(/Try again in (\d+) seconds/);
+      reject(Error(cooldown ? 'InstaBox cooldown. ' + cooldown[1] + ' সেকেন্ড পরে আবার চেষ্টা করুন।' : 'InstaBox worker unavailable. Check pairing and machine status.'));
+    });
+  });
+}
 
 const image = 'dark-team-runner:1';
 const tokenKeys = ['BOT_TOKEN', 'TOKEN', 'TELEGRAM_BOT_TOKEN'];
@@ -41,7 +60,7 @@ export function sandboxPlan(home: string, cwd: string, command: string, managed:
     }
   }
   const config = { ...parse(content), ...extra };
-  const id = createHash('sha256').update(cwd).digest('hex').slice(0,24);
+  const id = createHash('sha256').update(workerEnabled() ? rel : cwd).digest('hex').slice(0,24);
   const name = managed ? 'dark-bot-' + id : 'dark-shell-' + randomUUID();
   // Each container has its own network namespace. No host ports are published.
   const port = 10000 + parseInt(id.slice(0,8),16) % 50000;
@@ -69,13 +88,21 @@ export function sandboxPlan(home: string, cwd: string, command: string, managed:
   } else {
     args.push(command);
   }
-  return { name, args, env, port };
+  return { name, args, env, port, cwd, relative:rel, managed };
 }
 
 export function launchSandbox(plan: ReturnType<typeof sandboxPlan>) {
   const limit = Number(process.env.MAX_SANDBOXES) || 4;
   if (active >= limit) throw new Error('Sandbox capacity reached. Stop another bot first.');
-  const child = spawn('docker', plan.args, { detached: true, env: plan.env });
+  const remote = workerEnabled();
+  const child = remote
+    ? spawn('python3', ['server/worker.py','run'], {detached:true, env:{...plan.env,...workerEnv()}})
+    : spawn('docker', plan.args, { detached: true, env: plan.env });
+  if (remote) {
+    const {args,name,cwd,relative,managed} = plan;
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({args,name,cwd,relative,managed}));
+  }
   active++;
   // Bound output processing in the host even for very noisy user scripts.
   for (const stream of [child.stdout, child.stderr]) {
@@ -92,6 +119,7 @@ export function launchSandbox(plan: ReturnType<typeof sandboxPlan>) {
 export function removeSandbox(child: ChildProcess): Promise<void> {
   const name = names.get(child);
   if (!name) return Promise.resolve();
+  if (workerEnabled()) return workerAction('remove',name).then(()=>{},()=>console.warn('[worker] Removal not confirmed'));
   return new Promise(resolve => {
     execFile('docker', ['rm', '-f', name], { env: dockerEnv, timeout: 5000 }, () => resolve());
   });
