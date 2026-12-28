@@ -228,3 +228,31 @@ test('paired agent stays on InstaBox while business replies use panel instructio
   assert.equal(requests.length,1);
   assert.equal(agentCredentials().available[0].id,'local:ollama');
 });
+
+test('InstaBox admin agent answers Business Chat AI status through its own tool call',async t=>{
+  const requests:any[]=[];
+  t.mock.method(globalThis,'fetch',async(url:string,init:any)=>{
+    const body=JSON.parse(init.body);
+    requests.push({url,body});
+    if(requests.length===1) return Response.json({choices:[{message:{role:'assistant',content:'',
+      tool_calls:[{id:'status',type:'function',function:{name:'get_ai_config',arguments:'{}'}}]}}]});
+    return Response.json({choices:[{message:{role:'assistant',content:'Business Chat AI চালু আছে।'}}]});
+  });
+  let executed=0;
+  const result=await runMultiProviderAgentTurn({
+    history:[],systemInstruction:'Answer admin questions using tools when needed.',
+    userPrompt:'Business Set er AI ki ON ache?',audioInput:null,
+    toolDeclarations:[{name:'get_ai_config'}],
+    executeTool:async name=>{
+      assert.equal(name,'get_ai_config');
+      executed++;
+      return {ok:true,inboxAiEnabled:true};
+    }
+  });
+  assert.equal(result.text,'Business Chat AI চালু আছে।');
+  assert.equal(result.allFailed,false);
+  assert.equal(executed,1);
+  assert.equal(requests.length,2);
+  assert.ok(requests[0].body.tools.some((tool:any)=>tool.function.name==='get_ai_config'));
+  assert.ok(requests[1].body.messages.some((message:any)=>message.role==='tool' && /inboxAiEnabled/.test(message.content)));
+});
