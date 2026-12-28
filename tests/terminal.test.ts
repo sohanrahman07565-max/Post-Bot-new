@@ -39,6 +39,9 @@ test('AI uses the nested project and waits for actual shell output and exit', as
   const delayed=await run('node -e "setTimeout(()=>{console.error(\'late failure\');process.exit(4)},4300)"');
   assert.equal(delayed.exitCode,4);
   assert.match(delayed.stderr,/late failure/);
+  const deleted = await run('rm -- package.json');
+  assert.equal(deleted.exitCode,0);
+  assert.equal(fs.existsSync(path.join(root,'package.json')),false);
 });
 
 test('resolve a GitHub ZIP alias, inspect large files and patch only the intended text', async () => {
