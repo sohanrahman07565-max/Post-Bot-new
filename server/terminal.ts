@@ -1083,18 +1083,26 @@ function triesToModifyCoreBotFiles(rawCmd: string, cwd: string): boolean {
   const s = String(rawCmd || '');
   const isDestructive = /\b(?:rm|mv|chmod|chown|truncate|unlink|tee|cp)\b|sed\s+-[a-z]*i|>>?\s*[^\s&|]+/i.test(s);
   if (!isDestructive) return false;
-  // If command explicitly operates on core workspace root path
-  if (s.includes(WORKSPACE_ROOT) && !s.includes(TERM_HOME)) {
-    return true;
+
+  // AI shell commands execute in a Docker container with only the selected
+  // user workspace mounted at /project. Relative names such as package.json,
+  // index.js, server/ or src/ therefore refer to the user's own project here,
+  // not to this host bot's source tree. The old basename-only check incorrectly
+  // blocked normal file operations on those common project files.
+  const homePrefix = TERM_HOME.endsWith(path.sep) ? TERM_HOME : TERM_HOME + path.sep;
+  const resolvedCwd = path.resolve(cwd);
+  const insideTerminalHome = resolvedCwd === TERM_HOME || resolvedCwd.startsWith(homePrefix);
+  if (insideTerminalHome) {
+    // Still reject commands that explicitly target the host repository path.
+    return s.includes(WORKSPACE_ROOT) && !s.includes(TERM_HOME);
   }
-  // If current working directory is inside core bot source tree, guard destructive writes
-  if (isCoreBotPath(cwd)) {
-    return true;
-  }
-  // Guard direct relative/named targets referencing core bot files when combined with destructive verbs
+
+  // Outside the isolated user workspace, preserve the host bot's core protection.
+  if (s.includes(WORKSPACE_ROOT) && !s.includes(TERM_HOME)) return true;
+  if (isCoreBotPath(cwd)) return true;
+
   const mentionsCore = /(?:^|[\s/"'])(?:server\.ts|start\.sh|index\.js|package\.json|vite\.config\.ts|tsconfig\.json|server\/|src\/)(?:$|[\s/"'])/i.test(s);
   if (mentionsCore) {
-    // Allow if the user is strictly working inside a subfolder of TERM_HOME (e.g. `rm ~/mybot/index.js`)
     const homeScopedOnly = /(?:~|bot-terminal-home)\/[^/\s]+\/(?:index\.js|package\.json|src\/|server\/)/i.test(s) && !s.includes(WORKSPACE_ROOT);
     if (!homeScopedOnly) return true;
   }
