@@ -471,18 +471,20 @@ test('compact InstaBox tools include terminal and project tools for natural file
   }
 });
 
-test('Bengali user-count questions fetch exact totals from the database tool before answering', async t => {
-  let executed: any = null;
+test('Bengali and Banglish user-count questions fetch exact totals from the database tool before answering', async t => {
   t.mock.method(globalThis, 'fetch', async () => reply());
-  const result = await runMultiProviderAgentTurn({
-    ...input,
-    userPrompt: 'আমাদের বটে ইউজার কতজন?',
-    toolDeclarations: [{ name: 'list_users' }],
-    executeTool: async (name, args) => {
-      executed = { name, args };
-      return { ok: true, totalUsersCount: 37, activeUsersCount: 35, bannedUsersCount: 2, users: [] };
-    }
-  });
-  assert.deepEqual(executed, { name: 'list_users', args: { filter: 'all', limit: 1 } });
-  assert.equal(result.text, 'All checks finished.');
+  for (const userPrompt of ['আমাদের বটে ইউজার কতজন?', 'amader bot e koyjon user ache?']) {
+    let executed: any = null;
+    const result = await runMultiProviderAgentTurn({
+      ...input,
+      userPrompt,
+      toolDeclarations: [{ name: 'list_users' }],
+      executeTool: async (name, args) => {
+        executed = { name, args };
+        return { ok: true, totalUsersCount: 37, activeUsersCount: 35, bannedUsersCount: 2, users: [] };
+      }
+    });
+    assert.deepEqual(executed, { name: 'list_users', args: { filter: 'all', limit: 1 } });
+    assert.equal(result.text, 'All checks finished.');
+  }
 });
