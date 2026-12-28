@@ -1094,7 +1094,7 @@ function triesToModifyCoreBotFiles(rawCmd: string, cwd: string): boolean {
   const insideTerminalHome = resolvedCwd === TERM_HOME || resolvedCwd.startsWith(homePrefix);
   if (insideTerminalHome) {
     // Still reject commands that explicitly target the host repository path.
-    return s.includes(WORKSPACE_ROOT) && !s.includes(TERM_HOME);
+    return s.includes(WORKSPACE_ROOT);
   }
 
   // Outside the isolated user workspace, preserve the host bot's core protection.
