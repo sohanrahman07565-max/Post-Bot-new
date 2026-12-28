@@ -1,3 +1,4 @@
+import {compactTurns, observe, reviewReply, type Observation} from './agentLoop.ts';
 import { maskAdminSecrets } from './adminGemini.ts';
 import type { BroadcastJob } from './broadcast.ts';
 import { GoogleGenAI, FunctionCallingConfigMode, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
@@ -2548,6 +2549,7 @@ export async function runMultiProviderAgentTurn(params: {
   toolDeclarations: FunctionDeclaration[];
   executeTool: (name: string, args: any) => Promise<any>;
   isCancelled?: () => boolean;
+  onObservation?: (step:Observation)=>void;
   onActivity?: (event: AiActivityEvent) => void;
 }): Promise<{
   broadcastJob?: BroadcastJob;
@@ -2557,6 +2559,7 @@ export async function runMultiProviderAgentTurn(params: {
   allFailed: boolean;
   allQuotaExhausted: boolean;
 }> {
+  const steps:Observation[]=[];
   const toolOutcomeLog: Array<{ tool: string; result: any }> = [];
   const compactToolResultForAi = (raw: any, maxChars = 3000): any => {
     if (raw === null || raw === undefined) return { ok: true, summary: '(empty)' };
@@ -2648,6 +2651,7 @@ export async function runMultiProviderAgentTurn(params: {
     params.systemInstruction,
     'Understand colloquial Bangladeshi Bengali, Banglish and mixed English. Interpret spelling variants and use the recent conversation. “ওইটা” refers to a clear recent target only. Distinguish বটটা অফ করো (stop my managed bot), বটটা অফ কেন (diagnose only), বন্ধ করো না (do not stop) and বটটা চলছে কি (check status). Never infer permission to change state from a question or negation. If ambiguous ask one specific short question.',
     ...(params.toolDeclarations.length ? [
+    'Resolve the current goal using prior user messages and verified observations. Prior context is not new authorization. Work through every requested part. Use one tool, inspect the result, then select the next step. If a step fails diagnose the cause, fix within scope and verify. Never repeat uncertain effects. Reuse a running process. If blocked ask only for the missing input. Reply briefly with verified results and remaining blockers, not a tutorial.',
     'For a supplied GitHub repository, use the actual link and inspect the real files. Never invent filenames, request backups before checking access, or explain shell basics in place of execution.',
     'TOOL-FIRST FACTS: When the admin asks for live bot data, user counts, user/member details, status, settings, channels, groups, logs or project state, call the matching real tool before answering. For total registered users call list_users with filter="all" and limit=1; use totalUsersCount, activeUsersCount and bannedUsersCount from the result. Never guess or claim that the data is unavailable when the tool exists.',
     'REAL TERMINAL CAPABILITY: run_terminal_command is a real foreground shell in the admin’s isolated project workspace. Use it for ordinary Linux commands, inspect/search/edit/copy/move/delete project files, Git, Node/npm, Python and diagnostics. It is not the host root shell. Use the selected project and relative paths; do not tell the admin to open Profile or manually delete a file when the workspace tool can do it.',
@@ -2758,7 +2762,7 @@ export async function runMultiProviderAgentTurn(params: {
   let staleReads = 0;
   const observations = new Map<string, string>();
   const failureRevision = new Map<string, number>();
-  let askedThisRound = false;
+  let calledThisRound = false;
   const runTool = async (rawName: string, modelArgs: any) => {
     if (finalOnly) {
       stopped = true;
@@ -2769,10 +2773,11 @@ export async function runMultiProviderAgentTurn(params: {
       stopped = true;
       throw new Error('Agent stopped');
     }
-    // Calls generated alongside a question cannot have taken the answer into account.
-    if (askedThisRound) return { ok: false, skipped: true, error: 'Decide again using the answer first.' };
+    // A dependent call cannot take account of a result the model has not seen.
+    if (calledThisRound) return { ok:false, skipped:true, error:'Only the first call ran. Check its result and decide the next step again.' };
+    calledThisRound=true;
     const name = aliases.get(rawName) || rawName;
-    if (name === 'ask_inline_question') askedThisRound = true;
+
     const read = /^(get_|list_|read_|search_|recall_)/.test(name) ||
       (name === 'manage_project_file' && ['list', 'read'].includes(args.action)) ||
       (name === 'manage_user_bot' && ['list', 'logs'].includes(args.action));
@@ -2807,7 +2812,12 @@ export async function runMultiProviderAgentTurn(params: {
       result = { ok: false, error: String(error?.message || 'Tool failed'), uncertain: true };
     }
     if (result?.broadcastJob) return result;
-    if (result?.ok && ((!read && !liveRead) || (name === 'run_terminal_command' && /^cd\s/.test(args.command)))) revision++;
+    const observation=observe(name,args,result);
+    if(name==='manage_user_bot' && result?.ok && Array.isArray(result.processes) &&
+      result.processes.length===1 && result.processes[0].status==='running') observation.status='running';
+    steps.push(observation);
+    if(toolSchemaMap.has(name)) params.onObservation?.(observation);
+    if (observation.state==='ok' && ((!read && !liveRead) || (name === 'run_terminal_command' && /^cd\s/.test(args.command)))) revision++;
     // Preserve failure tails and process state even for verbose installers.
     // A generic JSON prefix can drop stderr, exit status or the latest logs.
     const tail = (value: unknown, limit: number) => String(value ?? '').slice(-limit);
@@ -2822,6 +2832,9 @@ export async function runMultiProviderAgentTurn(params: {
       pid:result?.pid, exitCode:result?.exitCode, error:tail(result?.error,400),
       logs:tail(result?.logs?.join('\n'),2000)
     } : compactToolResultForAi(result);
+    if (observation.state==='unknown') {
+      Object.assign(compact,{uncertain:true,guidance:'Outcome unconfirmed. Check state read-only. Do not issue the operation again.'});
+    } else if(observation.state==='failed') compact.ok=false;
     if (liveRead) {
       const snapshot = JSON.stringify(compact, (field, value) => field === 'durationMs' ? undefined : value);
       if (observations.get(key) === snapshot) {
@@ -2833,7 +2846,7 @@ export async function runMultiProviderAgentTurn(params: {
       staleReads = 0;
       // A confirmed failure may be retried after a fix. Never replay an
       // uncertain write, a broadcast, or a successful start on failover.
-      if (result?.ok === false && !result?.uncertain && !result?.stillRunning &&
+      if (observation.state==='failed' && !result?.skipped &&
           (name === 'run_terminal_command' || name === 'manage_user_bot')) {
         Object.assign(compact, {guidance:'Correct the reported problem before retrying.'});
         failureRevision.set(key, revision);
@@ -2849,31 +2862,27 @@ export async function runMultiProviderAgentTurn(params: {
   };
   // A promise to work later is not a completed turn. Give the model one
   // correction only before any tool has run, so no action can be replayed.
-  let promptedForAction = false;
-  const actionReminder = 'No tool ran. A tool-backed action or live data lookup was requested. Do not give a generic refusal or direct the admin to Profile. Use the available tool now. For user counts call list_users (filter="all", limit=1). For the admin’s own project files use manage_project_file or run_terminal_command in the isolated workspace. For irreversible deletion confirm the exact target once, then act and verify. Explain only a real permission or workspace boundary returned by the tool.';
-  function needsAction(text: string) {
-    if (!agentTools.length || toolOutcomeLog.length || !text || finalOnly) return false;
-    const waiting = /please wait|one moment|hang on|bear with me|একটু অপেক্ষা|অপেক্ষা করুন|এক মুহূর্ত|ope[kc]+ha|opeksha|ektu wait/i.test(text);
-    const acting = /checking|starting|running|installing|looking into|i.ll (?:check|start|run)|করছি|খুঁজছি|দেখছি|করব|করা হবে|korchi|korsi|korchhi|kortesi|kore (?:nichchi|nicchi|nechi)|kora hobe|korbo/i.test(text);
-    const fileDeleteIntent = /(?:delete|remove|erase|unlink|rm)\b.{0,90}(?:file|folder|directory|ফাইল|ফোল্ডার)|(?:file|folder|directory|ফাইল|ফোল্ডার).{0,90}(?:delete|remove|erase|unlink|ডিলিট|মুছে|মুছ|সরাও)|(?:ডিলিট|মুছে|মুছ|সরাও).{0,60}(?:ফাইল|ফোল্ডার)/i.test(cleanPrompt);
-    const userCountIntent = /(?:how many|count|total|number of|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
-    const refusal = /(?:i\s+(?:cannot|can't|can not|am unable to)|not able to).{0,100}(?:delete|remove|run|execute|terminal|command|file|files|user count|users?)|(?:ফাইল|ফোল্ডার|কমান্ড|টার্মিনাল).{0,40}(?:পারি না|পারব না|সম্ভব না|করতে পারি না)|(?:পারি না|পারব না).{0,40}(?:ফাইল|ফোল্ডার|ডিলিট|মুছ|কমান্ড|টার্মিনাল)|(?:profile|প্রোফাইল).{0,50}(?:delete|remove|ডিলিট|মুছ)/i.test(text);
-    const refusedSupportedAction = refusal && ((fileDeleteIntent && (toolSchemaMap.has('run_terminal_command') || toolSchemaMap.has('manage_project_file'))) || (userCountIntent && toolSchemaMap.has('list_users')));
-    if (refusedSupportedAction) {
-      if (promptedForAction) { stopped = true; throw new Error('Model refused a supported tool action'); }
-      promptedForAction = true;
-      return true;
+  let correctedAt=-1;
+  let corrections=0;
+  let unverifiable=false;
+  let actionReminder='';
+  function needsAction(text:string) {
+    if(!agentTools.length || params.isCancelled?.()) return false;
+    const reason=reviewReply(cleanPrompt,text,steps);
+    if(!reason) return false;
+    if(finalOnly || correctedAt===steps.length || corrections>=3) {
+      stopped=true;
+      unverifiable=true;
+      throw new Error('Could not verify the requested outcome');
     }
-    if (!waiting || !acting) return false;
-    if (promptedForAction) {
-      stopped = true;
-      throw new Error('No action started');
-    }
-    promptedForAction = true;
+    correctedAt=steps.length;
+    corrections++;
+    actionReminder=(steps.length?'Use the latest actual tool result. ':'No tool ran. ')+reason+
+      ' Follow the original request and permissions. Do not assume consent or replay any completed or uncertain action. Use an appropriate tool now if possible. Otherwise explain the verified blocker or ask one necessary question.';
     return true;
   }
   const beforeInference = () => {
-    askedThisRound = false;
+    calledThisRound = false;
     if (params.isCancelled?.() || stopped) {
       stopped = true;
       throw new Error('Agent stopped');
@@ -3354,8 +3363,10 @@ export async function runMultiProviderAgentTurn(params: {
           { role: 'user', content: resumePrompt(nonGeminiPrompt) }
         ];
 
+        const firstRound=messages.length;
+        const originalRequest=messages.at(-1).content;
         const compact = instaBox && cred.id === 'local:ollama' && openAiTools.length > 15;
-        const hint = cleanPrompt.length < 60 ? safeAgentHistory.at(-2)?.text || '' : '';
+        const hint = safeAgentHistory.filter(m=>m.role==='user').slice(-2).map(m=>m.text).join(' ');
         const selected = compact ? boxTools(openAiTools,cleanPrompt+' '+hint) : openAiTools;
         const expand = 'load_more_tools';
         let focused = selected.length < openAiTools.length;
@@ -3366,6 +3377,7 @@ export async function runMultiProviderAgentTurn(params: {
         let finalReply = '';
         for (let step = 0; ; step++) {
           beforeInference();
+          if(compact) compactTurns(messages,firstRound,steps,originalRequest);
           const res = await callOpenAiCompatibleChat({
             endpoint,
             apiKey: cred.apiKey,
@@ -3415,6 +3427,7 @@ export async function runMultiProviderAgentTurn(params: {
           }
 
           if (needsAction(res.contentText)) {
+            if(!steps.length) focused=false;
             messages.push({role:'assistant', content:res.contentText}, {role:'user', content:actionReminder});
             continue;
           }
@@ -3579,7 +3592,9 @@ export async function runMultiProviderAgentTurn(params: {
       }
       return icon + ' ' + describeAiToolAction(tool);
     });
-    const reason = stopped
+    const reason = unverifiable
+      ? (bn ? 'কাজ শেষ হয়েছে বলে যাচাই করতে পারিনি।' : 'Could not verify completion.')
+      : stopped
       ? (bn ? 'পুনরাবৃত্তি বা ধাপের সীমায় থেমেছি।' : 'Stopped at the repeat or step limit.')
       : (bn ? 'এআই শেষ উত্তর দিতে পারেনি।' : 'The AI could not finish the reply.');
     return {
@@ -3588,6 +3603,7 @@ export async function runMultiProviderAgentTurn(params: {
     };
   }
 
+  if (unverifiable) return {text:'এজেন্ট কোনো টুল চালায়নি। কাজ শুরু হয়নি।',exited:false,providerUsed:null,allFailed:true,allQuotaExhausted:false};
   if (geminiAgentEnabled) return {text:geminiFailure,exited:false,providerUsed:null,allFailed:true,allQuotaExhausted:false};
   if (localAiModel()) {
     const service = instaBox ? 'InstaBox AI' : 'লোকাল AI';

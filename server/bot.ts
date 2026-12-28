@@ -10847,6 +10847,11 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         if (answer!==undefined) {
           tracker.cleanup();
           if (!current() || !answer) return;
+          if (!sensitive) {
+            session.history=[...session.history,
+              {role:'user' as const,text:redactSecrets(prompt.replace(/(github\.com\/[^\s?#]+)[?#]\S+/gi,'$1')).slice(0,500)},
+              {role:'model' as const,text:redactSecrets(answer).slice(0,500)}].slice(-12);
+          }
           const sent=await ctx.reply(answer);
           if (!sensitive && sent?.message_id) deleteMsgBackground(ctx,userId,ctx.message.message_id);
           return;
@@ -11306,6 +11311,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
     // Once any tool has started, even a lost result must never replay its action.
     let toolStarted = false;
+    const observations:string[]=[];
     const agentRes = await runMultiProviderAgentTurn({
       systemInstruction,
       history: session.history.slice(-6),
@@ -11319,6 +11325,9 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       audioInput,
       toolDeclarations: aiAgentToolDeclarations,
       isCancelled: turnState.isCancelled,
+      onObservation:step=>{
+        observations.push([step.tool,step.action,step.state,step.status,step.exitCode].filter(v=>v!==undefined).join(' '));
+      },
       executeTool: async (name, args) => {
         toolStarted = true;
         if (name !== 'ask_inline_question') return executeAdminAiTool(ctx, userId, name, args, onActivity, turnState);
@@ -11399,7 +11408,8 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       session.history = [
         ...session.history,
         { role: 'user' as const, text: [historyUserEntry, ...answers].join('\n') },
-        { role: 'model' as const, text: trimmedReply }
+        { role: 'model' as const, text: (observations.length ?
+          '[Previous tool outcomes, recheck live state] '+observations.slice(-4).join(' | ')+'\n' : '')+trimmedReply }
       ].slice(-12);
     }
     return { text: trimmedReply, exited: false };

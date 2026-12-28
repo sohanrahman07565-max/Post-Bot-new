@@ -226,7 +226,11 @@ test('AI waits for one owner answer, resumes the tool chain and cancels stale qu
   t.mock.method(globalThis, 'fetch', async (_url: string, init: any) => {
     const body = JSON.parse(init.body);
     requests.push(body);
-    if (body.messages.at(-1).role === 'tool') return reply();
+    if (body.messages.at(-1).role === 'tool') {
+      const result=JSON.parse(body.messages.at(-1).content);
+      if(result.ok===false) return Response.json({choices:[{message:{content:'The question could not be sent.'}}]});
+      return reply();
+    }
     if (body.messages.at(-1).content.includes('clone my repo'))
       return reply('ask_inline_question',{question:'GitHub থেকে আনব নাকি ZIP আপলোড করবেন?',options:['GitHub','ZIP আপলোড']});
     if (body.messages.at(-1).content === 'check progress')
@@ -304,7 +308,7 @@ test('ZIP during an active turn is extracted once and resumes the request', asyn
   });
   t.mock.method(globalThis, 'fetch', async (url:string, init:any) => {
     if (url === 'https://example.test/upload.zip') {downloads++; return new Response(zip);}
-    if (++calls === 1) {started.resolve(); await gate.promise; return reply();}
+    if (++calls === 1) {started.resolve(); await gate.promise; return Response.json({choices:[{message:{content:'Which bot?'}}]});}
     if (calls === 3) return reply('ask_inline_question', {question:'Upload ZIP?', options:['Upload ZIP','Skip']});
     if (init.body.includes('~/users/111/Project') && init.body.includes('nested')) processed.resolve();
     if (calls === 4 && init.body.includes('review my new project') && init.body.includes('~/users/111/Second')) resumed.resolve();
@@ -493,4 +497,65 @@ test('Bengali and Banglish user-count questions fetch exact totals from the data
     assert.deepEqual(executed, { name: 'list_users', args: { filter: 'all', limit: 1 } });
     assert.equal(result.text, 'All checks finished.');
   }
+});
+
+const say=(content:string)=>Response.json({choices:[{message:{role:'assistant',content}}]});
+test('an explanation cannot replace action and inspection cannot prove a successful launch',async t=>{
+  const outcomes:any[]=[];
+  const responses=[
+    say('আপনার ব্যাকআপ ফাইল আপলোড করুন।'),
+    reply('manage_project_file',{action:'list'}),
+    say('বট চালু হয়েছে।'),
+    reply('manage_user_bot',{action:'start'}),
+    say('বটের প্রসেস চলছে।')
+  ];
+  t.mock.method(globalThis,'fetch',async()=>responses.shift()!);
+  const result=await runMultiProviderAgentTurn({...input,userPrompt:'https://github.com/example/bot এটা ঠিক করে বট চালু করো',
+    toolDeclarations:[{name:'manage_project_file'},{name:'manage_user_bot'}],
+    onObservation:step=>outcomes.push(step),
+    executeTool:async name=>name==='manage_project_file'?{ok:true,files:['bot.py']}:{ok:true,status:'running',pid:123}});
+  assert.equal(result.text,'বটের প্রসেস চলছে।');
+  assert.deepEqual(outcomes.map(o=>o.changed),[false,true]);
+  assert.equal(responses.length,0);
+});
+
+test('only first action runs before a result, false completion after error prompts diagnosis',async t=>{
+  const commands:string[]=[];
+  let n=0;
+  t.mock.method(globalThis,'fetch',async(_url:string,init:any)=>{
+    const last=JSON.parse(init.body).messages.at(-1);
+    switch(++n){
+      case 1: return Response.json({choices:[{message:{role:'assistant',tool_calls:['npm test','npm start'].map((command,id)=>({
+        type:'function',id:String(id),function:{name:'run_terminal_command',arguments:JSON.stringify({command})}}))}}]});
+      case 2: assert.equal(JSON.parse(last.content).skipped,true);return say('Done!');
+      case 3: assert.match(last.content,/did not confirm/);return reply('run_terminal_command',{command:'pwd'});
+      default:return say('Tests failed because the current folder has no package.json.');
+    }
+  });
+  const result=await runMultiProviderAgentTurn({...input,userPrompt:'check this project',toolDeclarations:[{name:'run_terminal_command'}],
+    executeTool:async(_,args)=>{commands.push(args.command);return commands.length===1?{ok:false,exitCode:1,stderr:'ENOENT'}:{ok:true,exitCode:0};}});
+  assert.deepEqual(commands,['npm test','pwd']);
+  assert.match(result.text,/Tests failed/);
+});
+
+test('timeout followed by another change cannot replay an uncertain operation',async t=>{
+  let calls=0;
+  const actions:string[]=[];
+  t.mock.method(globalThis,'fetch',async()=>++calls===4?say('The initial result remains unknown.'):
+    reply('run_terminal_command',{command:calls===2?'cd other':'npm run publish'}));
+  await runMultiProviderAgentTurn({...input,userPrompt:'check publishing',toolDeclarations:[{name:'run_terminal_command'}],
+    executeTool:async(_,args)=>{actions.push(args.command);return actions.length===1?{ok:false,timedOut:true}:{ok:true};}});
+  assert.deepEqual(actions,['npm run publish','cd other']);
+});
+
+test('long local histories retain the original task and matched call/result pairs',async()=>{
+  const {compactTurns}=await import('../server/agentLoop.ts');
+  const messages:any[]=[{role:'system',content:'policy'},{role:'user',content:'fix project'}];
+  for(let i=0;i<12;i++){
+    messages.push({role:'assistant',tool_calls:[{id:i}]},{role:'tool',tool_call_id:i,content:'data'});
+    compactTurns(messages,2,[],'fix project');
+  }
+  assert.match(messages[1].content,/^fix project/);
+  assert.ok(messages.length<=10);
+  for(let i=2;i<messages.length;i+=2) assert.equal(messages[i].tool_calls[0].id,messages[i+1].tool_call_id);
 });

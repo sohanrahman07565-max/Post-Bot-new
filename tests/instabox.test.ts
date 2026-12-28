@@ -104,7 +104,9 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
     await pending;
     if (requests.length===2) return Response.json({choices:[{message:{role:'assistant',content:'',
       tool_calls:[{id:'expand',type:'function',function:{name:'load_more_tools',arguments:'{}'}}]}}]});
-    return Response.json({choices:[{message:{role:'assistant',content:'OK'}}]});
+    if(requests.length===3) return Response.json({choices:[{message:{role:'assistant',content:'',
+      tool_calls:[{id:'inspect',type:'function',function:{name:'manage_user_bot',arguments:'{"action":"list"}'}}]}}]});
+    return Response.json({choices:[{message:{role:'assistant',content:'চালু বট পাওয়া যায়নি।'}}]});
   });
   let id=1;
   const send=(uid:number,text='/ai')=>bot.handleUpdate({update_id:++id,message:{message_id:id,date:123,
@@ -131,8 +133,9 @@ test('authorized /ai wakes a sleeping box once per concurrent activation',async 
   assert.equal(requests[0].init.headers.Authorization,'Bearer ibp_mock');
   assert.equal(JSON.parse(requests[0].init.body).max_tokens,1);
   await send(111,'হাই, বটের লগ দেখাও');
-  for(let i=0; i<80 && requests.length<3; i++) await new Promise(r=>setTimeout(r,10));
-  assert.equal(requests.length,3);
+  for(let i=0; i<80 && requests.length<4; i++) await new Promise(r=>setTimeout(r,10));
+  assert.equal(requests.length,4);
+  assert.deepEqual(JSON.parse(JSON.parse(requests[3].init.body).messages.at(-1).content).processes,[]);
   assert.ok(stages.includes('AI mode on'));
   const first = JSON.parse(requests[1].init.body).tools;
   const full = JSON.parse(requests[2].init.body).tools;
