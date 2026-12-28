@@ -3486,7 +3486,7 @@ export async function runMultiProviderAgentTurn(params: {
       const cls = classifyAiApiError(err, err?.status);
       if (localAiModel() && (cred.id === 'local:ollama' || cred.baseUrl === LOCAL_AI_URL)) {
         const detail = maskAdminSecrets(cls.summary || String(err?.message || 'Unknown error'))
-          .replace(/https?:\\/\\/\\S+/g, '[private endpoint]').slice(0, 180);
+          .slice(0, 180);
         localAgentFailure = detail;
         console.error('[InstaBox] admin agent inference failed status=%s reason=%s',
           Number(err?.status || err?.code || 0) || 'unknown', detail);
@@ -3564,12 +3564,12 @@ export async function runMultiProviderAgentTurn(params: {
   if (geminiAgentEnabled) return {text:geminiFailure,exited:false,providerUsed:null,allFailed:true,allQuotaExhausted:false};
   if (localAiModel()) {
     const service = instaBox ? 'InstaBox AI' : 'লোকাল AI';
-    const detail = localAgentFailure ? '\\nকারণ: ' + localAgentFailure : '';
+    const detail = localAgentFailure ? '\nকারণ: ' + localAgentFailure : '';
     const logs = instaBox
       ? 'PM2 logs-এ [InstaBox] inference error দেখুন।'
       : 'VPS-এ docker logs --tail 20 dark-local-ai দেখুন।';
     return {
-      text: `⚠️ ${service} উত্তর দিতে পারেনি.${detail}\\n${logs}`,
+      text: `⚠️ ${service} উত্তর দিতে পারেনি.${detail}\n${logs}`,
       exited:false, providerUsed:null, allFailed:true, allQuotaExhausted:false
     };
   }
