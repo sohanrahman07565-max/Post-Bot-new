@@ -2528,7 +2528,7 @@ export function boxTools<T extends {function:{name?:string}}>(tools:T[], prompt:
   add(/git|zip|project|terminal|shell|code|file|folder|install|debug|logs?|error|crash|run|start|stop|deploy|npm|python|docker|delete|remove|erase|unlink|\brm\b|\.js\b|\.ts\b|\.py\b|বট|ফাইল|ফোল্ডার|কোড|চালু|বন্ধ|রান|লগ|টার্মিনাল|প্রজেক্ট|ইনস্টল|এরর|ঠিক কর|ডিলিট|মুছে|মুছ|সরাও|সরিয়ে|fix|chalu|bot/i,
     'manage_project_file manage_user_bot run_terminal_command send_workspace_file');
   add(/video|music|download|audio|mp3|song|gaan|ভিডিও|ডাউনলোড|অডিও|গান|https?:/i,'download_media');
-  add(/user|member|ban|how many|count|total|koyjon|koijon|koto|kotogula|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo|ইউজার|সদস্য|ব্যান|ব্যবহারকারী|মেম্বার|কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা/i,'list_users get_user_details set_user_ban bulk_manage_users');
+  add(/user|member|ban|how many|count|total|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo|ইউজার|সদস্য|ব্যান|ব্যবহারকারী|মেম্বার|কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা/i,'list_users get_user_details set_user_ban bulk_manage_users');
   add(/admin|permission|অ্যাডমিন|এডমিন|পারমিশন/i,'manage_admins get_user_details');
   add(/channel|group|force|subscri|চ্যানেল|গ্রুপ|ফোর্স|সাবস্ক্রাইব/i,'list_channels_groups add_channel_group remove_channel_group list_force_sub_chats add_force_sub_chat remove_force_sub_chat');
   add(/poll|পোল|ভোট/i,'list_polls get_poll_details delete_poll');
@@ -2853,7 +2853,7 @@ export async function runMultiProviderAgentTurn(params: {
     const waiting = /please wait|one moment|hang on|bear with me|একটু অপেক্ষা|অপেক্ষা করুন|এক মুহূর্ত|ope[kc]+ha|opeksha|ektu wait/i.test(text);
     const acting = /checking|starting|running|installing|looking into|i.ll (?:check|start|run)|করছি|খুঁজছি|দেখছি|করব|করা হবে|korchi|korsi|korchhi|kortesi|kore (?:nichchi|nicchi|nechi)|kora hobe|korbo/i.test(text);
     const fileDeleteIntent = /(?:delete|remove|erase|unlink|rm)\b.{0,90}(?:file|folder|directory|ফাইল|ফোল্ডার)|(?:file|folder|directory|ফাইল|ফোল্ডার).{0,90}(?:delete|remove|erase|unlink|ডিলিট|মুছে|মুছ|সরাও)|(?:ডিলিট|মুছে|মুছ|সরাও).{0,60}(?:ফাইল|ফোল্ডার)/i.test(cleanPrompt);
-    const userCountIntent = /(?:how many|count|total|number of).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koto|kotogula|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
+    const userCountIntent = /(?:how many|count|total|number of).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
     const refusal = /(?:i\s+(?:cannot|can't|can not|am unable to)|not able to).{0,100}(?:delete|remove|run|execute|terminal|command|file|files|user count|users?)|(?:ফাইল|ফোল্ডার|কমান্ড|টার্মিনাল).{0,40}(?:পারি না|পারব না|সম্ভব না|করতে পারি না)|(?:পারি না|পারব না).{0,40}(?:ফাইল|ফোল্ডার|ডিলিট|মুছ|কমান্ড|টার্মিনাল)|(?:profile|প্রোফাইল).{0,50}(?:delete|remove|ডিলিট|মুছ)/i.test(text);
     const refusedSupportedAction = refusal && ((fileDeleteIntent && (toolSchemaMap.has('run_terminal_command') || toolSchemaMap.has('manage_project_file'))) || (userCountIntent && toolSchemaMap.has('list_users')));
     if (refusedSupportedAction) {
@@ -2883,7 +2883,7 @@ export async function runMultiProviderAgentTurn(params: {
 
   // Resolve the most common factual count request deterministically. This prevents
   // small local models from answering with guesses or claiming the database is hidden.
-  const asksUserCount = /(?:how many|count|total|number of).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koto|kotogula|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কতগুলো|কতগুলি|কত|মোট|কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
+  const asksUserCount = /(?:how many|count|total|number of).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
   if (asksUserCount && toolSchemaMap.has('list_users')) {
     await runTool('list_users', { filter: 'all', limit: 1 });
   }
@@ -3548,7 +3548,7 @@ export async function runMultiProviderAgentTurn(params: {
         const summary = status === 'crashed' ? (bn ? 'বট বন্ধ হয়ে গেছে' : 'Bot crashed')
           : status === 'running' ? (bn ? 'প্রসেস চলছে, Telegram সংযোগ যাচাই হয়নি' : 'Process running, Telegram not verified')
           : status === 'stopped' ? (bn ? 'বট বন্ধ' : 'Bot stopped')
-          : Array.isArray(result?.processes) ? (bn ? 'প্রসেসের কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা ' : 'Process count ') + result.processes.length
+          : Array.isArray(result?.processes) ? (bn ? 'প্রসেসের সংখ্যা ' : 'Process count ') + result.processes.length
           : (bn ? 'বটের অবস্থা যাচাই করা যায়নি' : 'Could not confirm bot status');
         return (status === 'crashed' ? '❌' : icon) + ' ' + summary +
           (Number.isInteger(result?.exitCode) ? ' (exit ' + result.exitCode + ')' : '');
