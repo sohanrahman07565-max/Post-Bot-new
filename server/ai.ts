@@ -2700,6 +2700,7 @@ export async function runMultiProviderAgentTurn(params: {
   const groqKeyForWhisper = available.find((c) => c.provider === 'groq')?.apiKey || null;
   let hardQuotaHitCount = 0;
   let geminiFailure = 'Gemini থেকে উত্তর আসেনি। একটু পরে আবার চেষ্টা করুন।';
+  let localAgentFailure = '';
   const retryable = new Set<string>();
   let backoffMs = 1500;
 
@@ -3483,6 +3484,13 @@ export async function runMultiProviderAgentTurn(params: {
     } catch (err: any) {
       if (stopped || params.isCancelled?.()) break;
       const cls = classifyAiApiError(err, err?.status);
+      if (localAiModel() && (cred.id === 'local:ollama' || cred.baseUrl === LOCAL_AI_URL)) {
+        const detail = maskAdminSecrets(cls.summary || String(err?.message || 'Unknown error'))
+          .replace(/https?:\\/\\/\\S+/g, '[private endpoint]').slice(0, 180);
+        localAgentFailure = detail;
+        console.error('[InstaBox] admin agent inference failed status=%s reason=%s',
+          Number(err?.status || err?.code || 0) || 'unknown', detail);
+      }
       if (cred.provider === 'gemini') {
         if (cls.isRateLimit || cls.isHardQuota || err?.status === 429) geminiFailure = 'Gemini ব্যবহারের সীমায় পৌঁছেছেন। পরে আবার চেষ্টা করুন।';
         else if (cls.isAuth) geminiFailure = 'Gemini API key যাচাই হয়নি। AI সেটিংস দেখুন।';
@@ -3554,10 +3562,17 @@ export async function runMultiProviderAgentTurn(params: {
   }
 
   if (geminiAgentEnabled) return {text:geminiFailure,exited:false,providerUsed:null,allFailed:true,allQuotaExhausted:false};
-  if (localAiModel()) return {
-    text:'লোকাল AI উত্তর দিতে পারেনি। VPS-এ docker logs --tail 20 dark-local-ai দেখুন।',
-    exited:false, providerUsed:null, allFailed:true, allQuotaExhausted:false
-  };
+  if (localAiModel()) {
+    const service = instaBox ? 'InstaBox AI' : 'লোকাল AI';
+    const detail = localAgentFailure ? '\\nকারণ: ' + localAgentFailure : '';
+    const logs = instaBox
+      ? 'PM2 logs-এ [InstaBox] inference error দেখুন।'
+      : 'VPS-এ docker logs --tail 20 dark-local-ai দেখুন।';
+    return {
+      text: `⚠️ ${service} উত্তর দিতে পারেনি.${detail}\\n${logs}`,
+      exited:false, providerUsed:null, allFailed:true, allQuotaExhausted:false
+    };
+  }
   const allProvidersHitHardQuota = available.length > 0 && hardQuotaHitCount >= available.length;
   if (allProvidersHitHardQuota) {
     recordAllQuotaPausedAudit('agent');
