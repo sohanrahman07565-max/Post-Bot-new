@@ -1,3 +1,4 @@
+import {memberChat,memberRequest,ownBot,verifyMemberTarget} from './memberAi.ts';
 import { pendingWake, wakeInstaBox } from './instabox.ts';
 import { automate, botIntent, parseFormatAnswer, type MediaChoice } from './automation.ts';
 import { safePath, workerEnabled } from './sandbox.ts';
@@ -14,6 +15,7 @@ import axios from 'axios';
 import {
   resumeUserWorker,
   runTerminalCommandSafe,
+  getUserWorkspaceDir,
   getTerminalHomeDir,
   extractZipToFolder,
   manageIsolatedProjectFile,
@@ -6109,7 +6111,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return hadInstr || hadSub;
   }
 
-  type AgentSession = { media?: {chatId:number; at:number; mode:MediaChoice}; active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> };
+  type AgentSession = { member?:boolean; waitingLink?:boolean; awaitToken?:boolean; media?: {chatId:number; at:number; mode:MediaChoice}; active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> };
   type Answer = { answer: string; index?: number } | { cancelled: true; expired?: boolean };
   const pendingQuestions = new Map<number, {
     id: string; chatId: number; messageId: number; options: string[];
@@ -12837,22 +12839,125 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     deleteMsgBackground(ctx,ctx.chat.id,ctx.message.message_id);
   });
 
+  async function memberTurn(ctx:any, uid:number, prompt:string, session:AgentSession) {
+    if (!memberChat(ctx,uid) || !session.member || isUserBanned(uid)) return;
+    const current = () => aiAgentSessions.get(uid)===session && !isUserBanned(uid);
+    const doc=ctx.message?.document;
+    const token=prompt.match(/\d{6,12}:[A-Za-z0-9_-]{25,}/)?.[0];
+    if (token) deleteMsgBackground(ctx,uid,ctx.message.message_id);
+    if (activeTurns.has(uid)) return ctx.reply(busyReply);
+    activeTurns.add(uid);
+    const tracker=createTelegramAiStatusTracker(ctx,uid);
+    stopAgentStatus.set(uid,tracker.cleanup);
+    const finish=async (text:string)=>{
+      tracker.cleanup();
+      if (!current()) return;
+      const sent=await ctx.reply(text);
+      if (!token && sent?.message_id) deleteMsgBackground(ctx,uid,ctx.message.message_id);
+    };
+    try {
+      if (token) {
+        if (token!==prompt.trim() || !session.awaitToken) return finish('টোকেন সংরক্ষণ করিনি। আগে নিজের বট চালানোর নির্দেশ দিন।');
+        session.awaitToken=false;
+        tracker.setPhase('working','Starting your bot…');
+        return await finish(await ownBot(uid,'start',token));
+      }
+      session.awaitToken=false;
+      if (doc) {
+        if (!workerEnabled()) return finish('বট চালানোর সার্ভারটি এখনো সংযুক্ত হয়নি।');
+        if (!/\.zip$/i.test(doc.file_name || '') || !(doc.file_size>0 && doc.file_size<=ZIP_LIMIT))
+          return finish('সর্বোচ্চ ২০ MB আকারের ZIP ফাইল দিন।');
+        tracker.setPhase('working','Inspecting ZIP file…');
+        const base=getUserWorkspaceDir(uid);
+        const folder='upload_'+crypto.createHash('sha256').update(doc.file_unique_id || doc.file_id).digest('hex').slice(0,16);
+        const dest=path.join(base,folder);
+        if (fs.existsSync(dest)) return finish('এই ZIP আগে পেয়েছি। বট চালাতে “আমার বট চালু করো” লিখুন।');
+        if (fs.readdirSync(base).filter(x=>x.startsWith('upload_')).length>=3)
+          return finish('তিনটি প্রজেক্ট সংরক্ষিত আছে। পুরোনো প্রজেক্ট সরাতে সাপোর্টে যোগাযোগ করুন।');
+        const link=await ctx.telegram.getFileLink(doc.file_id);
+        const res=await fetch(link.href,{signal:AbortSignal.timeout(60000)});
+        if (!res.ok || !current()) throw Error();
+        const bytes=Buffer.from(await res.arrayBuffer());
+        if (bytes.length>ZIP_LIMIT) throw Error();
+        const tmp=path.join(base,crypto.randomUUID()+'.zip');
+        fs.writeFileSync(tmp,bytes,{flag:'wx',mode:0o600});
+        try {
+          const project=await extractZipToFolder(tmp,folder,uid,true);
+          if (!project.ok || !project.folderName) {
+            fs.rmSync(dest,{recursive:true,force:true});
+            return finish('ZIP খোলা যায়নি। নিরাপদ পাথ, সর্বোচ্চ ২০০০ ফাইল ও খোলার পর ৫০ MB সীমা পরীক্ষা করুন।');
+          }
+          rememberUserWorkspaceProject(uid,project.folderName);
+        } finally { fs.unlinkSync(tmp); }
+        if (botIntent(prompt)!=='start') return finish('ZIP খুলেছি। নিজের কোড হলে “আমার বট চালু করো” লিখুন।');
+      }
+      if (!prompt) return finish('লিখে বলুন কী করতে চান।');
+      const request=memberRequest(prompt,session.waitingLink);
+      session.waitingLink=false;
+      if (request.kind==='restricted') return finish('অ্যাডমিনের কাজ করার অনুমতি নেই।');
+      if (request.kind==='askLink') {
+        session.waitingLink=true;
+        return finish('আপনি ও বট দুজনই অ্যাডমিন হলে চ্যানেল বা গ্রুপ যোগ করতে সেখানকার একটি পোস্টের লিংক পাঠান।');
+      }
+      if (request.kind==='connect') {
+        tracker.setPhase('working','Checking Telegram permissions…');
+        const parsed=parseTelegramLinkOrId(request.link);
+        if (!parsed?.chatId) return finish('পোস্টের সম্পূর্ণ লিংক দিন।');
+        const info=await verifyBotAdminInChat(ctx,parsed.chatId);
+        if (!info.ok || !await verifyMemberTarget(ctx,uid,info.chat))
+          return finish('যোগ করা হয়নি। আপনার ও বটের অ্যাডমিন এবং পোস্ট করার অনুমতি যাচাই করুন।');
+        if (!current()) return;
+        const chat=info.chat;
+        const title=String(chat.title || chat.username || chat.id);
+        db.prepare('INSERT INTO user_targets (user_id,chat_id,chat_type,title,username) VALUES (?,?,?,?,?) ON CONFLICT(user_id,chat_id) DO UPDATE SET title=excluded.title,username=excluded.username')
+          .run(uid,String(chat.id),chat.type==='channel'?'channel':'group',title,chat.username?'@'+chat.username:null);
+        return finish('✅ আপনার তালিকায় যোগ হয়েছে — '+title);
+      }
+      if (request.kind==='post' || request.kind==='poll' || request.kind==='download') {
+        tracker.cleanup();
+        aiAgentSessions.delete(uid);
+        leaveDownloader(uid);
+        if (request.kind==='poll') return await openPollEntryMenu(ctx,uid,true);
+        await clearPollDraftAndMessagesNow(ctx,uid,uid);
+        if (request.kind==='post') return await startCreatePostFlow(ctx,uid);
+        await enterDownloaderMode(ctx,uid);
+        if (request.url) runDownloader(currentDownloader(ctx)!.message({chat:ctx.chat,message_id:ctx.message.message_id,text:request.url}));
+        return;
+      }
+      if (request.kind==='bot') {
+        tracker.setPhase('working','Checking your bot…');
+        const answer=await ownBot(uid,request.action);
+        session.awaitToken=answer.startsWith('নিজের বটের টোকেন');
+        return finish(answer);
+      }
+      const quick=quickBoxReply(prompt);
+      if (quick) return finish(quick);
+      if (instaBox?.control && !geminiAgentEnabled() && !automationEnabled)
+        await wakeInstaBox(instaBox,true,stage=>tracker.setPhase('working',stage));
+      if (!current()) return;
+      const input=redactSecrets(prompt).slice(0,3500);
+      const result=await runMultiProviderAgentTurn({
+        systemInstruction:'You are the ordinary member chat assistant. Reply conversationally in Bengali or the requested language. No admin access or tools. Never claim an action was taken. Explain that users can ask to create a post, download a video, add a channel or group with a post link, or run their own bot from a ZIP. Never request passwords or credentials.',
+        history:session.history.slice(-6),userPrompt:input,audioInput:null,toolDeclarations:[],
+        executeTool:async()=>({ok:false,error:'No tools available'}),isCancelled:()=>!current()
+      });
+      if (result.allFailed || !result.text?.trim()) return finish('AI এখন উত্তর দিতে পারছে না। একটু পরে চেষ্টা করুন।');
+      const text=redactSecrets(result.text).slice(0,3900);
+      session.history.push({role:'user',text:input},{role:'model',text});
+      session.history=session.history.slice(-6);
+      return await finish(text);
+    } catch {
+      return finish('কাজটি শেষ করা যায়নি। একটু পরে আবার চেষ্টা করুন।');
+    } finally { tracker.cleanup(); stopAgentStatus.delete(uid); activeTurns.delete(uid); }
+  }
+
   bot.command('ai', async (ctx: any) => {
     const userId = ctx.from?.id;
     const chatId = ctx.chat?.id;
     if (!userId || !chatId) return;
 
-    if (!isAuthorizedAiAdmin(ctx, userId)) {
-      aiAgentSessions.delete(Number(userId));
-      const denied = await sendApSetupMessage(
-        ctx,
-        chatId,
-        '⛔ এই কমান্ডটি শুধুমাত্র অ্যাডমিনের জন্য।',
-        buildMainKeyboard()
-      );
-      deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
-      return denied;
-    }
+    const member=!isAuthorizedAiAdmin(ctx,userId);
+    if (member && !memberChat(ctx,userId)) return ctx.reply('AI ব্যবহারের জন্য বটের প্রাইভেট চ্যাটে /ai দিন।');
 
     apSetupSessions.delete(Number(userId));
     clearAllAiSetupInputs(userId);
@@ -12879,17 +12984,21 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     }
 
     let session = aiAgentSessions.get(Number(userId));
-    if (!session) {
-      session = { active: true, history: [] };
+    if (!session || Boolean(session.member)!==member) {
+      session = { active: true, history: [], member };
       aiAgentSessions.set(Number(userId), session);
     }
 
     if (!rawArgs) {
-      const sent = await activateAiMode(ctx, chatId);
+      const sent = member ? await ctx.reply(AI_MODE_STARTED_TEXT) : await activateAiMode(ctx, chatId);
       deleteMsgBackground(ctx, chatId, ctx.message && ctx.message.message_id);
       return sent;
     }
 
+    if (member) {
+      void memberTurn(ctx,userId,rawArgs,session).catch(()=>{});
+      return;
+    }
     return startAgentJob(ctx, userId, rawArgs, session, null, createTelegramAiStatusTracker(ctx, chatId), false, true);
   });
 
@@ -12898,7 +13007,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     const chatId = ctx.chat?.id;
     if (!userId || !chatId) return;
 
-    if (!isAuthorizedAdmin(userId)) {
+    if (!isAuthorizedAdmin(userId) && !(memberChat(ctx,userId) && aiAgentSessions.get(userId)?.member)) {
       const denied = await sendApSetupMessage(
         ctx,
         chatId,
@@ -15599,6 +15708,18 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
 
     const aiAgentSession = aiAgentSessions.get(Number(userId));
     if (aiAgentSession && aiAgentSession.active) {
+      if (aiAgentSession.member) {
+        if (!memberChat(ctx,userId)) return;
+        const prompt=String(msg.text || msg.caption || '').trim();
+        if (!msg.document && isNaturalAiCancelIntent(prompt) && !botIntent(prompt)) {
+          aiAgentSessions.delete(userId);
+          const sent=await ctx.reply(AI_MODE_CLOSED_TEXT);
+          if (sent?.message_id) deleteMsgBackground(ctx,chatId,msg.message_id);
+          return;
+        }
+        void memberTurn(ctx,userId,prompt,aiAgentSession).catch(()=>{});
+        return;
+      }
       if (!isAuthorizedAiAdmin(ctx, userId)) {
         aiAgentSessions.delete(Number(userId));
         const denied = await sendApSetupMessage(

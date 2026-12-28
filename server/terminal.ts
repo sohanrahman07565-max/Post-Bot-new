@@ -1104,7 +1104,8 @@ function triesToModifyCoreBotFiles(rawCmd: string, cwd: string): boolean {
 export async function extractZipToFolder(
   zipFilePath: string,
   folderName: string,
-  ownerUserId?: string | number
+  ownerUserId?: string | number,
+  memberUpload = false
 ): Promise<{ ok: boolean; targetDir?: string; folderName?: string; files?: string[]; error?: string }> {
   const safeZip = path.resolve(zipFilePath);
   if (!fs.existsSync(safeZip)) {
@@ -1126,6 +1127,7 @@ export async function extractZipToFolder(
     'zp, td = sys.argv[1], os.path.realpath(sys.argv[2]); ' +
     'zf = zipfile.ZipFile(zp, "r"); ' +
     'bad = [n for n in zf.namelist() if os.path.isabs(n) or not os.path.realpath(os.path.join(td, n)).startswith(td + os.sep) and os.path.realpath(os.path.join(td, n)) != td]; ' +
+    (memberUpload ? 'bad = bad or len(zf.infolist()) > 2000 or sum(i.file_size for i in zf.infolist()) > 52428800 or any(i.flag_bits & 1 or (i.external_attr >> 16) & 61440 == 40960 for i in zf.infolist()); ' : '') +
     'print("BAD" if bad else "OK"); ' +
     'sys.exit(2 if bad else 0); ' +
     '';
