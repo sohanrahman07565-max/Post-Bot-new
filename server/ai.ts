@@ -2853,7 +2853,7 @@ export async function runMultiProviderAgentTurn(params: {
     const waiting = /please wait|one moment|hang on|bear with me|একটু অপেক্ষা|অপেক্ষা করুন|এক মুহূর্ত|ope[kc]+ha|opeksha|ektu wait/i.test(text);
     const acting = /checking|starting|running|installing|looking into|i.ll (?:check|start|run)|করছি|খুঁজছি|দেখছি|করব|করা হবে|korchi|korsi|korchhi|kortesi|kore (?:nichchi|nicchi|nechi)|kora hobe|korbo/i.test(text);
     const fileDeleteIntent = /(?:delete|remove|erase|unlink|rm)\b.{0,90}(?:file|folder|directory|ফাইল|ফোল্ডার)|(?:file|folder|directory|ফাইল|ফোল্ডার).{0,90}(?:delete|remove|erase|unlink|ডিলিট|মুছে|মুছ|সরাও)|(?:ডিলিট|মুছে|মুছ|সরাও).{0,60}(?:ফাইল|ফোল্ডার)/i.test(cleanPrompt);
-    const userCountIntent = /(?:how many|count|total|number of).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
+    const userCountIntent = /(?:how many|count|total|number of|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
     const refusal = /(?:i\s+(?:cannot|can't|can not|am unable to)|not able to).{0,100}(?:delete|remove|run|execute|terminal|command|file|files|user count|users?)|(?:ফাইল|ফোল্ডার|কমান্ড|টার্মিনাল).{0,40}(?:পারি না|পারব না|সম্ভব না|করতে পারি না)|(?:পারি না|পারব না).{0,40}(?:ফাইল|ফোল্ডার|ডিলিট|মুছ|কমান্ড|টার্মিনাল)|(?:profile|প্রোফাইল).{0,50}(?:delete|remove|ডিলিট|মুছ)/i.test(text);
     const refusedSupportedAction = refusal && ((fileDeleteIntent && (toolSchemaMap.has('run_terminal_command') || toolSchemaMap.has('manage_project_file'))) || (userCountIntent && toolSchemaMap.has('list_users')));
     if (refusedSupportedAction) {
@@ -2883,7 +2883,7 @@ export async function runMultiProviderAgentTurn(params: {
 
   // Resolve the most common factual count request deterministically. This prevents
   // small local models from answering with guesses or claiming the database is hidden.
-  const asksUserCount = /(?:how many|count|total|number of).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
+  const asksUserCount = /(?:how many|count|total|number of|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo).{0,40}(?:users?|members?)|(?:users?|members?).{0,40}(?:how many|count|total|number|koyjon|koijon|koyta|koyti|koita|koto|kotogula|kotogulo)|(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা).{0,30}(?:ইউজার|ব্যবহারকারী|সদস্য)|(?:ইউজার|ব্যবহারকারী|সদস্য).{0,30}(?:কতজন|কয়জন|কয়টা|কয়টি|কতগুলো|কতগুলি|কত|মোট|সংখ্যা)/i.test(cleanPrompt);
   if (asksUserCount && toolSchemaMap.has('list_users')) {
     await runTool('list_users', { filter: 'all', limit: 1 });
   }
