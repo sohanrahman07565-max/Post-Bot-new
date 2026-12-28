@@ -7687,7 +7687,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       parameters: {
         type: Type.OBJECT,
         properties: {
-          command: { type: Type.STRING, description: 'Foreground diagnostic, build or install command.' }
+          command: { type: Type.STRING, description: 'A real foreground shell command in the selected isolated project. Supports inspection, normal file operations including delete, Git, npm, Python and diagnostics. Use relative paths; never target host paths or print secrets.' }
         },
         required: ['command']
       }
