@@ -2647,6 +2647,8 @@ export async function runMultiProviderAgentTurn(params: {
   const agentSystemInstruction = [
     params.systemInstruction,
     'Understand colloquial Bangladeshi Bengali, Banglish and mixed English. Interpret spelling variants and use the recent conversation. “ওইটা” refers to a clear recent target only. Distinguish বটটা অফ করো (stop my managed bot), বটটা অফ কেন (diagnose only), বন্ধ করো না (do not stop) and বটটা চলছে কি (check status). Never infer permission to change state from a question or negation. If ambiguous ask one specific short question.',
+    ...(params.toolDeclarations.length ? [
+    'For a supplied GitHub repository, use the actual link and inspect the real files. Never invent filenames, request backups before checking access, or explain shell basics in place of execution.',
     'TOOL-FIRST FACTS: When the admin asks for live bot data, user counts, user/member details, status, settings, channels, groups, logs or project state, call the matching real tool before answering. For total registered users call list_users with filter="all" and limit=1; use totalUsersCount, activeUsersCount and bannedUsersCount from the result. Never guess or claim that the data is unavailable when the tool exists.',
     'REAL TERMINAL CAPABILITY: run_terminal_command is a real foreground shell in the admin’s isolated project workspace. Use it for ordinary Linux commands, inspect/search/edit/copy/move/delete project files, Git, Node/npm, Python and diagnostics. It is not the host root shell. Use the selected project and relative paths; do not tell the admin to open Profile or manually delete a file when the workspace tool can do it.',
     'FILE OPERATIONS: Do not refuse normal operations on files inside the admin’s own isolated workspace. For a requested file deletion, identify the exact project-relative target first, then ask one concise confirmation for irreversible deletion using ask_inline_question; after confirmation run rm -- with the exact single-file path and verify that it no longer exists. Never use a broad wildcard or blind recursive deletion. Main bot source, host .env, database and paths outside the isolated workspace remain protected by the runtime; explain that specific boundary rather than giving a generic refusal.',
@@ -2657,6 +2659,7 @@ export async function runMultiProviderAgentTurn(params: {
     params.toolDeclarations.length ? 'For every tool call write progress_text yourself. Describe the purpose of this step in one short natural phrase in the user’s language. For example, “Inspecting project settings” when reading package.json, or “বটটি আগে থেকেই চলছে কি না দেখছি” when checking processes. Adapt each phrase to the actual action and verified results. Never include step numbers, tool identifiers, command flags or paths. No plans, reasoning, commands, private data, IDs, URLs, credentials, message contents or claims of success. Never put progress_text in the final reply.' : '',
     'Use one tool at a time. Wait for its result before deciding the next action. Never repeat a completed action. A stillRunning, timedOut or uncertain result does not confirm completion.',
     'TOOL RESULT TRUTH: Never claim a download, upload, admin change, file edit, bot operation or other action succeeded unless its tool result explicitly confirms success. If a tool returns ok=false, report its exact error, stage and diagnostic in the admin’s language. Do not invent a cause, hide the failure, or claim completion.',
+    ] : []),
     (hasBengaliScript(cleanPrompt) || requestsBengali(cleanPrompt)) && !hasExplicitEnglishRequest(cleanPrompt)
       ? 'CRITICAL LANGUAGE LOCK: The admin wrote in Bengali (বাংলা). Use natural Bangladeshi Bengali script for replies, progress_text, questions and all answer options. Preserve code, file names and exact identifiers. Never reply in Korean, Chinese, Japanese, or unrelated foreign languages.'
       : hasAudio
@@ -2847,7 +2850,7 @@ export async function runMultiProviderAgentTurn(params: {
   // A promise to work later is not a completed turn. Give the model one
   // correction only before any tool has run, so no action can be replayed.
   let promptedForAction = false;
-  const actionReminder = 'A tool-backed action or live data lookup was requested. Do not give a generic refusal or direct the admin to Profile. Use the available tool now. For user counts call list_users (filter="all", limit=1). For the admin’s own project files use manage_project_file or run_terminal_command in the isolated workspace. For irreversible deletion confirm the exact target once, then act and verify. Explain only a real permission or workspace boundary returned by the tool.';
+  const actionReminder = 'No tool ran. A tool-backed action or live data lookup was requested. Do not give a generic refusal or direct the admin to Profile. Use the available tool now. For user counts call list_users (filter="all", limit=1). For the admin’s own project files use manage_project_file or run_terminal_command in the isolated workspace. For irreversible deletion confirm the exact target once, then act and verify. Explain only a real permission or workspace boundary returned by the tool.';
   function needsAction(text: string) {
     if (!agentTools.length || toolOutcomeLog.length || !text || finalOnly) return false;
     const waiting = /please wait|one moment|hang on|bear with me|একটু অপেক্ষা|অপেক্ষা করুন|এক মুহূর্ত|ope[kc]+ha|opeksha|ektu wait/i.test(text);
@@ -3540,6 +3543,11 @@ export async function runMultiProviderAgentTurn(params: {
   }
 
   if (toolOutcomeLog.length) {
+    const only=toolOutcomeLog[0];
+    if (toolOutcomeLog.length===1 && only.tool==='list_users' && only.result?.ok &&
+        Number.isInteger(only.result.totalUsersCount) && /^(?:user koto|মোট ইউজার|ইউজার কতজন)[?।!]*$/i.test(cleanPrompt.trim())) {
+      return {text:'মোট ইউজার '+only.result.totalUsersCount,exited:false,providerUsed:null,allFailed:false,allQuotaExhausted:false};
+    }
     const bn = hasBengaliScript(cleanPrompt) || !cleanPrompt;
     const lines = toolOutcomeLog.slice(-5).map(({ tool, result }) => {
       const icon = result?.stillRunning || result?.uncertain || result?.timedOut ? '⏳' : result?.ok === true ? '✅' : result?.ok === false ? '❌' : '•';

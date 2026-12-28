@@ -269,7 +269,13 @@ test('AI waits for one owner answer, resumes the tool chain and cancels stale qu
   await settle();
   assert.equal(menus.length, 3);
   assert.match(JSON.parse(requests[6].messages.at(-1).content).error, /ordinary text/);
-  await send('clone my repo https://github.com/example/test');
+  await send('https://github.com/example/test');
+  await settle();
+  assert.equal(requests.length,7);
+  await send('ক্লোন করে রান করো না');
+  await settle();
+  assert.equal(requests.length,7);
+  await send('explain git clone my repo workflow');
   await settle();
   assert.equal(menus.length,3);
   assert.equal(JSON.parse(requests[8].messages.at(-1).content).skipped,true);

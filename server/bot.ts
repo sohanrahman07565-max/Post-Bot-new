@@ -1,3 +1,4 @@
+import {handleRepository, type RepositoryContext} from './githubProject.ts';
 import {memberChat,memberRequest,ownBot,verifyMemberTarget} from './memberAi.ts';
 import { pendingWake, wakeInstaBox } from './instabox.ts';
 import { automate, botIntent, parseFormatAnswer, type MediaChoice } from './automation.ts';
@@ -6111,7 +6112,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
     return hadInstr || hadSub;
   }
 
-  type AgentSession = { member?:boolean; waitingLink?:boolean; awaitToken?:boolean; media?: {chatId:number; at:number; mode:MediaChoice}; active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> };
+  type AgentSession = RepositoryContext & { member?:boolean; waitingLink?:boolean; awaitToken?:boolean; media?: {chatId:number; at:number; mode:MediaChoice}; active: boolean; history: Array<{ role: 'user' | 'model'; text: string }> };
   type Answer = { answer: string; index?: number } | { cancelled: true; expired?: boolean };
   const pendingQuestions = new Map<number, {
     id: string; chatId: number; messageId: number; options: string[];
@@ -10837,6 +10838,20 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
         }
         prompt = prepared;
       }
+      if (!audio && !zip && !ctx.message?.document && memberChat(ctx,userId) && isAuthorizedAiAdmin(ctx,userId,'admins')) {
+        const current=()=>aiAgentSessions.get(userId)===session && isAuthorizedAiAdmin(ctx,userId,'admins');
+        const sensitive=session.repo?.token && /^\d{6,12}:[A-Za-z0-9_-]{25,}$/.test(prompt.trim());
+        if(sensitive) deleteMsgBackground(ctx,userId,ctx.message.message_id);
+        const answer=await handleRepository(userId,session,prompt,ctx.message,false,
+          stage=>tracker.setPhase('working',stage),current);
+        if (answer!==undefined) {
+          tracker.cleanup();
+          if (!current() || !answer) return;
+          const sent=await ctx.reply(answer);
+          if (!sensitive && sent?.message_id) deleteMsgBackground(ctx,userId,ctx.message.message_id);
+          return;
+        }
+      } else {session.repo=undefined;session.pendingClone=undefined;}
       const plain = Boolean(instaBox) && !automationEnabled && !audio && !zip && !ctx.message?.document &&
         !ctx.message?.reply_to_message && isAuthorizedAiAdmin(ctx,userId);
       const reply = plain && quickBoxReply(prompt);
@@ -12861,6 +12876,14 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (!token && sent?.message_id) deleteMsgBackground(ctx,uid,ctx.message.message_id);
     };
     try {
+      if (!doc) {
+        const answer=await handleRepository(uid,session,prompt,ctx.message,true,
+          stage=>tracker.setPhase('working',stage),current);
+        if (answer!==undefined) {
+          session.awaitToken=false;
+          return finish(answer);
+        }
+      } else {session.repo=undefined;session.pendingClone=undefined;}
       if (token) {
         if (token!==prompt.trim() || !session.awaitToken) return finish('টোকেন সংরক্ষণ করিনি। আগে নিজের বট চালানোর নির্দেশ দিন।');
         session.awaitToken=false;
@@ -12942,7 +12965,7 @@ export function configureBotHandlers(bot: Telegraf<any>): void {
       if (!current()) return;
       const input=redactSecrets(prompt).slice(0,3500);
       const result=await runMultiProviderAgentTurn({
-        systemInstruction:'You are the ordinary member chat assistant. Reply conversationally in Bengali or the requested language. No admin access or tools. Never claim an action was taken. Explain that users can ask to create a post, download a video, add a channel or group with a post link, or run their own bot from a ZIP. Never request passwords or credentials.',
+        systemInstruction:'You are the ordinary member chat assistant. Reply conversationally in Bengali or the requested language. No admin access or tools. Never claim an action was taken. Explain that users can ask to create a post, download a video, add a channel or group with a post link, or run their own bot from a ZIP or public GitHub repository on the isolated worker. Never request passwords or credentials.',
         history:session.history.slice(-6),userPrompt:input,audioInput:null,toolDeclarations:[],
         executeTool:async()=>({ok:false,error:'No tools available'}),isCancelled:()=>!current()
       });
