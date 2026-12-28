@@ -11,7 +11,7 @@ process.env.AI_INBOX_CONFIG_PATH = join(dir, 'ai.json');
 process.env.AP_CONFIG_PATH = join(dir, 'ap.json');
 process.env.ADMIN_IDS = '111';
 const { db, upsertAiProviderConfig } = await import('../server/db.ts');
-const { runMultiProviderAgentTurn } = await import('../server/ai.ts');
+const { runMultiProviderAgentTurn, boxTools } = await import('../server/ai.ts');
 upsertAiProviderConfig({ provider: 'openai', apiKey: 'mock-test-only', enabled: true });
 test.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
 
@@ -445,4 +445,44 @@ test('terminal progress uses natural narration or a purpose-specific safe fallba
   });
   assert.deepEqual(steps, ['Inspecting ZIP file', 'Inspecting project settings', 'Installing the libraries for your bot']);
   assert.equal(calls, 4);
+});
+
+
+test('compact InstaBox tools include user lookup for Bengali/Banglish count requests', () => {
+  const tools = [
+    'ask_inline_question','exit_ai_agent','get_bot_status','list_users','get_user_details',
+    'run_terminal_command','manage_project_file','manage_user_bot','send_workspace_file'
+  ].map(name => ({ function: { name } }));
+  for (const prompt of ['আমাদের বটে ইউজার কতজন?', 'amader bot e koyjon user ache?', 'user kotogula']) {
+    const selected = boxTools(tools, prompt).map(t => t.function.name);
+    assert.ok(selected.includes('list_users'), prompt);
+  }
+});
+
+test('compact InstaBox tools include terminal and project tools for natural file deletion requests', () => {
+  const tools = [
+    'ask_inline_question','exit_ai_agent','get_bot_status','list_users',
+    'run_terminal_command','manage_project_file','manage_user_bot','send_workspace_file'
+  ].map(name => ({ function: { name } }));
+  for (const prompt of ['এই ফাইলটা মুছে দাও', 'amar project er package.json delete kore dao', 'delete this file']) {
+    const selected = boxTools(tools, prompt).map(t => t.function.name);
+    assert.ok(selected.includes('run_terminal_command'), prompt);
+    assert.ok(selected.includes('manage_project_file'), prompt);
+  }
+});
+
+test('Bengali user-count questions fetch exact totals from the database tool before answering', async t => {
+  let executed: any = null;
+  t.mock.method(globalThis, 'fetch', async () => reply());
+  const result = await runMultiProviderAgentTurn({
+    ...input,
+    userPrompt: 'আমাদের বটে ইউজার কতজন?',
+    toolDeclarations: [{ name: 'list_users' }],
+    executeTool: async (name, args) => {
+      executed = { name, args };
+      return { ok: true, totalUsersCount: 37, activeUsersCount: 35, bannedUsersCount: 2, users: [] };
+    }
+  });
+  assert.deepEqual(executed, { name: 'list_users', args: { filter: 'all', limit: 1 } });
+  assert.equal(result.text, 'All checks finished.');
 });
