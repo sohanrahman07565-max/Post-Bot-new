@@ -559,3 +559,30 @@ test('long local histories retain the original task and matched call/result pair
   assert.ok(messages.length<=10);
   for(let i=2;i<messages.length;i+=2) assert.equal(messages[i].tool_calls[0].id,messages[i+1].tool_call_id);
 });
+
+test('crash and native build diagnostics survive noisy tails without sending secrets or retrying installs',async t=>{
+  const seen:any[]=[];
+  const ran:string[]=[];
+  t.mock.method(globalThis,'fetch',async(_url:string,init:any)=>{
+    const last=JSON.parse(init.body).messages.at(-1);
+    if(last.role==='tool') seen.push(JSON.parse(last.content));
+    if(!seen.length) return reply('manage_user_bot',{action:'start'});
+    return reply('run_terminal_command',{command:seen.length===2?'node -v':'npm install'});
+  });
+  const result=await runMultiProviderAgentTurn({...input,userPrompt:'বটটা ঠিক করো',
+    toolDeclarations:[{name:'manage_user_bot'},{name:'run_terminal_command'}],
+    executeTool:async(name,args)=>{
+      ran.push(args.command||name);
+      if(name==='manage_user_bot') return {ok:false,status:'crashed',exitCode:1,logs:[
+        "Error: Cannot find module 'better-sqlite3'",'sensitive-value'.repeat(200)]};
+      if(args.command==='node -v') return {ok:true,exitCode:0,stdout:'v24'};
+      return {ok:false,exitCode:1,stderr:'gyp ERR! build error\n'+'sensitive-value'.repeat(200)};
+    }});
+  assert.deepEqual(ran,['manage_user_bot','npm install','node -v']);
+  assert.match(seen[1].guidance,/Preserve the database/);
+  assert.equal(seen[3].cached,true);
+  assert.match(result.text,/better-sqlite3/);
+  assert.match(result.text,/node-gyp/);
+  assert.match(result.text,/বারবার/);
+  assert.doesNotMatch(result.text,/sensitive-value/);
+});

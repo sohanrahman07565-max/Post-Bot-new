@@ -1,3 +1,4 @@
+import {diagnose} from './agentDiagnostics.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
@@ -54,7 +55,7 @@ export function repositoryRequest(session:RepositoryContext, prompt:string, msg:
 async function shell(dir:string,command:string) {
   const child=launchSandbox(sandboxPlan(getTerminalHomeDir(),dir,command,false));
   let tail='';
-  for(const stream of [child.stdout,child.stderr]) stream.on('data',b=>{tail=(tail+b).slice(-2048)});
+  for(const stream of [child.stdout,child.stderr]) stream.on('data',b=>{tail=(tail+b).slice(-64000)});
   child.stdin.on('error',()=>{});
   if(!workerEnabled()) child.stdin.end();
   const timer=setTimeout(()=>{void removeSandbox(child); child.kill('SIGTERM')},180000);
@@ -65,7 +66,7 @@ async function shell(dir:string,command:string) {
     });
     return code===0 ? '' : /repository not found|authentication failed|could not read username/i.test(tail)
       ? 'রিপো পাওয়া যায়নি বা প্রাইভেট। লিংক যাচাই করুন অথবা ZIP দিন।'
-      : /no space left/i.test(tail)?'সার্ভারে জায়গা নেই।':'কমান্ড ব্যর্থ হয়েছে (exit '+String(code)+')।';
+      : (diagnose({output:tail})?.bn || 'কমান্ড ব্যর্থ হয়েছে')+' (exit '+String(code)+')।';
   } finally {clearTimeout(timer)}
 }
 
@@ -140,6 +141,8 @@ export async function handleRepository(uid:number,session:RepositoryContext,prom
     const projectKey='member_'+createHash('sha256').update(folder).digest('hex').slice(0,16);
     const result=await runtime.start({action:'start',actor:{id:owner,name:'GitHub project'},projectFolder:folder,projectKey,command});
     if(result.ok && result.status==='running') return job.slug+(result.alreadyRunning?' আগে থেকেই চলছে।':' এর প্রসেস চলছে।')+' ('+command+')';
+    const cause=diagnose(result);
+    if(cause) return job.slug+' চালু নিশ্চিত হয়নি। '+cause.bn+'।';
     return job.slug+' চালু নিশ্চিত হয়নি। '+(result.status==='crashed'?'প্রসেস বন্ধ হয়ে গেছে।':'রানারের অবস্থা ও লগ দেখুন।');
   } catch {return stage+' সম্পন্ন হয়নি। রানার ও প্রজেক্ট ফাইল পরীক্ষা করুন।'}
 }

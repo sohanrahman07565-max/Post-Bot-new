@@ -1,3 +1,4 @@
+import {diagnose, recoveryHint} from './agentDiagnostics.ts';
 import {compactTurns, observe, reviewReply, type Observation} from './agentLoop.ts';
 import { maskAdminSecrets } from './adminGemini.ts';
 import type { BroadcastJob } from './broadcast.ts';
@@ -94,7 +95,8 @@ function describeCommand(command: string): string {
   if (/\b(?:package\.json|tsconfig\.json|pyproject\.toml|requirements\.txt|config\.\w+)\b/.test(cmd)) return 'Inspecting project settings';
   if (/\b(?:ls|find|tree|pwd|cd)\b/.test(cmd)) return 'Checking the project folder';
   if (/\b(?:cat|head|tail|grep|rg)\b/.test(cmd)) return 'Inspecting project files';
-  return 'Working on the project';
+  if (/\b(?:node|npm|python3?|make|gcc|g\+\+)\s+(?:-v|--version)/.test(cmd)) return 'Checking runtime and build tools';
+  return 'Running a project command';
 }
 
 export function describeAiToolAction(toolName?: string, args: Record<string, unknown> = {}): string {
@@ -2560,7 +2562,7 @@ export async function runMultiProviderAgentTurn(params: {
   allQuotaExhausted: boolean;
 }> {
   const steps:Observation[]=[];
-  const toolOutcomeLog: Array<{ tool: string; result: any }> = [];
+  const toolOutcomeLog: Array<{ tool: string; result: any; label:string }> = [];
   const compactToolResultForAi = (raw: any, maxChars = 3000): any => {
     if (raw === null || raw === undefined) return { ok: true, summary: '(empty)' };
     if (typeof raw !== 'object') {
@@ -2756,6 +2758,7 @@ export async function runMultiProviderAgentTurn(params: {
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value;
   let repeats = 0;
   let stopped = false;
+  let stopCause:'repeat'|'limit'|'unchanged'|undefined;
   let revision = 0;
   const maxTools = 32;
   let finalOnly = false;
@@ -2791,11 +2794,15 @@ export async function runMultiProviderAgentTurn(params: {
       failureRevision.delete(key);
     }
     if (results.has(key) && !liveRead) {
+      const previous=results.get(key);
       if (++repeats >= 3) {
+        stopCause='repeat';
         stopped = true;
         throw new Error('Repeated tool loop');
       }
-      return results.get(key);
+      if (previous?.ok===false || previous?.uncertain)
+        return {...previous,cached:true,guidance:'Repeated call blocked. '+recoveryHint(previous)};
+      return previous;
     }
     repeats = 0;
     params.onActivity?.({
@@ -2817,7 +2824,9 @@ export async function runMultiProviderAgentTurn(params: {
       result.processes.length===1 && result.processes[0].status==='running') observation.status='running';
     steps.push(observation);
     if(toolSchemaMap.has(name)) params.onObservation?.(observation);
-    if (observation.state==='ok' && ((!read && !liveRead) || (name === 'run_terminal_command' && /^cd\s/.test(args.command)))) revision++;
+    const versionCheck=name==='run_terminal_command' &&
+      /^(?:(?:node|npm|python3?|g\+\+|make|gcc)\s+(?:-v|--version)|npm\s+(?:ls|list|view)(?:\s+[\w.@/-]+)*)\s*$/.test(String(args.command||'').trim());
+    if (observation.state==='ok' && ((!read && !liveRead && !versionCheck) || (name === 'run_terminal_command' && /^cd\s/.test(args.command)))) revision++;
     // Preserve failure tails and process state even for verbose installers.
     // A generic JSON prefix can drop stderr, exit status or the latest logs.
     const tail = (value: unknown, limit: number) => String(value ?? '').slice(-limit);
@@ -2832,6 +2841,12 @@ export async function runMultiProviderAgentTurn(params: {
       pid:result?.pid, exitCode:result?.exitCode, error:tail(result?.error,400),
       logs:tail(result?.logs?.join('\n'),2000)
     } : compactToolResultForAi(result);
+    const failedProject=observation.state==='failed' &&
+      (name==='run_terminal_command' || name==='manage_user_bot');
+    if(failedProject) {
+      compact.diagnostic=diagnose(result);
+      compact.guidance=recoveryHint(compact);
+    }
     if (observation.state==='unknown') {
       Object.assign(compact,{uncertain:true,guidance:'Outcome unconfirmed. Check state read-only. Do not issue the operation again.'});
     } else if(observation.state==='failed') compact.ok=false;
@@ -2848,16 +2863,17 @@ export async function runMultiProviderAgentTurn(params: {
       // uncertain write, a broadcast, or a successful start on failover.
       if (observation.state==='failed' && !result?.skipped &&
           (name === 'run_terminal_command' || name === 'manage_user_bot')) {
-        Object.assign(compact, {guidance:'Correct the reported problem before retrying.'});
+
         failureRevision.set(key, revision);
       }
       results.set(key, compact);
     }
     if (staleReads >= 2 || toolOutcomeLog.length + 1 === maxTools) {
+      stopCause=staleReads>=2?'unchanged':'limit';
       finalOnly = true;
       Object.assign(compact, {guidance:'Give your final answer now. Explain the latest verified result, any failure and the next step. Do not call more tools.'});
     }
-    toolOutcomeLog.push({ tool: name, result: compact });
+    toolOutcomeLog.push({ tool: name, result: compact, label:describeAiToolAction(name,args) });
     return compact;
   };
   // A promise to work later is not a completed turn. Give the model one
@@ -3562,7 +3578,11 @@ export async function runMultiProviderAgentTurn(params: {
       return {text:'মোট ইউজার '+only.result.totalUsersCount,exited:false,providerUsed:null,allFailed:false,allQuotaExhausted:false};
     }
     const bn = hasBengaliScript(cleanPrompt) || !cleanPrompt;
-    const lines = toolOutcomeLog.slice(-5).map(({ tool, result }) => {
+    const recent=toolOutcomeLog.slice(-5);
+    const failure=toolOutcomeLog.filter(e=>e.result?.ok===false && e.result.diagnostic).at(-1);
+    if(failure && !recent.includes(failure)) recent.unshift(failure);
+    const lines = recent.map(({ tool, result, label }) => {
+      const detail=bn ? result?.diagnostic?.bn : result?.diagnostic?.en;
       const icon = result?.stillRunning || result?.uncertain || result?.timedOut ? '⏳' : result?.ok === true ? '✅' : result?.ok === false ? '❌' : '•';
       if (tool === 'manage_user_bot') {
         const status = result?.status;
@@ -3572,30 +3592,22 @@ export async function runMultiProviderAgentTurn(params: {
           : Array.isArray(result?.processes) ? (bn ? 'প্রসেসের সংখ্যা ' : 'Process count ') + result.processes.length
           : (bn ? 'বটের অবস্থা যাচাই করা যায়নি' : 'Could not confirm bot status');
         return (status === 'crashed' ? '❌' : icon) + ' ' + summary +
-          (Number.isInteger(result?.exitCode) ? ' (exit ' + result.exitCode + ')' : '');
+          (Number.isInteger(result?.exitCode) ? ' (exit ' + result.exitCode + ')' : '') +
+          (detail ? ' — '+detail : '');
       }
       if (tool === 'run_terminal_command' && result?.ok === false) {
-        // Never relay raw commands, stderr, or project secrets into Telegram.
-        const detail = [result.stderr, result.output, result.error].join(' ');
-        const cause = /ETARGET|No matching version found/i.test(detail)
-          ? (bn ? 'প্যাকেজের চাওয়া ভার্সন পাওয়া যায়নি' : 'Requested package version unavailable')
-          : /no such file|not a directory|cannot find module/i.test(detail)
-          ? (bn ? 'ফাইল বা ফোল্ডার পাওয়া যায়নি' : 'File or folder missing')
-          : /permission denied|access denied/i.test(detail)
-          ? (bn ? 'অনুমতি নেই' : 'Permission denied')
-          : /docker|sandbox/i.test(detail)
-          ? (bn ? 'Docker চালু করা যায়নি' : 'Docker could not start')
-          : /command not found/i.test(detail)
-          ? (bn ? 'কমান্ডটি ইনস্টল নেই' : 'Command not installed')
-          : (bn ? 'টার্মিনাল কমান্ড ব্যর্থ হয়েছে' : 'Terminal command failed');
-        return icon + ' ' + cause + (Number.isInteger(result.exitCode) ? ' (exit ' + result.exitCode + ')' : '');
+        const cause=detail || (bn?'টার্মিনাল কমান্ড ব্যর্থ হয়েছে, কারণ নিশ্চিত নয়':'Terminal command failed, cause unknown');
+        return icon+' '+label+' — '+cause+(Number.isInteger(result.exitCode)?' (exit '+result.exitCode+')':'');
       }
-      return icon + ' ' + describeAiToolAction(tool);
+      return icon+' '+label;
     });
     const reason = unverifiable
       ? (bn ? 'কাজ শেষ হয়েছে বলে যাচাই করতে পারিনি।' : 'Could not verify completion.')
       : stopped
-      ? (bn ? 'পুনরাবৃত্তি বা ধাপের সীমায় থেমেছি।' : 'Stopped at the repeat or step limit.')
+      ? stopCause==='repeat' ? (bn?'একই কাজ বারবার চাওয়ায় থেমেছি।':'Stopped repeated tool calls.')
+        : stopCause==='unchanged' ? (bn?'একই ফল বারবার এসেছে।':'Stopped after unchanged results.')
+        : stopCause==='limit' ? (bn?'ধাপের সীমায় পৌঁছেছি।':'Stopped at the step limit.')
+        : (bn?'কাজ থেমেছে।':'Stopped.')
       : (bn ? 'এআই শেষ উত্তর দিতে পারেনি।' : 'The AI could not finish the reply.');
     return {
       text: [reason, bn ? 'সাম্প্রতিক টুলের ফল' : 'Recent tool results', ...new Set(lines)].join('\n'),
