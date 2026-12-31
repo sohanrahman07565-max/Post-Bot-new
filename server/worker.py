@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess as sp
 import sys
 import time
@@ -27,17 +28,24 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def api(cfg, action=''):
-    headers = {'X-API-Key': cfg['key'], 'Content-Type': 'application/json'}
+    headers = {'Accept': 'application/json', 'X-API-Key': cfg['key'], 'Content-Type': 'application/json'}
     if action:
         headers['Idempotency-Key'] = str(uuid.uuid4())
     request = urllib.request.Request('https://api.instabox.sh/v1/machines/' + cfg['id'] + action,
                                      b'{}' if action else None, headers)
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as r:
+            if r.headers.get('cf-mitigated') == 'challenge' or 'text/html' in r.headers.get('Content-Type', '').lower():
+                sys.exit('InstaBox API: verification or HTML response. Check provider access.')
             return {} if action else json.load(r)
     except urllib.error.HTTPError as e:
-        if e.code == 409:
-            body = json.loads(e.read() or '{}')
+        if e.headers.get('cf-mitigated') == 'challenge' or 'text/html' in e.headers.get('Content-Type', '').lower():
+            sys.exit(f'InstaBox API: verification or HTML response (HTTP {e.code}).')
+        if e.code in (409, 429):
+            try:
+                body = json.loads(e.read() or '{}')
+            except ValueError:
+                body = {}
             delay = e.headers.get('Retry-After') or body.get('retryAfterSeconds')
             if delay and str(delay).isdigit():
                 sys.exit(f'InstaBox cooldown. Try again in {delay} seconds.')
@@ -78,6 +86,31 @@ def cli(cfg, *args, **opts):
     return sp.run([CLI, 'ssh', cfg['id'], '--', *args], env=env, **opts)
 
 
+def prepare_terminal(cfg, remote):
+    # The CLI wakes idle machines. Only repeat the idempotent mkdir for
+    # explicitly stopped machines, never replay a user's command.
+    for attempt in range(2):
+        try:
+            result = cli(cfg, 'mkdir', '-p', remote, capture_output=True, timeout=100)
+        except sp.TimeoutExpired:
+            sys.exit('InstaBox SSH: connection timed out before command execution.')
+        except FileNotFoundError:
+            sys.exit('InstaBox SSH: instabox CLI is missing on the bot host.')
+        output = (result.stderr + result.stdout).lower()
+        if any(marker in output for marker in (b'<!doctype html', b'<html', b'just a moment...', b'challenges.cloudflare.com')):
+            sys.exit('InstaBox SSH: verification or HTML response. Command not sent.')
+        if result.returncode == 0:
+            return
+        if not attempt and re.search(rb'\b(?:machine[_ ](?:is )?stopped|machine_not_running)\b', output):
+            wake(cfg)
+            continue
+        if b'429' in output or b'rate limit' in output:
+            sys.exit('InstaBox SSH: rate limited. Wait before retrying.')
+        if b'permission denied' in output or b'401' in output or b'403' in output:
+            sys.exit('InstaBox SSH: access denied. Check machine access and project permissions.')
+        sys.exit(f'InstaBox SSH: project setup failed (exit {result.returncode}). Command not sent.')
+
+
 def sync(local, remote, upload):
     # Only regular project files. Never follow links or import devices from a user container.
     pair = [str(local)+'/', REMOTE+remote+'/']
@@ -106,9 +139,9 @@ def run(cfg, plan):
         args.remove('-i')
         args[args.index('--log-driver=none')] = '--log-driver=local'
         args[1:1] = ['-d', '--log-opt=max-size=1m', '--log-opt=max-file=2']
-    wake(cfg)
-    cli(cfg, 'mkdir', '-p', remote, check=True, timeout=30)
     if plan['managed']:
+        wake(cfg)
+        cli(cfg, 'mkdir', '-p', remote, check=True, timeout=30)
         # Reattach to a surviving container without uploading stale local runtime files.
         status = cli(cfg, 'docker','inspect','-f','{{.State.Status}}',plan['name'],
                      capture_output=True,timeout=30)
@@ -117,7 +150,11 @@ def run(cfg, plan):
         if status.stdout.strip() not in (b'running',b'restarting'):
             sync(cwd, remote, True)
     else:
-        sync(cwd, remote, True)
+        prepare_terminal(cfg, remote)
+        try:
+            sync(cwd, remote, True)
+        except (sp.SubprocessError, OSError):
+            sys.exit('InstaBox upload failed. Command not sent.')
     env = {k: os.environ[k] for k in ('TOKEN','BOT_TOKEN','TELEGRAM_BOT_TOKEN') if k in os.environ}
     payload = json.dumps([args, env, plan['name'], plan['managed'], plan.get('prepare')])
     # Send the command and tokens through SSH stdin, never the CLI argv.
@@ -154,7 +191,10 @@ sys.exit(1)
 '''
     result = cli(cfg, 'python3', '-', input=source.encode())
     if not plan['managed']:
-        sync(cwd, remote, False)
+        try:
+            sync(cwd, remote, False)
+        except (sp.SubprocessError, OSError):
+            sys.exit('InstaBox download failed. Command may have run. Check files before retrying.')
     return result.returncode
 
 
@@ -191,6 +231,30 @@ docker build -t dark-team-runner:1 - <<'IMAGE'
         print('Worker paired')
         return
     cfg = credentials()
+    if op == 'terminal-check':
+        if not shutil.which('rsync'):
+            sys.exit('Terminal check: rsync missing on bot host.')
+        if not shutil.which(CLI):
+            sys.exit('Terminal check: instabox CLI missing on bot host.')
+        # Same SSH entry point as interactive commands. No file sync or bot restart.
+        probe = b"""set -eu
+command -v rsync >/dev/null
+echo rsync-ok
+docker image inspect dark-team-runner:1 >/dev/null
+echo image-ok
+test -w /data/dark-runner/projects
+ls /data/dark-runner/projects >/dev/null
+echo ls-ok
+"""
+        result = cli(cfg, 'bash', '-s', input=probe, capture_output=True, timeout=100)
+        lines = result.stdout.splitlines()
+        if result.returncode or b'ls-ok' not in lines:
+            if re.search(rb'<!doctype html|<html|just a moment|challenges.cloudflare.com', result.stderr + result.stdout, re.I):
+                sys.exit('Terminal check: InstaBox SSH returned HTML or a verification page.')
+            stage = 'project access' if b'image-ok' in lines else ('Docker image' if b'rsync-ok' in lines else 'SSH or remote rsync')
+            sys.exit('Terminal check failed: ' + stage)
+        print('InstaBox SSH, rsync, Docker image and remote ls OK')
+        return
     if op == 'transport':
         if sys.argv[2:4] != ['worker','rsync']:
             sys.exit('Invalid transport')
