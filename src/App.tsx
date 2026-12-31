@@ -274,6 +274,17 @@ function readStoredCustomPals(): PaletteItem[] {
   }
 }
 
+async function terminalResponseError(res: Response): Promise<string> {
+  const status = 'HTTP ' + res.status;
+  const challenge = 'Cloudflare verification required (' + status + '). Reopen the app to verify. If this repeats, check Cloudflare events for the terminal API.';
+  if (res.headers.get('cf-mitigated') === 'challenge') return challenge;
+  const type = res.headers.get('content-type') || '';
+  if (/^application\/json\b/i.test(type)) return '';
+  const sample = (await res.text()).slice(0, 4096);
+  if (/challenges\.cloudflare\.com|<title>Just a moment|cf-chl-/i.test(sample)) return challenge;
+  return 'Terminal API returned an unexpected response (' + status + '). Check the connection and reconnect.';
+}
+
 export default function App() {
   // Auth & Gate State
   const [authChecked, setAuthChecked] = useState(false);
@@ -500,6 +511,8 @@ export default function App() {
     Array<{ seq: number; type: 'cmd' | 'stdout' | 'stderr' | 'sys' | 'log'; text: string; ts: string }>
   >([]);
   const [termCmdHistory, setTermCmdHistory] = useState<string[]>([]);
+  const [terminalIssue, setTerminalIssue] = useState('');
+  const terminalPaused = useRef(false);
   const [termInput, setTermInput] = useState('');
   const [termCursorPos, setTermCursorPos] = useState<number>(0);
   const [termFocused, setTermFocused] = useState<boolean>(false);
@@ -615,6 +628,8 @@ export default function App() {
   );
 
   const apiFetch = useCallback(async (url: string, options: RequestInit = {}) => {
+    const terminal = url.startsWith('/api/terminal/');
+    if (terminal && terminalPaused.current) throw new Error('Reconnect the terminal first.');
     const reqEpoch = authEpochRef.current;
     const headers = new Headers(options.headers || {});
     headers.set('X-Requested-With', 'XMLHttpRequest');
@@ -622,11 +637,22 @@ export default function App() {
     if (tok && !headers.has('Authorization')) {
       headers.set('Authorization', `Bearer ${tok}`);
     }
+    if (terminal) headers.set('Accept', 'application/json');
     const res = await fetch(url, {
       ...options,
       credentials: 'same-origin',
       headers
     });
+    if (terminal) {
+      const issue = await terminalResponseError(res);
+      if (issue) {
+        if (reqEpoch === authEpochRef.current) {
+          terminalPaused.current = true;
+          setTerminalIssue(issue);
+        }
+        throw new Error(issue);
+      }
+    }
     if (res.status === 401 && reqEpoch === authEpochRef.current && authenticatedRef.current) {
       authEpochRef.current += 1;
       setInMemorySessionToken(null);
@@ -2106,12 +2132,9 @@ export default function App() {
     if (!can('admins')) return;
     try {
       const resp = await apiFetch('/api/terminal/sessions');
-      const responseText = await resp.text();
-      let data: any = {};
-      try { data = responseText ? JSON.parse(responseText) : {}; } catch {}
+      const data = await resp.json();
       if (!resp.ok) {
-        const responseHint = responseText.replace(/\s+/g, ' ').trim().slice(0, 600);
-        const detail = String(data?.error || responseHint || 'No response details');
+        const detail = String(data?.error || 'No response details');
         setTermLines((prev) => [...prev, {
           seq: termLastSeqRef.current + 0.5,
           type: 'stderr',
@@ -2187,7 +2210,7 @@ export default function App() {
     async (overrideCmd?: string) => {
       const sid = termActiveId;
       const cmdToRun = String(overrideCmd !== undefined ? overrideCmd : termInput).trim();
-      if (!sid) return;
+      if (!sid || terminalPaused.current) return;
       if (!cmdToRun) {
         scrollTerminalToBottom();
         return;
@@ -2201,9 +2224,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ command: cmdToRun })
         });
-        const responseText = await resp.text();
-        let data: any = {};
-        try { data = responseText ? JSON.parse(responseText) : {}; } catch {}
+        const data = await resp.json();
         if (data?.cleared) {
           setTermLines([]);
           termLastSeqRef.current = 0;
@@ -2220,8 +2241,7 @@ export default function App() {
           return;
         }
         if (!resp.ok) {
-          const responseHint = responseText.replace(/\s+/g, ' ').trim().slice(0, 600);
-          const errMsg = String(data?.error || data?.immediateOutput || responseHint || `Request failed (HTTP ${resp.status})`);
+          const errMsg = String(data?.error || data?.immediateOutput || `Request failed (HTTP ${resp.status})`);
           setTermLines((prev) => [
             ...prev,
             { seq: termLastSeqRef.current + 0.5, type: 'stderr', text: errMsg, ts: new Date().toISOString() }
@@ -2424,14 +2444,18 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (cur !== 12 || !termActiveId || !can('admins')) return;
+    if (terminalIssue || cur !== 12 || !termActiveId || !can('admins')) return;
     const activeSess = termSessions.find((s) => s.id === termActiveId);
-    const intervalMs = activeSess && (activeSess.mode === 'tlog' || activeSess.mode === 'running') ? 450 : 1600;
-    const timer = window.setInterval(() => {
-      pollActiveTerminalSession(termActiveId, false);
+    const intervalMs = activeSess && (activeSess.mode === 'tlog' || activeSess.mode === 'running') ? 900 : 5000;
+    let polling = false;
+    const timer = window.setInterval(async () => {
+      if (document.hidden || polling || terminalPaused.current) return;
+      polling = true;
+      try { await pollActiveTerminalSession(termActiveId, false); }
+      finally { polling = false; }
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [cur, termActiveId, termSessions, can, pollActiveTerminalSession]);
+  }, [terminalIssue, cur, termActiveId, termSessions, can, pollActiveTerminalSession]);
 
   // AI Management handlers
   const handleToggleAiEnabled = async () => {
@@ -4155,6 +4179,17 @@ export default function App() {
                         ) : null}
                       </div>
 
+                      {terminalIssue && (
+                        <div role="alert" style={{padding: '10px 14px', color: '#ffb4a8', fontSize: 13}}>
+                          {terminalIssue} Check command history before repeating a command.
+                          <button type="button" style={{display: 'block', padding: '8px 0', color: '#85eac7'}}
+                            onClick={() => {
+                              terminalPaused.current = false;
+                              setTerminalIssue('');
+                              void loadTerminalSessions();
+                            }}>Reconnect</button>
+                        </div>
+                      )}
                       <div className="term-tabs">
                         {termSessions.map((sess) => (
                           <div
