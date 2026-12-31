@@ -2106,8 +2106,20 @@ export default function App() {
     if (!can('admins')) return;
     try {
       const resp = await apiFetch('/api/terminal/sessions');
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) return;
+      const responseText = await resp.text();
+      let data: any = {};
+      try { data = responseText ? JSON.parse(responseText) : {}; } catch {}
+      if (!resp.ok) {
+        const responseHint = responseText.replace(/\\s+/g, ' ').trim().slice(0, 600);
+        const detail = String(data?.error || responseHint || 'No response details');
+        setTermLines((prev) => [...prev, {
+          seq: termLastSeqRef.current + 0.5,
+          type: 'stderr',
+          text: `Terminal API request failed (HTTP ${resp.status}): ${detail}`,
+          ts: new Date().toISOString()
+        }]);
+        return;
+      }
       const list = Array.isArray(data?.sessions) ? data.sessions : [];
       setTermSessions(list);
       const targetId = list.some((s: any) => s.id === termActiveId) ? termActiveId : list[0]?.id || '';
@@ -2189,7 +2201,9 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ command: cmdToRun })
         });
-        const data = await resp.json().catch(() => ({}));
+        const responseText = await resp.text();
+        let data: any = {};
+        try { data = responseText ? JSON.parse(responseText) : {}; } catch {}
         if (data?.cleared) {
           setTermLines([]);
           termLastSeqRef.current = 0;
@@ -2206,7 +2220,8 @@ export default function App() {
           return;
         }
         if (!resp.ok) {
-          const errMsg = String(data?.error || data?.immediateOutput || `Request failed (HTTP ${resp.status})`);
+          const responseHint = responseText.replace(/\\s+/g, ' ').trim().slice(0, 600);
+          const errMsg = String(data?.error || data?.immediateOutput || responseHint || `Request failed (HTTP ${resp.status})`);
           setTermLines((prev) => [
             ...prev,
             { seq: termLastSeqRef.current + 0.5, type: 'stderr', text: errMsg, ts: new Date().toISOString() }
