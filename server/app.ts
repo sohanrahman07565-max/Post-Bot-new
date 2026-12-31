@@ -6,6 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { verifySameOriginMutation } from './requestSecurity.ts';
 import {
   db,
   BOT_START_TIME,
@@ -255,18 +256,7 @@ async function createServer() {
   }
 
   function verifyCsrf(req: express.Request): boolean {
-    if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
-    if (String(req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest') return true;
-    const origin = String(req.headers.origin || '');
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-    if (origin && host) {
-      try {
-        return new URL(origin).host === host;
-      } catch {
-        return false;
-      }
-    }
-    return false;
+    return verifySameOriginMutation(req);
   }
 
   function timingSafeStringMatch(a: string, b: string): boolean {
@@ -432,7 +422,7 @@ async function createServer() {
 
   function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
     if (!verifyCsrf(req)) {
-      res.status(403).json({ error: 'Invalid request origin' });
+      res.status(403).json({ error: 'Invalid request origin', code: 'CSRF_ORIGIN_REJECTED' });
       return;
     }
     const session = resolveAuthSession(req);
@@ -447,7 +437,7 @@ async function createServer() {
   function requirePermission(...perms: AdminPermissionKey[]) {
     return (req: express.Request, res: express.Response, next: express.NextFunction) => {
       if (!verifyCsrf(req)) {
-        res.status(403).json({ error: 'Invalid request origin' });
+        res.status(403).json({ error: 'Invalid request origin', code: 'CSRF_ORIGIN_REJECTED' });
         return;
       }
       const session = resolveAuthSession(req);
@@ -456,7 +446,7 @@ async function createServer() {
         return;
       }
       if (!session.isSuper && !perms.some((p) => Boolean(session.permissions[p]))) {
-        res.status(403).json({ error: 'Insufficient permissions for this action' });
+        res.status(403).json({ error: 'Insufficient permissions for this action', code: 'ADMIN_PERMISSION_REQUIRED', requiredPermissions: perms });
         return;
       }
       (req as any).authAdmin = session;
@@ -510,7 +500,7 @@ async function createServer() {
   app.post('/api/auth/bootstrap', async (req, res) => {
     try {
       if (!verifyCsrf(req)) {
-        res.status(403).json({ error: 'Invalid request origin' });
+        res.status(403).json({ error: 'Invalid request origin', code: 'CSRF_ORIGIN_REJECTED' });
         return;
       }
       const rawAdminId = String(req.body?.adminId || '').trim();
@@ -578,7 +568,7 @@ async function createServer() {
   app.post('/api/auth/login', async (req, res) => {
     try {
       if (!verifyCsrf(req)) {
-        res.status(403).json({ error: 'Invalid request origin' });
+        res.status(403).json({ error: 'Invalid request origin', code: 'CSRF_ORIGIN_REJECTED' });
         return;
       }
       const rawAdminId = String(req.body?.adminId || '').trim();
