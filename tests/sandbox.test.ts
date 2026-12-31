@@ -95,3 +95,29 @@ test('managed setup can use pip --target without a conflicting --user flag',()=>
   assert.ok(!sandboxPlan(home,project,'bash start.sh',true).args.includes('PIP_USER=1'));
   assert.ok(!sandboxPlan(home,project,'pip install --target local sample',false).args.includes('PIP_USER=1'));
 });
+
+test('SQLite builds get temporary memory only on the designated worker',()=>{
+  const old=process.env.USER_BOT_BACKEND;
+  const dir=fs.mkdtempSync(path.join(home,'sqlite-'));
+  try {
+    process.env.USER_BOT_BACKEND='instabox';
+    assert.ok(sandboxPlan(home,dir,'npm ci',false).args.includes('--memory=384m'));
+    fs.writeFileSync(path.join(dir,'package.json'),JSON.stringify({dependencies:{'better-sqlite3':'^11.7.0'}}));
+    for(const command of ['npm ci','npm install','npm rebuild better-sqlite3']){
+      const plan=sandboxPlan(home,dir,command,false);
+      assert.ok(plan.nativeBuild);
+      assert.ok(plan.args.includes('--memory=1024m') && plan.args.includes('--memory-swap=1024m'));
+      assert.ok(plan.args.includes('CFLAGS=-O0 -g0'));
+    }
+    const bot=sandboxPlan(home,dir,'npm start',true);
+    assert.match(bot.prepare!,/SELECT 1/);
+    assert.match(bot.prepare!,/npm rebuild better-sqlite3/);
+    assert.ok(bot.args.includes('--memory=384m'));
+    assert.ok(sandboxPlan(home,dir,'node --version',false).args.includes('--memory=384m'));
+    delete process.env.USER_BOT_BACKEND;
+    assert.ok(sandboxPlan(home,dir,'npm install',false).args.includes('--memory=384m'));
+  } finally {
+    if(old===undefined) delete process.env.USER_BOT_BACKEND;
+    else process.env.USER_BOT_BACKEND=old;
+  }
+});

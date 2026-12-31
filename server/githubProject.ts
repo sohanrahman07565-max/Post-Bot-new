@@ -53,12 +53,13 @@ export function repositoryRequest(session:RepositoryContext, prompt:string, msg:
 }
 
 async function shell(dir:string,command:string) {
-  const child=launchSandbox(sandboxPlan(getTerminalHomeDir(),dir,command,false));
+  const plan=sandboxPlan(getTerminalHomeDir(),dir,command,false);
+  const child=launchSandbox(plan);
   let tail='';
   for(const stream of [child.stdout,child.stderr]) stream.on('data',b=>{tail=(tail+b).slice(-64000)});
   child.stdin.on('error',()=>{});
   if(!workerEnabled()) child.stdin.end();
-  const timer=setTimeout(()=>{void removeSandbox(child); child.kill('SIGTERM')},180000);
+  const timer=setTimeout(()=>{void removeSandbox(child); child.kill('SIGTERM')},plan.nativeBuild?360000:180000);
   try {
     const code=await new Promise(resolve=>{
       child.once('error',()=>resolve(-1));

@@ -19,3 +19,9 @@ test('specific runtime errors take priority over build wrappers',()=>{
     ['Error: Cannot find module xyz','module missing']
   ]) assert.ok(diagnose({logs:[log]})?.en.includes(expected),log);
 });
+
+test('compiler kill takes precedence over generic node-gyp wrapper',()=>{
+  const diagnostic=diagnose({stderr:'cc: fatal error: Killed signal terminated program cc1\ngyp ERR! build error'});
+  assert.match(diagnostic!.en,/possible memory pressure/);
+  assert.match(recoveryHint({diagnostic}),/manage_user_bot/);
+});

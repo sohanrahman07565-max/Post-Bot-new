@@ -100,5 +100,28 @@ class WorkerTests(unittest.TestCase):
             self.assertIn(b'node index.js',source)
 
 
+    def test_native_repair_runs_before_start_in_separate_limited_container(self):
+        name='dark-bot-'+'b'*24
+        plan=dict(cwd='/test',relative='users/123/demo',managed=True,name=name,prepare='probe',
+                  args=['run','--rm','-i','--name',name,'--memory=384m','--memory-swap=384m',
+                        '--log-driver=none','--mount','local','dark-team-runner:1','/bin/bash','-c','watch','runner','npm start'])
+        with patch.object(worker,'wake'), patch.object(worker,'sync'), patch.object(worker,'cli',return_value=subprocess.CompletedProcess([],0,b'exited\n',b'')) as cli:
+            worker.run({'key':'private'},plan)
+            source=cli.call_args.kwargs['input']
+        states=iter(['exited','exited','running'])
+        def docker(args,**kw):
+            return subprocess.CompletedProcess(args,0,next(states) if args[1]=='inspect' else '')
+        with patch.object(subprocess,'run',side_effect=docker) as run, patch.object(subprocess,'call'), self.assertRaises(SystemExit):
+            exec(compile(source,'remote','exec'),{})
+        build,bot=[call.args[0] for call in run.call_args_list if call.args[0][1]=='run']
+        self.assertIn('--memory=1024m',build)
+        self.assertIn('--rm',build)
+        self.assertIn('probe',build)
+        self.assertNotIn('-d',build)
+        self.assertIn('--memory=384m',bot)
+        self.assertIn('-d',bot)
+        self.assertNotIn('probe',bot)
+
+
 if __name__=='__main__':
     unittest.main()

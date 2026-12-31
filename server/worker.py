@@ -119,9 +119,9 @@ def run(cfg, plan):
     else:
         sync(cwd, remote, True)
     env = {k: os.environ[k] for k in ('TOKEN','BOT_TOKEN','TELEGRAM_BOT_TOKEN') if k in os.environ}
-    payload = json.dumps([args, env, plan['name'], plan['managed']])
+    payload = json.dumps([args, env, plan['name'], plan['managed'], plan.get('prepare')])
     # Send the command and tokens through SSH stdin, never the CLI argv.
-    source = 'import json\nargs, env, name, managed = json.loads(' + repr(payload) + ')\n' + r'''
+    source = 'import json\nargs, env, name, managed, prepare = json.loads(' + repr(payload) + ')\n' + r'''
 import os, subprocess as sp, sys
 os.environ.update(env)
 # Use the machine account's UID for the bind mount, never host root.
@@ -134,6 +134,17 @@ def state():
 if state() not in ('running','restarting'):
     if state() in ('exited','created','dead'):
         sp.run(['docker','rm',name],check=True)
+    if prepare:
+        # Temporary foreground build only. Keep the project mount, uid, CPU,
+        # PID and privilege limits. Do not grant extra RAM to the running bot.
+        build = args[:args.index('/bin/bash')]
+        build.remove('-d')
+        build[build.index('--name')+1] = name+'-build'
+        build[build.index('--memory=384m')] = '--memory=1024m'
+        build[build.index('--memory-swap=384m')] = '--memory-swap=1024m'
+        build.insert(1,'--rm')
+        sp.run(['docker',*build,'timeout','-k','5','300','/bin/bash','-c',prepare],
+               check=True,stdin=sp.DEVNULL)
     sp.run(['docker', *args],check=True,stdout=sp.DEVNULL)
 if state() != 'running':
     sys.exit('Container not running')

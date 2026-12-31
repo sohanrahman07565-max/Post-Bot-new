@@ -43,6 +43,33 @@ export function safePath(home: string, file: string) {
   return true;
 }
 
+function usesNativeSQLite(home:string,cwd:string) {
+  const file=path.join(cwd,'package.json');
+  if(!safePath(home,file)) return false;
+  try {
+    const stat=fs.statSync(file);
+    return stat.isFile() && stat.size<=512000 &&
+      typeof JSON.parse(fs.readFileSync(file,'utf8')).dependencies?.['better-sqlite3']==='string';
+  } catch {return false}
+}
+
+// Probe an in-memory database. A successful npm exit alone does not prove
+// that native install scripts produced a loadable binding for this Node ABI.
+export const sqlitePrepare = `set -e
+export MAKEFLAGS=-j1 CFLAGS="-O0 -g0" CXXFLAGS="-O0 -g0"
+if [ -f /usr/local/include/node/node.h ]; then export npm_config_nodedir=/usr/local; fi
+probe() { node -e 'const db=require("better-sqlite3")(":memory:"); if(db.prepare("SELECT 1 AS ok").get().ok!==1)process.exit(1); db.close()'; }
+if [ ! -f node_modules/better-sqlite3/package.json ]; then
+  echo "Installing project dependencies"
+  if [ -f package-lock.json ]; then npm ci; else npm install; fi
+fi
+if ! probe >/dev/null 2>&1; then
+  echo "Rebuilding better-sqlite3 for this Node runtime"
+  npm rebuild better-sqlite3 --foreground-scripts
+  probe
+fi
+echo "SQLite binding verified"`;
+
 export function sandboxPlan(home: string, cwd: string, command: string, managed: boolean, extra: Record<string,string> = {}) {
   const rel = path.relative(home, cwd);
   if (!rel || rel === 'users' || !safePath(home, cwd) || cwd.includes(',') || !fs.statSync(cwd).isDirectory()) {
@@ -65,15 +92,19 @@ export function sandboxPlan(home: string, cwd: string, command: string, managed:
   // Each container has its own network namespace. No host ports are published.
   const port = 10000 + parseInt(id.slice(0,8),16) % 50000;
   const env: NodeJS.ProcessEnv = { ...dockerEnv };
+  const sqlite=workerEnabled() && usesNativeSQLite(home,cwd);
+  const building=sqlite && !managed && /(?:^|[;&|]\s*)npm\s+(?:ci|install|i|rebuild)\b/.test(command.trim());
+  const memory=building?'1024m':'384m';
   const args = ['run', '--rm', '--init', '--pull=never', '--name', name,
     '--cap-drop=ALL', '--security-opt=no-new-privileges', '--pids-limit=96',
-    '--cpus=0.5', '--memory=384m', '--memory-swap=384m', '--log-driver=none',
+    '--cpus=0.5', '--memory='+memory, '--memory-swap='+memory, '--log-driver=none',
     '--mount', 'type=bind,src=' + cwd + ',dst=/project,bind-recursive=disabled',
     '-w', '/project', '-e', 'HOME=/project', '-e', 'PORT=' + port,
     '-e', 'PYTHONUSERBASE=/project/.python'];
   // pip --user and --target are mutually exclusive. Managed setup scripts
   // (including yt-dlp bootstraps) choose their own install destination.
   if (!managed && !/(?:--target|--prefix|--root|(?:^|\s)-t\s)/.test(command)) args.push('-e','PIP_USER=1');
+  if(building) args.push('-e','MAKEFLAGS=-j1','-e','CFLAGS=-O0 -g0','-e','CXXFLAGS=-O0 -g0');
   args.push('-i');
   for (const key of tokenKeys) {
     if (!config[key]) continue;
@@ -88,7 +119,7 @@ export function sandboxPlan(home: string, cwd: string, command: string, managed:
   } else {
     args.push(command);
   }
-  return { name, args, env, port, cwd, relative:rel, managed };
+  return { name, args, env, port, cwd, relative:rel, managed, nativeBuild:building, prepare:sqlite && managed ? sqlitePrepare : undefined };
 }
 
 export function launchSandbox(plan: ReturnType<typeof sandboxPlan>) {
@@ -99,9 +130,9 @@ export function launchSandbox(plan: ReturnType<typeof sandboxPlan>) {
     ? spawn('python3', ['server/worker.py','run'], {detached:true, env:{...plan.env,...workerEnv()}})
     : spawn('docker', plan.args, { detached: true, env: plan.env });
   if (remote) {
-    const {args,name,cwd,relative,managed} = plan;
+    const {args,name,cwd,relative,managed,prepare} = plan;
     child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify({args,name,cwd,relative,managed}));
+    child.stdin.end(JSON.stringify({args,name,cwd,relative,managed,prepare}));
   }
   active++;
   // Bound output processing in the host even for very noisy user scripts.

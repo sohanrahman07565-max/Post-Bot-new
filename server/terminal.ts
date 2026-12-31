@@ -2528,7 +2528,8 @@ export async function manageUserBotProcess(opts: {
     });
 
     // Brief startup verification so immediate crashes/missing deps are reported clearly
-    for (let i = 0; i < (workerEnabled() ? 1800 : 100) && !ready && proc.status === 'running'; i++) {
+    const startupChecks=workerEnabled() ? (plan.prepare ? 5000 : 1800) : 100;
+    for (let i = 0; i < startupChecks && !ready && proc.status === 'running'; i++) {
       await new Promise(r => setTimeout(r, 100));
     }
     // runner-ready confirms Docker only. Allow setup scripts to finish and
