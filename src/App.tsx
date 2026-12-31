@@ -2446,7 +2446,8 @@ export default function App() {
   useEffect(() => {
     if (terminalIssue || cur !== 12 || !termActiveId || !can('admins')) return;
     const activeSess = termSessions.find((s) => s.id === termActiveId);
-    const intervalMs = activeSess && (activeSess.mode === 'tlog' || activeSess.mode === 'running') ? 900 : 5000;
+    // Keep live polling gentle: frequent XHRs can trigger Cloudflare challenges on API routes.
+    const intervalMs = activeSess && (activeSess.mode === 'tlog' || activeSess.mode === 'running') ? 2500 : 7000;
     let polling = false;
     const timer = window.setInterval(async () => {
       if (document.hidden || polling || terminalPaused.current) return;
