@@ -2110,7 +2110,7 @@ export default function App() {
       let data: any = {};
       try { data = responseText ? JSON.parse(responseText) : {}; } catch {}
       if (!resp.ok) {
-        const responseHint = responseText.replace(/\\s+/g, ' ').trim().slice(0, 600);
+        const responseHint = responseText.replace(/\s+/g, ' ').trim().slice(0, 600);
         const detail = String(data?.error || responseHint || 'No response details');
         setTermLines((prev) => [...prev, {
           seq: termLastSeqRef.current + 0.5,
@@ -2220,7 +2220,7 @@ export default function App() {
           return;
         }
         if (!resp.ok) {
-          const responseHint = responseText.replace(/\\s+/g, ' ').trim().slice(0, 600);
+          const responseHint = responseText.replace(/\s+/g, ' ').trim().slice(0, 600);
           const errMsg = String(data?.error || data?.immediateOutput || responseHint || `Request failed (HTTP ${resp.status})`);
           setTermLines((prev) => [
             ...prev,
